@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths-ignore:
       - 'docs/**'
+      - '.github/workflows/docs.yml'
       - '**.md'
       - 'LICENSE'
   pull_request:
     branches: [main]
     paths-ignore:
       - 'docs/**'
+      - '.github/workflows/docs.yml'
       - '**.md'
       - 'LICENSE'
   workflow_dispatch:
