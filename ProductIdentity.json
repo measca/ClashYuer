@@ -1,0 +1,11 @@
+{
+  "name": "ClashYuer",
+  "executable": "ClashYuer",
+  "bundleIdentifier": "com.clashyuer",
+  "helperExecutable": "ClashYuerHelper",
+  "helperIdentifier": "com.clashyuer.helper",
+  "version": "1.0.0",
+  "build": "1",
+  "schema": 1,
+  "helperProtocol": 10
+}
