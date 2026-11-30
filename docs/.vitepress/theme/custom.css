@@ -1,0 +1,95 @@
+:root {
+  --vp-c-brand-1: #1f7a4c;
+  --vp-c-brand-2: #19633e;
+  --vp-c-brand-3: #1f7a4c;
+  --vp-c-brand-soft: rgba(31, 122, 76, 0.12);
+
+  --vp-home-hero-name-color: var(--vp-c-text-1);
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
+
+  --vp-button-brand-bg: #1f7a4c;
+  --vp-button-brand-hover-bg: #19633e;
+  --vp-button-brand-active-bg: #145032;
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+}
+
+.dark {
+  --vp-c-brand-1: #34b87a;
+  --vp-c-brand-2: #2ca36b;
+  --vp-c-brand-3: #258f5d;
+  --vp-c-brand-soft: rgba(52, 184, 122, 0.14);
+
+  --vp-button-brand-bg: #258f5d;
+  --vp-button-brand-hover-bg: #2ca36b;
+  --vp-button-brand-active-bg: #1f7a4c;
+}
+
+/* Clean macOS / Linear-inspired geometry: 8px radius, no pill buttons or glowing cards */
+.VPButton {
+  border-radius: 8px !important;
+  font-weight: 500 !important;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease !important;
+}
+
+.VPFeature {
+  border-radius: 8px !important;
+  border: 1px solid var(--vp-c-divider) !important;
+  background-color: var(--vp-c-bg-soft) !important;
+  box-shadow: none !important;
+  transition: border-color 150ms ease !important;
+}
+
+.VPFeature:hover {
+  border-color: var(--vp-c-brand-1) !important;
+}
+
+.VPFeature .icon {
+  background-color: transparent !important;
+  width: auto !important;
+  height: auto !important;
+  margin-bottom: 12px !important;
+  font-size: 20px !important;
+}
+
+.VPHero .image-src {
+  border-radius: 22px;
+  max-width: 220px !important;
+  max-height: 220px !important;
+}
+
+.cy-install-box {
+  margin-top: 32px;
+  padding: 20px 24px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  background-color: var(--vp-c-bg-soft);
+}
+
+.cy-install-box h3 {
+  margin: 0 0 8px 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.cy-install-box p {
+  margin: 0 0 12px 0;
+  font-size: 14px;
+  color: var(--vp-c-text-2);
+}
+
+.cy-status-icon,
+.vp-doc table img[src*="statusbar"] {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  vertical-align: middle;
+  border-radius: 4px;
+}
+
+.dark .cy-status-icon,
+.dark .vp-doc table img[src*="statusbar"] {
+  background-color: #e5e7eb;
+  padding: 2px;
+}

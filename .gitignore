@@ -4,3 +4,6 @@ dist/
 .DS_Store
 __pycache__/
 .codegraph/
+node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

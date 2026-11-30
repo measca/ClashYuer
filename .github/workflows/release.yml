@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to create or update (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    name: Build & Publish macOS Release
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          python3 Scripts/check_version.py --check "${TAG}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run formatting and unit test gate
+        run: ./Scripts/verify.sh
+
+      - name: Build and package ClashYuer (.dmg & .zip)
+        env:
+          CY_PACKAGE_VARIANT: production
+          CY_SIGNING_IDENTITY: '-'
+        run: ./Scripts/package.sh
+
+      - name: Prepare release notes header
+        run: |
+          DMG_SHA=$(awk '{print $1}' dist/ClashYuer.dmg.sha256)
+          ZIP_SHA=$(awk '{print $1}' dist/ClashYuer.zip.sha256)
+          cat <<EOF > dist/release-notes-header.md
+          ### 系统要求 / System Requirements
+          - **macOS 26.0+** (Apple Silicon \`arm64\`)
+          - 在线使用文档 / Documentation: https://measca.github.io/ClashYuer/
+
+          ### 首次打开放行 / First Launch on macOS
+          本版本采用开源 Ad-hoc 签名。拖入 \`/Applications\` 后如遇系统拦截提示，请在终端执行一次：
+          \`\`\`bash
+          sudo xattr -rd com.apple.quarantine /Applications/ClashYuer.app
+          \`\`\`
+
+          ### SHA-256 校验码 / Checksums
+          | 文件 (Asset) | SHA-256 |
+          | :--- | :--- |
+          | \`ClashYuer.dmg\` | \`${DMG_SHA}\` |
+          | \`ClashYuer.zip\` | \`${ZIP_SHA}\` |
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ClashYuer ${{ steps.meta.outputs.tag }}
+          body_path: dist/release-notes-header.md
+          generate_release_notes: true
+          files: |
+            dist/ClashYuer.dmg
+            dist/ClashYuer.dmg.sha256
+            dist/ClashYuer.zip
+            dist/ClashYuer.zip.sha256
+            dist/package-manifest.json

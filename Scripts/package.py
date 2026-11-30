@@ -9,6 +9,7 @@ import plistlib
 import shutil
 import subprocess
 import tempfile
+import time
 
 from package_signing import verify_all_macho_binaries, verify_apple_signing
 
@@ -191,12 +192,54 @@ with tempfile.TemporaryDirectory(prefix='ClashYuer-archive-', dir=dist) as stage
 
 archive_sha = sha256_file(archive)
 (dist / f'{archive.name}.sha256').write_text(f'{archive_sha}  {archive.name}\n')
+
+extra_manifest = {}
+if variant == 'production':
+    stable_zip = dist / f"{identity['name']}.zip"
+    shutil.copy2(archive, stable_zip)
+    (dist / f'{stable_zip.name}.sha256').write_text(f'{archive_sha}  {stable_zip.name}\n')
+
+    dmg_path = dist / f"{identity['name']}.dmg"
+    with tempfile.TemporaryDirectory(prefix='ClashYuer-dmg-', dir=dist) as dmg_stage:
+        dmg_src = Path(dmg_stage) / 'src'
+        dmg_src.mkdir()
+        subprocess.run(['/usr/bin/ditto', str(app), str(dmg_src / app.name)], check=True)
+        (dmg_src / 'Applications').symlink_to('/Applications')
+        temp_dmg = Path(dmg_stage) / dmg_path.name
+        for attempt in range(3):
+            result = subprocess.run(
+                [
+                    '/usr/bin/hdiutil', 'create',
+                    '-volname', identity['name'],
+                    '-srcfolder', str(dmg_src),
+                    '-ov', '-format', 'UDZO',
+                    str(temp_dmg),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                break
+            if attempt == 2:
+                raise SystemExit(f'hdiutil create failed: {(result.stderr or result.stdout).strip()}')
+            time.sleep(1.5)
+        temp_dmg.replace(dmg_path)
+
+    dmg_sha = sha256_file(dmg_path)
+    (dist / f'{dmg_path.name}.sha256').write_text(f'{dmg_sha}  {dmg_path.name}\n')
+    extra_manifest = {
+        'releaseArchive': stable_zip.name,
+        'dmg': dmg_path.name,
+        'dmgSHA256': dmg_sha,
+    }
+
 (dist / 'package-manifest.json').write_text(json.dumps({
     'identity': identity,
     'variant': variant,
     **signing,
     'archive': archive.name,
     'archiveSHA256': archive_sha,
+    **extra_manifest,
     'resourceVerification': resource_report,
     'files': manifest,
 }, indent=2) + '\n')

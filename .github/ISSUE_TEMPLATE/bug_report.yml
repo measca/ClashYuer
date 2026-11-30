@@ -1,0 +1,57 @@
+name: 问题反馈 (Bug Report)
+description: 反馈程序崩溃、代理/TUN 异常或界面显示问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**已抹除日志和配置中的私人订阅地址、节点域名/IP 以及 `AGE-SECRET-KEY` 私钥**。
+  - type: input
+    id: app_version
+    attributes:
+      label: ClashYuer 版本
+      placeholder: "例如：1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS 版本与芯片架构
+      placeholder: "例如：macOS 26.2 (Apple M3)"
+    validations:
+      required: true
+  - type: input
+    id: core_version
+    attributes:
+      label: Mihomo 内核版本
+      placeholder: "例如：Mihomo v1.19.x"
+    validations:
+      required: false
+  - type: dropdown
+    id: network_mode
+    attributes:
+      label: 出站接管方式
+      options:
+        - 仅内核端口监听
+        - 系统代理 (HTTP / SOCKS)
+        - 系统代理 (自定义 PAC)
+        - 虚拟网卡 (TUN)
+        - 系统代理 + 虚拟网卡 (TUN)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤与实际表现
+      description: 请描述做了什么操作、预期结果是什么、实际发生了什么。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（请脱敏）
+      description: 可粘贴「日志」窗口或 `~/Library/Application Support/ClashYuer/logs/` 中的关键报错片段。
+      render: text
+    validations:
+      required: false
