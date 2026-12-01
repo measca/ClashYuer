@@ -339,6 +339,71 @@ struct AnchoredMenu<Label: View>: View {
     }
 }
 
+extension View {
+    /// Attaches a leak-free AppKit right-click / Control-click `NSMenu` without instantiating
+    /// SwiftUI's `ContextMenuResponder` (`ContextMenuResponder <-> AppKitMenuDelegate` retain cycle).
+    @MainActor
+    func nativeContextMenu(_ entries: @escaping @MainActor () -> [NativeMenuEntry]) -> some View {
+        overlay(NativeContextMenuRepresentable(entries: entries))
+    }
+}
+
+private struct NativeContextMenuRepresentable: NSViewRepresentable {
+    let entries: @MainActor () -> [NativeMenuEntry]
+
+    func makeNSView(context: Context) -> NativeContextMenuNSView {
+        let view = NativeContextMenuNSView()
+        view.entriesProvider = entries
+        return view
+    }
+
+    func updateNSView(_ nsView: NativeContextMenuNSView, context: Context) {
+        nsView.entriesProvider = entries
+    }
+
+    static func dismantleNSView(_ nsView: NativeContextMenuNSView, coordinator: ()) {
+        nsView.entriesProvider = nil
+    }
+}
+
+@MainActor
+private final class NativeContextMenuNSView: NSView {
+    var entriesProvider: (@MainActor () -> [NativeMenuEntry])?
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview != nil ? convert(point, from: superview) : point
+        guard bounds.contains(local), let event = NSApp.currentEvent else { return nil }
+        let isSecondaryClick =
+            event.type == .rightMouseDown
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return isSecondaryClick ? self : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let entries = entriesProvider?(), !entries.isEmpty else { return nil }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        for entry in entries {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case .action(let title, let symbol, let selected, let enabled, let handler):
+                let item = ContextMenuBuilder.item(title, action: handler)
+                item.isEnabled = enabled
+                item.state = selected ? .on : .off
+                if let symbol {
+                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                }
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+}
+
 @MainActor
 private final class MenuAnchorBox {
     weak var anchor: NSView?

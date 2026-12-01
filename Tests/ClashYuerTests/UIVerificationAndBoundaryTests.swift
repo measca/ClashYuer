@@ -2802,21 +2802,62 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(statusBar.isPopoverShown)
+        XCTAssertTrue(statusBar.isPopoverContentMountedForTesting)
         XCTAssertFalse(state.proxyGroups.isEmpty, "Opening popover must populate proxyGroups on demand")
+        let firstPopoverID = try XCTUnwrap(statusBar.activePopoverIdentifierForTesting)
 
         statusBar.closePopover()
         XCTAssertFalse(statusBar.isPopoverShown)
+        XCTAssertFalse(
+            statusBar.isPopoverContentMountedForTesting,
+            "Closing popover must unmount NodesPanelView while preserving the NSPopover shell")
         XCTAssertTrue(state.proxyGroups.isEmpty, "Closing popover must release proxyGroups immediately")
 
-        // Re-opening reloads proxyGroups cleanly.
-        statusBar.togglePopover()
-        for _ in 0..<25 where !statusBar.isPopoverShown {
-            try await Task.sleep(for: .milliseconds(20))
+        // Repeatedly re-opening reuses the exact same NSPopover instance (preventing macOS 26 NSGlassView /
+        // RenderBox IOSurface leaks) while still reloading & releasing proxyGroups on every cycle.
+        for _ in 0..<10 {
+            statusBar.togglePopover()
+            for _ in 0..<25 where !statusBar.isPopoverShown {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(statusBar.isPopoverShown)
+            XCTAssertTrue(statusBar.isPopoverContentMountedForTesting)
+            XCTAssertEqual(
+                statusBar.activePopoverIdentifierForTesting,
+                firstPopoverID,
+                "StatusBarController must reuse a single NSPopover shell across open/close cycles")
+            XCTAssertFalse(state.proxyGroups.isEmpty)
+            statusBar.closePopover()
+            XCTAssertFalse(statusBar.isPopoverShown)
+            XCTAssertFalse(statusBar.isPopoverContentMountedForTesting)
+            XCTAssertTrue(state.proxyGroups.isEmpty)
         }
-        XCTAssertTrue(statusBar.isPopoverShown)
-        XCTAssertFalse(state.proxyGroups.isEmpty)
-        statusBar.closePopover()
-        XCTAssertTrue(state.proxyGroups.isEmpty)
+
+        // 2b. Rapid WebSocket stream open/cancel cycles release cleanly and preserve HTTP 401 mapping.
+        let currentSess = await state.currentSession()
+        let activeSession = try XCTUnwrap(currentSess)
+        for _ in 0..<20 {
+            var gotFrame = false
+            for try await _ in activeSession.streamMemory() {
+                gotFrame = true
+                break
+            }
+            XCTAssertTrue(gotFrame)
+        }
+        let badAuthSession = MihomoSession(
+            endpoint: CoreControllerEndpoint(
+                host: "127.0.0.1",
+                port: state.settings.controller.port,
+                secret: "wrong-secret"))
+        defer { badAuthSession.close() }
+        do {
+            for try await _ in badAuthSession.streamTraffic() {
+                XCTFail("Unauthorized WebSocket handshake must not yield frames")
+            }
+            XCTFail("Expected HTTP 401 error from unauthorized WebSocket handshake")
+        } catch {
+            XCTAssertEqual((error as? AppError)?.httpStatusCode, 401)
+        }
 
         // 3. FloatingToastController destroys its NSPanel & NSHostingController after dismiss exit animation.
         XCTAssertFalse(toastCtrl.hasRetainedPanelHierarchyForTesting)

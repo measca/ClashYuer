@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import Observation
 import SwiftUI
 
@@ -44,8 +45,10 @@ final class StatusItemContentView: NSView {
     private weak var hostStatusButton: NSStatusBarButton?
 
     private static let templateCanvasHeight: CGFloat = 18.0
+    private static let maxTemplateCacheEntries = 32
     private static var iconCache: [String: NSImage] = [:]
     private static var templateImageCache: [String: NSImage] = [:]
+    private static var templateImageCacheOrder: [String] = []
     private static var tintedIconCache: [String: NSImage] = [:]
     private static let arrowFont = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 8.2, weight: .medium)
@@ -222,44 +225,93 @@ final class StatusItemContentView: NSView {
         }
     }
 
-    /// Builds a scale-independent native `isTemplate = true` `NSImage` rendered directly by
-    /// `NSStatusBarButtonCell` + `WindowServer` so switching focus across mixed-DPI (`2x` Retina Notch + `1x` 1080p)
-    /// displays never shifts coordinates or triggers delayed subview redraw jitter.
+    /// Builds a scale-independent native `isTemplate = true` `NSImage` backed by explicit `1x` + `2x`
+    /// `deviceRGB` bitmaps (without `NSCustomImageRep` closures or `sRGB` ICC `ColorSyncTransform` churn)
+    /// so switching focus across mixed-DPI (`2x` Retina Notch + `1x` 1080p) displays never shifts coordinates.
     static func makeTemplateStatusImage(
         style: MenuDisplayMode,
         spec: (name: String, alpha: CGFloat),
         upText: String,
         downText: String
     ) -> NSImage {
-        let isCacheable =
-            style == .iconOnly || (upText == "0 B/s" && downText == "0 B/s")
         let cacheKey =
             "\(style.rawValue)|\(spec.name)|\(Int((spec.alpha * 100).rounded()))|\(upText)|\(downText)"
-        if isCacheable, let cached = templateImageCache[cacheKey] {
+        if let cached = templateImageCache[cacheKey] {
             return cached
         }
 
         let canvas = templateCanvasSize(for: style)
-        let img = NSImage(size: canvas, flipped: true) { rect in
-            drawStatusCanvas(
-                in: rect,
-                horizontalPad: 0.5,
+        let img = NSImage(size: canvas)
+        for scale: CGFloat in [1.0, 2.0] {
+            if let rep = renderTemplateStatusBitmapRep(
+                canvas: canvas,
+                scale: scale,
                 style: style,
                 spec: spec,
                 upText: upText,
-                downText: downText,
-                foregroundColor: .black,
-                scaleHint: nil)
-            return true
+                downText: downText)
+            {
+                img.addRepresentation(rep)
+            }
         }
         img.isTemplate = true
-        if isCacheable {
-            if templateImageCache.count >= 16 {
-                templateImageCache.removeAll(keepingCapacity: false)
-            }
-            templateImageCache[cacheKey] = img
+
+        if templateImageCache.count >= maxTemplateCacheEntries,
+            let oldestKey = templateImageCacheOrder.first
+        {
+            templateImageCacheOrder.removeFirst()
+            templateImageCache.removeValue(forKey: oldestKey)
         }
+        templateImageCache[cacheKey] = img
+        templateImageCacheOrder.append(cacheKey)
         return img
+    }
+
+    private static func renderTemplateStatusBitmapRep(
+        canvas: NSSize,
+        scale: CGFloat,
+        style: MenuDisplayMode,
+        spec: (name: String, alpha: CGFloat),
+        upText: String,
+        downText: String
+    ) -> NSBitmapImageRep? {
+        let pixelW = max(1, Int(ceil(canvas.width * scale)))
+        let pixelH = max(1, Int(ceil(canvas.height * scale)))
+        guard
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelW,
+                pixelsHigh: pixelH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: pixelW * 4,
+                bitsPerPixel: 32
+            ),
+            let baseCtx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext
+        else { return nil }
+        rep.size = canvas
+        baseCtx.clear(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
+        baseCtx.saveGState()
+        baseCtx.translateBy(x: 0, y: CGFloat(pixelH))
+        baseCtx.scaleBy(x: scale, y: -scale)
+        let flippedCtx = NSGraphicsContext(cgContext: baseCtx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = flippedCtx
+        drawStatusCanvas(
+            in: NSRect(origin: .zero, size: canvas),
+            horizontalPad: 0.5,
+            style: style,
+            spec: spec,
+            upText: upText,
+            downText: downText,
+            foregroundColor: .black,
+            scaleHint: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        baseCtx.restoreGState()
+        return rep
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -424,17 +476,83 @@ final class StatusItemContentView: NSView {
         return img
     }
 
+    /// Loads and pre-rasterizes bundled status bar PNGs once at target `1x` + `2x` sizes in `deviceRGB`,
+    /// stripping embedded `sRGB` ICC profiles and releasing `ImageIO` full-size readers immediately.
     private static func icon(named name: String) -> NSImage? {
         if let cached = iconCache[name] { return cached }
-        guard let source = L10n.image(named: name) else { return nil }
-        iconCache[name] = source
-        return source
+        guard let prebaked = loadPrebakedDeviceRGBIcon(named: name) else { return nil }
+        iconCache[name] = prebaked
+        return prebaked
+    }
+
+    private static func loadPrebakedDeviceRGBIcon(named name: String) -> NSImage? {
+        let noCacheOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        var rawCGImage: CGImage?
+        if let url = AppResources.bundle.url(forResource: name, withExtension: "png"),
+            let src = CGImageSourceCreateWithURL(url as CFURL, noCacheOpts as CFDictionary)
+        {
+            rawCGImage = CGImageSourceCreateImageAtIndex(src, 0, noCacheOpts as CFDictionary)
+        }
+        if rawCGImage == nil, let fallback = L10n.image(named: name) {
+            rawCGImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        guard let cgImg = rawCGImage, cgImg.width > 0, cgImg.height > 0 else {
+            return L10n.image(named: name)
+        }
+
+        let targetHeight: CGFloat = 15.0
+        let aspect = CGFloat(cgImg.width) / CGFloat(cgImg.height)
+        let drawWidth = min(17.0, targetHeight * aspect)
+        let drawHeight = drawWidth / max(aspect, 0.01)
+        let logicalSize = NSSize(width: drawWidth, height: drawHeight)
+
+        let out = NSImage(size: logicalSize)
+        for scale: CGFloat in [1.0, 2.0] {
+            let pxW = max(1, Int(ceil(logicalSize.width * scale)))
+            let pxH = max(1, Int(ceil(logicalSize.height * scale)))
+            guard
+                let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: pxW,
+                    pixelsHigh: pxH,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: pxW * 4,
+                    bitsPerPixel: 32
+                ),
+                let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext
+            else { continue }
+            rep.size = logicalSize
+            ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: CGFloat(pxW), height: CGFloat(pxH)))
+            out.addRepresentation(rep)
+        }
+        return out.representations.isEmpty ? L10n.image(named: name) : out
     }
 
     static func purgeCaches() {
         templateImageCache.removeAll(keepingCapacity: false)
+        templateImageCacheOrder.removeAll(keepingCapacity: false)
         tintedIconCache.removeAll(keepingCapacity: false)
         iconCache.removeAll(keepingCapacity: false)
+    }
+}
+
+@MainActor
+private struct PopoverRootContainerView: View {
+    let isPresented: Bool
+    let content: NodesPanelView?
+
+    var body: some View {
+        if isPresented, let content {
+            content
+        } else {
+            Color.clear.frame(width: 1, height: 1)
+        }
     }
 }
 
@@ -448,7 +566,7 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
     private var statusItem: NSStatusItem?
     private let contentView = StatusItemContentView()
     private var popover: NSPopover?
-    private var hostingController: NSHostingController<NodesPanelView>?
+    private var hostingController: NSHostingController<PopoverRootContainerView>?
     private let sidePanel = ProxyGroupSidePanelController()
     private var popoverOpenedAt: ContinuousClock.Instant?
     private var globalDismissMonitor: Any?
@@ -525,7 +643,13 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
         StatusItemContentView.purgeCaches()
         closePopover()
         state.releasePopoverTransientData()
-        popover?.contentViewController = nil
+        if let pop = popover {
+            let popWindow = pop.contentViewController?.view.window
+            popWindow?.animationBehavior = .none
+            popWindow?.orderOut(nil)
+            pop.contentViewController = nil
+            pop.delegate = nil
+        }
         hostingController = nil
         popover = nil
         if let statusItem {
@@ -555,24 +679,14 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
         let wasVisible = state.isPopoverVisible
         state.isPopoverVisible = false
         statusItem?.button?.highlight(false)
-        // Release `NSHostingController<NodesPanelView>`, `_NSPopoverWindow`, `proxyGroups`, and group icon
-        // bitmaps once closed so background memory returns to zero until the next click.
-        let closedPopover = popover
-        hostingController = nil
-        popover = nil
-        if closedPopover != nil || wasVisible {
-            state.releasePopoverTransientData()
+        // Reuse the single `NSPopover` + `NSHostingController` shell across clicks so macOS 26 never
+        // accumulates orphaned `NSGlassView` / `RenderBox` `IOSurface` buffers, while unmounting
+        // `NodesPanelView` and purging transient `proxyGroups` / group icons immediately on close.
+        if hostingController?.rootView.isPresented == true {
+            hostingController?.rootView = PopoverRootContainerView(isPresented: false, content: nil)
         }
-        if let closedPopover {
-            let popWindow = closedPopover.contentViewController?.view.window
-            popWindow?.animationBehavior = .none
-            popWindow?.orderOut(nil)
-            DispatchQueue.main.async {
-                if !closedPopover.isShown {
-                    closedPopover.contentViewController = nil
-                    closedPopover.delegate = nil
-                }
-            }
+        if wasVisible {
+            state.releasePopoverTransientData()
         }
     }
 
@@ -752,6 +866,7 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
             let resolved = state.resolvedAppearance
             popover?.appearance = resolved
             popover?.contentViewController?.view.appearance = resolved
+            popover?.contentViewController?.view.window?.appearance = resolved
         }
     }
 
@@ -760,6 +875,8 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
     var statusButtonWindowFrame: NSRect? { statusItem?.button?.window?.frame }
     var isPopoverShown: Bool { popover?.isShown == true }
     var sidePanelController: ProxyGroupSidePanelController { sidePanel }
+    internal var activePopoverIdentifierForTesting: ObjectIdentifier? { popover.map(ObjectIdentifier.init) }
+    internal var isPopoverContentMountedForTesting: Bool { hostingController?.rootView.isPresented == true }
 
     func handleLocalPopoverEvent(_ event: NSEvent) -> NSEvent? {
         guard let popover = self.popover, popover.isShown else { return event }
@@ -869,27 +986,39 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
                     self?.windows.show(kind)
                 }
             })
+        let containerView = PopoverRootContainerView(isPresented: true, content: rootView)
 
-        let pop = NSPopover()
-        pop.behavior = .applicationDefined
-        pop.animates = false
-        pop.delegate = self
+        let pop: NSPopover
+        let host: NSHostingController<PopoverRootContainerView>
+        if let existingPop = popover, let existingHost = hostingController {
+            existingHost.rootView = containerView
+            pop = existingPop
+            host = existingHost
+        } else {
+            let createdPop = NSPopover()
+            createdPop.behavior = .applicationDefined
+            createdPop.animates = false
+            createdPop.delegate = self
+            let createdHost = NSHostingController(rootView: containerView)
+            createdHost.sceneBridgingOptions = []
+            createdHost.sizingOptions = [.preferredContentSize]
+            createdPop.contentViewController = createdHost
+            popover = createdPop
+            hostingController = createdHost
+            pop = createdPop
+            host = createdHost
+        }
+
         pop.appearance = resolvedAppearance
-        let createdHost = NSHostingController(rootView: rootView)
-        createdHost.sceneBridgingOptions = []
-        createdHost.sizingOptions = [.preferredContentSize]
-        createdHost.view.appearance = resolvedAppearance
-        let fitted = createdHost.sizeThatFits(
+        host.view.appearance = resolvedAppearance
+        let fitted = host.sizeThatFits(
             in: NSSize(width: 356, height: adaptiveGroupsHeight + 280)
         )
         let initialSize = NSSize(width: 356, height: max(180, ceil(fitted.height)))
-        createdHost.view.frame = NSRect(origin: .zero, size: initialSize)
-        createdHost.view.layoutSubtreeIfNeeded()
-        createdHost.view.displayIfNeeded()
+        host.view.frame = NSRect(origin: .zero, size: initialSize)
+        host.view.layoutSubtreeIfNeeded()
+        host.view.displayIfNeeded()
         pop.contentSize = initialSize
-        pop.contentViewController = createdHost
-        popover = pop
-        hostingController = createdHost
 
         sidePanel.onDismissOutsidePopover = { [weak self] in
             guard let self else { return }
@@ -902,6 +1031,7 @@ public final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDeleg
         NSRunningApplication.current.activate(options: [])
         let preferredEdge: NSRectEdge = anchor.isFlipped ? .maxY : .minY
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: preferredEdge)
+        pop.contentViewController?.view.window?.appearance = resolvedAppearance
         pop.contentViewController?.view.window?.makeKey()
         button.highlight(true)
         installDismissMonitors()

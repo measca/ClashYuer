@@ -1189,6 +1189,7 @@ final class ClashYuerCoreTests: XCTestCase {
         state.dismissToast()
 
         // 2d. Multi-display StatusBar template image invariant: native `isTemplate` image with fixed logical canvas
+        //     backed by explicit `1x` + `2x` `NSBitmapImageRep`s (no `NSCustomImageRep` closure or ICC churn).
         let templateImg = StatusItemContentView.makeTemplateStatusImage(
             style: .iconAndSpeed,
             spec: ("ClashYuerRunning", 1.0),
@@ -1197,6 +1198,17 @@ final class ClashYuerCoreTests: XCTestCase {
         )
         XCTAssertTrue(templateImg.isTemplate, "Status bar image must use native AppKit template rendering")
         XCTAssertEqual(templateImg.size, NSSize(width: 66, height: 18))
+        XCTAssertEqual(templateImg.representations.count, 2)
+        XCTAssertTrue(templateImg.representations.allSatisfy { $0 is NSBitmapImageRep })
+        XCTAssertEqual(Set(templateImg.representations.map(\.pixelsWide)), [66, 132])
+        let cachedRepeatImg = StatusItemContentView.makeTemplateStatusImage(
+            style: .iconAndSpeed,
+            spec: ("ClashYuerRunning", 1.0),
+            upText: "128 KB/s",
+            downText: "8.4 MB/s"
+        )
+        XCTAssertTrue(
+            templateImg === cachedRepeatImg, "Repeated identical speed frames must hit bounded cache")
 
         // 3. Settings save with showSavedToast: false skips redundant "Saved" Toast
         await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false)

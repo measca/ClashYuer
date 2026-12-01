@@ -555,7 +555,7 @@ private struct SubscriptionCardView: View {
                 onActivate()
             }
         }
-        .contextMenu { contextActions(refreshing: refreshing) }
+        .nativeContextMenu { contextMenuEntries(refreshing: refreshing) }
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.14)) {
                 cardHovered = hovering
@@ -922,56 +922,71 @@ private struct SubscriptionCardView: View {
 
     // MARK: - Context Menu
 
-    @ViewBuilder
-    private func contextActions(refreshing: Bool) -> some View {
+    private func contextMenuEntries(refreshing: Bool) -> [NativeMenuEntry] {
+        var entries: [NativeMenuEntry] = []
         if !selected {
-            Button(action: onActivate) {
-                Label(
+            entries.append(
+                .action(
                     en ? "Set as Current Subscription" : "设为当前订阅",
-                    systemImage: "checkmark.circle")
-            }
-            .disabled(state.isCoreLifecycleBusy)
-            Divider()
+                    symbol: "checkmark.circle",
+                    enabled: !state.isCoreLifecycleBusy
+                ) {
+                    onActivate()
+                })
+            entries.append(.separator)
         }
 
         if sub.kind == .remote {
-            Button(action: onRefresh) {
-                Label(en ? "Refresh Subscription" : "刷新订阅", systemImage: "arrow.clockwise")
-            }
-            .disabled(refreshing || state.isCoreLifecycleBusy)
+            entries.append(
+                .action(
+                    en ? "Refresh Subscription" : "刷新订阅",
+                    symbol: "arrow.clockwise",
+                    enabled: !(refreshing || state.isCoreLifecycleBusy)
+                ) {
+                    onRefresh()
+                })
         }
 
-        Button(action: onEdit) {
-            Label(en ? "Edit Details…" : "编辑详情…", systemImage: "slider.horizontal.3")
-        }
-
-        Button(action: onPreview) {
-            Label(en ? "Preview Config…" : "预览配置…", systemImage: "doc.text.magnifyingglass")
-        }
+        entries.append(
+            .action(
+                en ? "Edit Details…" : "编辑详情…",
+                symbol: "slider.horizontal.3"
+            ) {
+                onEdit()
+            })
+        entries.append(
+            .action(
+                en ? "Preview Config…" : "预览配置…",
+                symbol: "doc.text.magnifyingglass"
+            ) {
+                onPreview()
+            })
 
         if sub.kind == .remote, let remoteURL = sub.url {
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(remoteURL.absoluteString, forType: .string)
-            } label: {
-                Label(en ? "Copy Subscription URL" : "复制订阅链接", systemImage: "doc.on.doc")
-            }
+            entries.append(
+                .action(en ? "Copy Subscription URL" : "复制订阅链接", symbol: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(remoteURL.absoluteString, forType: .string)
+                })
         }
 
         if let website = validWebsiteURL {
-            Button {
-                NSWorkspace.shared.open(website)
-            } label: {
-                Label(en ? "Open Website" : "打开订阅官网", systemImage: "globe")
-            }
+            entries.append(
+                .action(en ? "Open Website" : "打开订阅官网", symbol: "globe") {
+                    NSWorkspace.shared.open(website)
+                })
         }
 
-        Divider()
-
-        Button(role: .destructive, action: onDelete) {
-            Label(en ? "Delete Subscription" : "删除订阅", systemImage: "trash")
-        }
-        .disabled(state.isCoreLifecycleBusy && runningOnSub)
+        entries.append(.separator)
+        entries.append(
+            .action(
+                en ? "Delete Subscription" : "删除订阅",
+                symbol: "trash",
+                enabled: !(state.isCoreLifecycleBusy && runningOnSub)
+            ) {
+                onDelete()
+            })
+        return entries
     }
 }
 
