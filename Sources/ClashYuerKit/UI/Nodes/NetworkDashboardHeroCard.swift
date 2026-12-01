@@ -100,6 +100,7 @@ struct PopoverAuroraBackdrop: View {
 struct NetworkDashboardHeroCard: View {
     let state: AppState
     let sidePanel: ProxyGroupSidePanelController
+    var showLifecycleBusyDimming = false
     let openWindow: @MainActor (FeatureWindowKind) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -432,7 +433,7 @@ struct NetworkDashboardHeroCard: View {
         }
         .buttonStyle(.plain)
         .disabled(state.isCoreLifecycleBusy || isRefreshing)
-        .opacity(state.isCoreLifecycleBusy && !isRefreshing ? 0.40 : 1)
+        .opacity(showLifecycleBusyDimming && !isRefreshing ? 0.40 : 1)
         .fixedSize()
         .help(
             (en ? "Click to refresh · Last updated: " : "点击刷新订阅 · 上次更新：")
@@ -582,7 +583,7 @@ private struct HeroTelemetryMetricsStrip: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 1.5) {
-                let hasLiveMemory = state.coreState.isRunning && state.memory.inUseBytes > 0
+                let hasLiveMemory = running && state.memory.inUseBytes > 0
                 Text(en ? "Core Memory" : "内核内存")
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(.secondary)

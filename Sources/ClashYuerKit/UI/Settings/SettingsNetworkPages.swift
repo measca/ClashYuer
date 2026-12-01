@@ -202,6 +202,25 @@ struct GeneralSettingsPage: View {
                 .frame(height: SettingsFormMetrics.rowContentHeight)
 
                 HStack {
+                    Text(en ? "Concurrency" : "延迟测试并发数")
+                    Spacer()
+                    ValidatedIntTextField(
+                        title: "",
+                        labelsHidden: true,
+                        value: $draft.general.latencyConcurrency,
+                        range: GeneralSettings.latencyConcurrencyRange,
+                        width: 56,
+                        rawText: rawTextBinding(for: .latencyConcurrency),
+                        errorMessage: { _ in
+                            en
+                                ? "Latency concurrency must be 1–128"
+                                : "延迟测试并发数需在 1–128 之间"
+                        },
+                        onErrorChange: { updateFieldError(.latencyConcurrency, $0) })
+                }
+                .frame(height: SettingsFormMetrics.rowContentHeight)
+
+                HStack {
                     Text(en ? "Timeout" : "超时时间")
                     Spacer()
                     ValidatedIntTextField(
@@ -250,6 +269,43 @@ struct GeneralSettingsPage: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
+
+            Section(en ? "Switching & Connections" : "切换与连接") {
+                HelpToggleRow(
+                    title: en ? "Hot Reload on Subscription Switch" : "切换订阅时热重载配置",
+                    isOn: $draft.general.hotReloadOnSubscriptionSwitch,
+                    helpText: en
+                        ? "Applies subscription switches, subscription refreshes, and override saves via the core API without restarting the process; automatically falls back to a clean restart if TUN parameters change."
+                        : "启用后切换订阅、刷新当前订阅或保存覆写时优先通过 API 热重载配置而无需重启内核；若 TUN 网络参数发生变化将自动回退为安全重启。",
+                    en: en
+                )
+
+                HelpToggleRow(
+                    title: en ? "Close Connections After Hot Reload" : "热重载切换订阅时关闭连接",
+                    isOn: $draft.general.closeConnectionsOnHotReload,
+                    disabled: !draft.general.hotReloadOnSubscriptionSwitch,
+                    helpText: en
+                        ? "Only takes effect when Hot Reload on Subscription Switch is enabled; closes all active connections after switching subscriptions via hot reload."
+                        : "仅在启用「切换订阅时热重载配置」后生效，热重载切换订阅成功后关闭所有现有连接。",
+                    en: en
+                )
+
+                HelpToggleRow(
+                    title: en ? "Close Connections on Proxy/Mode Change" : "切换代理/模式时关闭连接",
+                    isOn: $draft.general.autoCloseConnections,
+                    en: en
+                )
+
+                HelpToggleRow(
+                    title: en ? "Close Switched Group Connections Only" : "仅关闭切换组的连接",
+                    isOn: $draft.general.autoCloseGroupConnectionsOnly,
+                    disabled: !draft.general.autoCloseConnections,
+                    helpText: en
+                        ? "Requires Close Connections on Proxy/Mode Change; when switching nodes in a proxy group, only closes connections routed through that group."
+                        : "需开启「切换代理/模式时关闭连接」；切换节点时仅关闭经过该代理组的连接，不影响直连及其他无关策略组的连接。",
+                    en: en
+                )
+            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -265,6 +321,71 @@ struct GeneralSettingsPage: View {
                     ? "Latency test URL must use http:// or https:// with a valid host."
                     : "测速地址需为包含有效主机的 http:// 或 https:// 链接。")
         }
+    }
+}
+
+@MainActor
+struct HelpToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+    var disabled: Bool = false
+    var helpText: String? = nil
+    var en: Bool = false
+
+    @State private var showingHelp = false
+    @State private var hoveringHelp = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .foregroundStyle(disabled ? .tertiary : .primary)
+
+                if let helpText {
+                    Button {
+                        showingHelp.toggle()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(hoveringHelp || showingHelp ? .primary : .secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .onHover { hoveringHelp = $0 }
+                    .help(helpText)
+                    .accessibilityLabel(en ? "\(title) Info" : "\(title)说明")
+                    .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
+                        HelpInfoPopoverContent(text: helpText)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .fixedSize()
+                .disabled(disabled)
+        }
+        .frame(height: SettingsFormMetrics.rowContentHeight)
+    }
+}
+
+@MainActor
+struct HelpInfoPopoverContent: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(.primary)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 260, alignment: .leading)
+            .padding(12)
     }
 }
 

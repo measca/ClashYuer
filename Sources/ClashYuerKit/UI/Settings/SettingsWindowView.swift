@@ -216,6 +216,7 @@ enum SettingsValidationField: String, Hashable {
     case httpPort
     case socksPort
     case latencyTestURL
+    case latencyConcurrency
     case latencyTimeout
     case tunDevice
     case tunMTU
@@ -228,7 +229,8 @@ enum SettingsValidationField: String, Hashable {
 
     var tab: SettingsTab {
         switch self {
-        case .mixedPort, .httpPort, .socksPort, .latencyTestURL, .latencyTimeout: .general
+        case .mixedPort, .httpPort, .socksPort, .latencyTestURL, .latencyConcurrency, .latencyTimeout:
+            .general
         case .tunDevice, .tunMTU: .tun
         case .geoIPURL, .geoSiteURL, .mmdbURL, .asnURL, .geoInterval: .resources
         case .controllerPort: .controller
@@ -241,15 +243,16 @@ enum SettingsValidationField: String, Hashable {
         case .httpPort: 1
         case .socksPort: 2
         case .latencyTestURL: 3
-        case .latencyTimeout: 4
-        case .tunDevice: 5
-        case .tunMTU: 6
-        case .geoIPURL: 7
-        case .geoSiteURL: 8
-        case .mmdbURL: 9
-        case .asnURL: 10
-        case .geoInterval: 11
-        case .controllerPort: 12
+        case .latencyConcurrency: 4
+        case .latencyTimeout: 5
+        case .tunDevice: 6
+        case .tunMTU: 7
+        case .geoIPURL: 8
+        case .geoSiteURL: 9
+        case .mmdbURL: 10
+        case .asnURL: 11
+        case .geoInterval: 12
+        case .controllerPort: 13
         }
     }
 
@@ -259,6 +262,7 @@ enum SettingsValidationField: String, Hashable {
         case .httpPort: "HTTP"
         case .socksPort: "SOCKS"
         case .latencyTestURL: en ? "Latency Test URL" : "测速地址"
+        case .latencyConcurrency: en ? "Latency Concurrency" : "延迟测试并发数"
         case .latencyTimeout: en ? "Latency Timeout" : "测速超时"
         case .tunDevice: en ? "Device Name" : "网卡设备名"
         case .tunMTU: "MTU"

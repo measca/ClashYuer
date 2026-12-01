@@ -2635,6 +2635,11 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
                         self.send_json(200, {"ok": True})
                         return
                     self.send_json(200, {})
+                def do_DELETE(self):
+                    if not self.ok_auth(): return
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                 def do_GET(self):
                     if not self.ok_auth(): return
                     p = urlparse(self.path).path
@@ -3007,6 +3012,444 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertNil(state.activeHelperPrompt)
 
         await state.shutdown()
+    }
+
+    @MainActor
+    func testSubscriptionRefreshZeroFlickerInvariants() async throws {
+        let storage = makeTempStorage()
+        try storage.ensureDirectories()
+        let validateLogURL = storage.rootURL.appendingPathComponent("validate-count.log")
+        let mockBin = storage.rootURL.appendingPathComponent("mock-mihomo-flicker")
+
+        let mockScript = """
+            #!/usr/bin/python3
+            import base64, hashlib, json, os, re, signal, sys, time
+            from http.server import HTTPServer, BaseHTTPRequestHandler
+            from socketserver import ThreadingMixIn
+            from urllib.parse import urlparse, unquote
+
+            if "-v" in sys.argv:
+                print("Mihomo Meta v1.19.34-flicker darwin arm64")
+                sys.exit(0)
+
+            cfg_path = None
+            for i, a in enumerate(sys.argv):
+                if a == "-f" and i + 1 < len(sys.argv):
+                    cfg_path = sys.argv[i + 1]
+            text = open(cfg_path, "r", encoding="utf-8").read() if cfg_path else ""
+
+            if "-t" in sys.argv:
+                with open(\( String(reflecting: validateLogURL.path) ), "a", encoding="utf-8") as f:
+                    f.write("1\\n")
+                sys.exit(0)
+
+            def extract(pattern, default):
+                m = re.search(pattern, text, re.M)
+                return m.group(1).strip().strip('"').strip("'") if m else default
+
+            ec = extract(r'^external-controller:\\s*(.+)$', '127.0.0.1:9090')
+            port = int(ec.split(':')[-1])
+            secret = extract(r'^secret:\\s*(.+)$', '')
+            mixed_port = int(extract(r'^mixed-port:\\s*(\\d+)', '7890'))
+
+            nodes = ["HK-01", "JP-02"] + (["SG-03"] if "SG-03" in text else [])
+            selected = {"Proxy": nodes[0]}
+            cfg_state = {"mode": "rule", "log-level": "info", "allow-lan": False, "ipv6": False, "mixed-port": mixed_port, "port": 0, "socks-port": 0, "tun": {"enable": False}}
+
+            def ws_send(sock, payload):
+                d = payload.encode("utf-8")
+                sock.sendall(bytes([0x81, len(d)]) + d)
+
+            class Server(ThreadingMixIn, HTTPServer):
+                daemon_threads = True
+                allow_reuse_address = True
+                def server_bind(self):
+                    super(HTTPServer, self).server_bind()
+                    self.server_name = "127.0.0.1"
+                    self.server_port = self.server_address[1]
+
+            class H(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                def log_message(self, *args): pass
+                def ok_auth(self):
+                    if secret and self.headers.get("Authorization") != f"Bearer {secret}":
+                        self.send_json(401, {"message": "unauthorized"})
+                        return False
+                    return True
+                def send_json(self, code, obj):
+                    b = json.dumps(obj).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                def do_GET(self):
+                    if not self.ok_auth(): return
+                    p = urlparse(self.path).path
+                    if self.headers.get("Upgrade", "").lower() == "websocket":
+                        key = self.headers.get("Sec-WebSocket-Key", "")
+                        acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                        self.connection.sendall(f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {acc}\\r\\n\\r\\n".encode())
+                        try:
+                            if p == "/memory":
+                                ws_send(self.connection, json.dumps({"inuse": 0, "oslimit": 0}))
+                                time.sleep(0.05)
+                                ws_send(self.connection, json.dumps({"inuse": 73400320, "oslimit": 0}))
+                            elif p == "/traffic":
+                                ws_send(self.connection, json.dumps({"up": 2048, "down": 6144}))
+                            time.sleep(0.2)
+                        except Exception:
+                            pass
+                        finally:
+                            self.close_connection = True
+                        return
+                    if p == "/version": self.send_json(200, {"version": "v1.19.34-flicker"})
+                    elif p == "/configs": self.send_json(200, cfg_state)
+                    elif p == "/proxies":
+                        proxies = {"Proxy": {"name": "Proxy", "type": "Selector", "now": selected["Proxy"], "all": nodes}}
+                        for n in nodes:
+                            proxies[n] = {"name": n, "type": "HTTP", "alive": True}
+                        self.send_json(200, {"proxies": proxies})
+                    else:
+                        self.send_json(200, {})
+                def do_PUT(self):
+                    if not self.ok_auth(): return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode() or "{}")
+                    p = urlparse(self.path).path
+                    if p.startswith("/proxies/"):
+                        grp = unquote(p[len("/proxies/"):])
+                        if grp == "Proxy" and body.get("name") in nodes:
+                            selected["Proxy"] = body["name"]
+                            self.send_response(204)
+                            self.end_headers()
+                            return
+                    self.send_json(200, {})
+
+            signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+            srv = Server(("127.0.0.1", port), H)
+            srv.serve_forever()
+            """
+        try Data(mockScript.utf8).write(to: mockBin, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+        let server = try await TestLocalHTTPServer.start()
+        defer { server.stop() }
+        let yamlV1 = """
+            mode: rule
+            proxies:
+              - name: HK-01
+                type: http
+                server: 127.0.0.1
+                port: 1
+              - name: JP-02
+                type: http
+                server: 127.0.0.1
+                port: 2
+            proxy-groups:
+              - name: Proxy
+                type: select
+                proxies: [HK-01, JP-02]
+            rules:
+              - MATCH,Proxy
+            """
+        server.setRoute(
+            "/sub.yaml",
+            body: Data(yamlV1.utf8),
+            headers: ["Subscription-Userinfo": "upload=100; download=200; total=10000"])
+
+        let state = AppState(storage: storage)
+        state.settings.controller.port = try freeLoopbackPort()
+        state.settings.proxy.listeners.mixed = .init(number: try freeLoopbackPort(), enabled: true)
+        try await state.installTestCoreBinary(url: mockBin)
+        try await state.addRemoteSubscription(
+            name: "ZeroFlickerSub", url: server.url(for: "/sub.yaml"), proxyRoute: .direct)
+        let subID = try XCTUnwrap(state.subscriptions.first?.id)
+
+        state.isPopoverVisible = true
+        await state.startCore()
+        let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        await state.selectProxy(group: "Proxy", proxy: "JP-02")
+        XCTAssertEqual(state.proxyGroups.first { $0.name == "Proxy" }?.selected, "JP-02")
+
+        // 1. Unchanged YAML refresh must NEVER flip `isCoreLifecycleBusy` to `true` or spawn `mihomo -t`
+        try? FileManager.default.removeItem(at: validateLogURL)
+        server.setRoute(
+            "/sub.yaml",
+            body: Data(yamlV1.utf8),
+            headers: ["Subscription-Userinfo": "upload=512; download=1024; total=10000"])
+
+        @MainActor
+        final class RefreshFlickerProbe {
+            let state: AppState
+            var active = true
+            var busyEverBecameTrue = false
+            var sawZeroMemoryDuringRestart = false
+            var sawEmptyWaveformDuringRestart = false
+            var observedProxySelections: [String] = []
+
+            init(state: AppState) {
+                self.state = state
+            }
+
+            func observeBusy() {
+                guard active else { return }
+                if state.isCoreLifecycleBusy {
+                    busyEverBecameTrue = true
+                }
+                withObservationTracking {
+                    _ = state.isCoreLifecycleBusy
+                } onChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.observeBusy()
+                    }
+                }
+            }
+
+            func observeRestartStability() {
+                guard active else { return }
+                if state.isCoreVisuallyActive {
+                    if state.memory.inUseBytes == 0 { sawZeroMemoryDuringRestart = true }
+                    if state.trafficHistory.isEmpty { sawEmptyWaveformDuringRestart = true }
+                }
+                if let sel = state.proxyGroups.first(where: { $0.name == "Proxy" })?.selected {
+                    observedProxySelections.append(sel)
+                }
+                withObservationTracking {
+                    _ = state.coreState
+                    _ = state.memory
+                    _ = state.trafficHistory
+                    _ = state.proxyGroups
+                } onChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.observeRestartStability()
+                    }
+                }
+            }
+        }
+
+        let probe = RefreshFlickerProbe(state: state)
+        probe.observeBusy()
+
+        let unchangedErr = await state.refreshSubscription(
+            subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+        await Task.yield()
+        XCTAssertNil(unchangedErr)
+        XCTAssertFalse(
+            probe.busyEverBecameTrue,
+            "Refreshing an unchanged active subscription must never flip isCoreLifecycleBusy to true")
+        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        XCTAssertEqual(state.subscriptions.first { $0.id == subID }?.usage?.uploadBytes, 512)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: validateLogURL.path),
+            "Unchanged active subscription refresh must skip spawning redundant mihomo -t child process")
+
+        // 2. Changed YAML cold restart must preserve live memory & waveform across `.starting`
+        //    and must NEVER publish un-replayed default node `HK-01` before `JP-02` is replayed!
+        state.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
+        state.trafficHistory = [
+            TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096),
+            TrafficSample(uploadBytesPerSec: 2048, downloadBytesPerSec: 8192),
+        ]
+
+        probe.observeRestartStability()
+
+        let yamlV2 = """
+            mode: rule
+            proxies:
+              - name: HK-01
+                type: http
+                server: 127.0.0.1
+                port: 1
+              - name: JP-02
+                type: http
+                server: 127.0.0.1
+                port: 2
+              - name: SG-03
+                type: http
+                server: 127.0.0.1
+                port: 3
+            proxy-groups:
+              - name: Proxy
+                type: select
+                proxies: [HK-01, JP-02, SG-03]
+            rules:
+              - MATCH,Proxy
+            """
+        server.setRoute("/sub.yaml", body: Data(yamlV2.utf8))
+
+        let changedErr = await state.refreshSubscription(
+            subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+        await Task.yield()
+        probe.active = false
+        XCTAssertNil(changedErr)
+        XCTAssertNotEqual(state.coreState.runningInfo?.pid, initialPID)
+        XCTAssertFalse(
+            probe.sawZeroMemoryDuringRestart,
+            "Core restart (.starting) must preserve previous non-zero memory reading without flashing '—'")
+        XCTAssertFalse(
+            probe.sawEmptyWaveformDuringRestart,
+            "Core restart (.starting) must preserve waveform history without collapsing to a flat line")
+        XCTAssertFalse(
+            probe.observedProxySelections.contains("HK-01"),
+            "Proxy group replay must never flash default first node HK-01 before saved selection JP-02: \(probe.observedProxySelections)"
+        )
+        XCTAssertEqual(state.proxyGroups.first { $0.name == "Proxy" }?.selected, "JP-02")
+
+        // 3. Explicit stopCore() must still reset live metrics to zero cleanly
+        await state.stopCore()
+        XCTAssertEqual(state.memory.inUseBytes, 0)
+        XCTAssertTrue(state.trafficHistory.isEmpty)
+
+        await state.shutdown()
+    }
+
+    @MainActor
+    func testHelpToggleRowAndPopoverLayoutInvariants() async throws {
+        _ = NSApplication.shared
+
+        // 1. HelpInfoPopoverContent must measure exact 284pt width (260 + 12*2) and >= 40pt height
+        //    so macOS 15 / 26 NSPopover never collapses into a single-character column or clips text.
+        let zhHelp =
+            "启用后切换订阅、刷新当前订阅或保存覆写时优先通过 API 热重载配置而无需重启内核；若 TUN 网络参数发生变化将自动回退为安全重启。"
+        let enHelp =
+            "Applies subscription switches, subscription refreshes, and override saves via the core API without restarting the process; automatically falls back to a clean restart if TUN parameters change."
+
+        for sample in [zhHelp, enHelp] {
+            let popContentHost = NSHostingView(rootView: HelpInfoPopoverContent(text: sample))
+            popContentHost.layoutSubtreeIfNeeded()
+            let fit = popContentHost.fittingSize
+            XCTAssertEqual(
+                fit.width, 284, accuracy: 0.5,
+                "HelpInfoPopoverContent width must equal 260 + 12*2 = 284pt")
+            XCTAssertGreaterThanOrEqual(
+                fit.height, 40,
+                "Multi-line help popover content must wrap vertically without collapsing or clipping")
+        }
+
+        // 2. HelpToggleRow with `disabled: true` vs `disabled: false`:
+        //    underlying `NSSwitch.isEnabled` must reflect `disabled`, while the `?` help button
+        //    remains enabled and clickable even when the switch is disabled.
+        func findSwitches(in view: NSView) -> [NSSwitch] {
+            var out: [NSSwitch] = []
+            if let sw = view as? NSSwitch {
+                out.append(sw)
+            }
+            for sub in view.subviews {
+                out.append(contentsOf: findSwitches(in: sub))
+            }
+            return out
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false)
+        window.alphaValue = 0
+        defer {
+            for child in window.childWindows ?? [] {
+                child.orderOut(nil)
+            }
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+
+        var disabledVal = false
+        var enabledVal = true
+        var plainVal = true
+        let rowsStack = VStack(spacing: 8) {
+            HelpToggleRow(
+                title: "热重载切换订阅时关闭连接",
+                isOn: Binding(get: { disabledVal }, set: { disabledVal = $0 }),
+                disabled: true,
+                helpText: "仅在启用「切换订阅时热重载配置」后生效，热重载切换订阅成功后关闭所有现有连接。",
+                en: false
+            )
+            HelpToggleRow(
+                title: "切换订阅时热重载配置",
+                isOn: Binding(get: { enabledVal }, set: { enabledVal = $0 }),
+                disabled: false,
+                helpText: zhHelp,
+                en: false
+            )
+            HelpToggleRow(
+                title: "切换代理/模式时关闭连接",
+                isOn: Binding(get: { plainVal }, set: { plainVal = $0 }),
+                en: false
+            )
+        }
+        .padding(16)
+        .frame(width: 500)
+
+        let rowHost = NSHostingView(rootView: rowsStack)
+        window.contentView = rowHost
+        rowHost.layoutSubtreeIfNeeded()
+        let fitted = NSSize(width: 500, height: ceil(rowHost.fittingSize.height))
+        window.setContentSize(fitted)
+        rowHost.frame = NSRect(origin: .zero, size: fitted)
+        rowHost.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        window.orderFront(nil)
+        try await Task.sleep(for: .milliseconds(30))
+        rowHost.layoutSubtreeIfNeeded()
+
+        let switches = findSwitches(in: rowHost).sorted {
+            let y0 = $0.convert($0.bounds.origin, to: nil).y
+            let y1 = $1.convert($1.bounds.origin, to: nil).y
+            return y0 > y1
+        }
+        XCTAssertEqual(switches.count, 3, "Expected 3 NSSwitch controls across the 3 HelpToggleRow instances")
+        XCTAssertFalse(switches[0].isEnabled, "Disabled HelpToggleRow must set NSSwitch.isEnabled = false")
+        XCTAssertTrue(switches[1].isEnabled, "Enabled HelpToggleRow must set NSSwitch.isEnabled = true")
+        XCTAssertTrue(switches[2].isEnabled, "Unconditional HelpToggleRow must set NSSwitch.isEnabled = true")
+
+        // Verify right-edge alignment across all switches (with and without `?` button)
+        let maxXs = switches.map { $0.convert(NSPoint(x: $0.bounds.maxX, y: 0), to: rowHost).x }
+        XCTAssertEqual(maxXs[0], maxXs[1], accuracy: 1.0)
+        XCTAssertEqual(maxXs[1], maxXs[2], accuracy: 1.0)
+
+        // Click the `?` button on the disabled top row via real NSEvent and verify NSPopover opens
+        let topRowMidY = switches[0].convert(NSPoint(x: 0, y: switches[0].bounds.midY), to: nil).y
+        let titleWidth = ("热重载切换订阅时关闭连接" as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        ]).width
+        let helpButtonPoint = NSPoint(x: 16 + titleWidth + 14, y: topRowMidY)
+        let childWindowsBefore = window.childWindows?.count ?? 0
+
+        let downEvent = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: helpButtonPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1.0))
+        let upEvent = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: helpButtonPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0.0))
+        window.sendEvent(downEvent)
+        window.sendEvent(upEvent)
+
+        for _ in 0..<25 where (window.childWindows?.count ?? 0) <= childWindowsBefore {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThan(
+            window.childWindows?.count ?? 0,
+            childWindowsBefore,
+            "Clicking '?' on a disabled HelpToggleRow must still present its NSPopover child window")
+        XCTAssertFalse(disabledVal, "Clicking '?' must not mutate the disabled switch binding")
     }
 }
 

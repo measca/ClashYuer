@@ -7,6 +7,8 @@ public struct NodesPanelView: View {
     public let maxGroupsHeight: CGFloat
     public let openWindow: @MainActor (FeatureWindowKind) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showLifecycleBusyDimming = false
+    @State private var busyDimmingTask: Task<Void, Never>?
 
     public init(
         state: AppState,
@@ -38,7 +40,11 @@ public struct NodesPanelView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            NetworkDashboardHeroCard(state: state, sidePanel: sidePanel, openWindow: openWindow)
+            NetworkDashboardHeroCard(
+                state: state,
+                sidePanel: sidePanel,
+                showLifecycleBusyDimming: showLifecycleBusyDimming,
+                openWindow: openWindow)
 
             controlDockRow
                 .padding(.horizontal, 10)
@@ -63,7 +69,11 @@ public struct NodesPanelView: View {
                 } else if state.activeMode == .direct {
                     directModeNotice
                 } else {
-                    NodesGroupsListView(state: state, sidePanel: sidePanel, maxListHeight: maxGroupsHeight)
+                    NodesGroupsListView(
+                        state: state,
+                        sidePanel: sidePanel,
+                        maxListHeight: maxGroupsHeight,
+                        showLifecycleBusyDimming: showLifecycleBusyDimming)
                 }
             }
             .padding(.horizontal, 8)
@@ -80,10 +90,26 @@ public struct NodesPanelView: View {
             )
             .frame(height: 240)
         }
+        .onChange(of: state.isCoreLifecycleBusy, initial: true) { _, isBusy in
+            busyDimmingTask?.cancel()
+            busyDimmingTask = nil
+            if isBusy {
+                busyDimmingTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                    showLifecycleBusyDimming = true
+                }
+            } else {
+                showLifecycleBusyDimming = false
+            }
+        }
         .onChange(of: state.activeMode) { _, _ in
             sidePanel.close()
         }
         .onDisappear {
+            busyDimmingTask?.cancel()
+            busyDimmingTask = nil
+            showLifecycleBusyDimming = false
             sidePanel.close()
         }
     }
@@ -114,7 +140,8 @@ public struct NodesPanelView: View {
                         title: title,
                         symbol: symbol,
                         selected: selected,
-                        disabled: state.isCoreLifecycleBusy || !state.coreState.isRunning
+                        disabled: state.isCoreLifecycleBusy || !state.coreState.isRunning,
+                        dimmed: showLifecycleBusyDimming || !state.coreState.isRunning
                     ) {
                         Task { await state.setMode(mode) }
                     }
@@ -132,6 +159,8 @@ public struct NodesPanelView: View {
                     tintFill: AppTheme.accentFill(for: colorScheme),
                     isOn: proxyOn,
                     disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy
+                        || (!proxyOn && !proxyAvailable),
+                    dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy
                         || (!proxyOn && !proxyAvailable),
                     tooltip: proxyAvailable
                         ? state.t("settings.systemProxy", fallback: en ? "System Proxy" : "系统代理")
@@ -151,6 +180,7 @@ public struct NodesPanelView: View {
                     tintFill: AppTheme.greenFill(for: colorScheme),
                     isOn: tunOn,
                     disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy,
+                    dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy,
                     tooltip: state.coreState.isRunning
                         ? (en ? "TUN Virtual Interface" : "TUN 虚拟网卡接管")
                         : (tunPreferenceOn
@@ -270,6 +300,7 @@ private struct ModeSegmentButton: View {
     let symbol: String
     let selected: Bool
     let disabled: Bool
+    let dimmed: Bool
     let action: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -309,7 +340,7 @@ private struct ModeSegmentButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
+        .opacity(dimmed ? 0.45 : 1)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { isHovered = $0 }
     }
@@ -322,6 +353,7 @@ private struct ControlPillButton: View {
     let tintFill: Color
     let isOn: Bool
     let disabled: Bool
+    let dimmed: Bool
     let tooltip: String
     let action: @MainActor () -> Void
 
@@ -371,7 +403,7 @@ private struct ControlPillButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
+        .opacity(dimmed ? 0.45 : 1)
         .help(tooltip)
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .onHover { isHovered = $0 }
@@ -385,6 +417,7 @@ private struct NodesGroupsListView: View {
     let state: AppState
     let sidePanel: ProxyGroupSidePanelController
     let maxListHeight: CGFloat
+    let showLifecycleBusyDimming: Bool
     private let groupHeight: CGFloat = 26
     private let rowSpacing: CGFloat = 1
 
@@ -458,6 +491,10 @@ private struct NodesGroupsListView: View {
                                             && !state.isCoreLifecycleBusy
                                             && !state.isTestingAllGroups
                                             && !state.testingProxies.contains(group.name),
+                                        dimTestButton: !state.coreState.isRunning
+                                            || showLifecycleBusyDimming
+                                            || state.isTestingAllGroups
+                                            || state.testingProxies.contains(group.name),
                                         language: state.language,
                                         onToggle: { sidePanel.toggleGroup(group.name) },
                                         onTestLatency: { Task { await state.testGroupLatency(group: group) } }
@@ -514,7 +551,7 @@ private struct NodesGroupsListView: View {
                         || !state.testingProxies.isEmpty
                 )
                 .opacity(
-                    (!state.coreState.isRunning || count == 0 || state.isCoreLifecycleBusy
+                    (!state.coreState.isRunning || count == 0 || showLifecycleBusyDimming
                         || !state.testingProxies.isEmpty) ? 0.35 : 1
                 )
                 .help(en ? "Test All Latency" : "全部测速")
@@ -533,6 +570,7 @@ private struct ProxyGroupInlineRow: View {
     let latencyStatus: ProxyLatencyStatus
     let isTesting: Bool
     let canTestLatency: Bool
+    let dimTestButton: Bool
     let language: AppLanguage
     let onToggle: @MainActor () -> Void
     let onTestLatency: @MainActor () -> Void
@@ -597,7 +635,7 @@ private struct ProxyGroupInlineRow: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canTestLatency)
-                .opacity(canTestLatency ? 1 : 0.35)
+                .opacity(dimTestButton ? 0.35 : 1)
                 .help(en ? "Test Latency" : "测速")
                 .onHover { isTestHovered = $0 }
             }

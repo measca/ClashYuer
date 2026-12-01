@@ -1375,6 +1375,312 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.shutdown()
     }
 
+    // MARK: - 10. Latency Concurrency Cap, Hot Reload Switching/Sync, and Scoped Connection Closing
+
+    @MainActor
+    func testClashPartyParitySettingsLatencyConcurrencyHotReloadAndConnectionClosing() async throws {
+        // 1. Defaults, legacy JSON compatibility, round-trip persistence, and validation boundaries
+        let freshGeneral = GeneralSettings()
+        XCTAssertEqual(freshGeneral.latencyConcurrency, 24)
+        XCTAssertFalse(freshGeneral.hotReloadOnSubscriptionSwitch)
+        XCTAssertFalse(freshGeneral.closeConnectionsOnHotReload)
+        XCTAssertTrue(freshGeneral.autoCloseConnections)
+        XCTAssertFalse(freshGeneral.autoCloseGroupConnectionsOnly)
+
+        let legacyGeneral = try JSONDecoder().decode(
+            GeneralSettings.self,
+            from: Data(
+                #"{"launchAtLogin":false,"appearance":"system","language":"zh-Hans","menuDisplay":"icon_and_speed"}"#
+                    .utf8))
+        XCTAssertEqual(legacyGeneral.latencyConcurrency, 24)
+        XCTAssertFalse(legacyGeneral.hotReloadOnSubscriptionSwitch)
+        XCTAssertFalse(legacyGeneral.closeConnectionsOnHotReload)
+        XCTAssertTrue(legacyGeneral.autoCloseConnections)
+        XCTAssertFalse(legacyGeneral.autoCloseGroupConnectionsOnly)
+
+        let customGeneral = GeneralSettings(
+            latencyConcurrency: 8,
+            hotReloadOnSubscriptionSwitch: true,
+            closeConnectionsOnHotReload: true,
+            autoCloseConnections: false,
+            autoCloseGroupConnectionsOnly: true)
+        let encodedGeneral = try JSONEncoder().encode(customGeneral)
+        let decodedGeneral = try JSONDecoder().decode(GeneralSettings.self, from: encodedGeneral)
+        XCTAssertEqual(decodedGeneral, customGeneral)
+
+        var checkSettings = AppSettings()
+        checkSettings.general.latencyConcurrency = 0
+        XCTAssertThrowsError(try checkSettings.validate())
+        XCTAssertEqual(checkSettings.collectValidationEntries().map(\.fieldKey), ["latencyConcurrency"])
+        checkSettings.general.latencyConcurrency = 129
+        XCTAssertThrowsError(try checkSettings.validate())
+        checkSettings.general.latencyConcurrency = 1
+        XCTAssertNoThrow(try checkSettings.validate())
+        checkSettings.general.latencyConcurrency = 128
+        XCTAssertNoThrow(try checkSettings.validate())
+        XCTAssertEqual(SettingsValidationField.latencyConcurrency.tab, .general)
+
+        // Verify GeneralSettingsPage / SettingsWindowView mounts cleanly in both zh-Hans and English
+        let uiPreviewState = AppState(storage: makeTempStorage())
+        for lang in [AppLanguage.simplifiedChinese, .english] {
+            uiPreviewState.settings.general.language = lang
+            let host = NSHostingView(
+                rootView: SettingsWindowView(state: uiPreviewState, selection: SettingsTabBox()))
+            host.frame = NSRect(x: 0, y: 0, width: 700, height: 520)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.width, 0)
+        }
+
+        // 2. Spin up mock core supporting PUT /configs?force=true, per-node delay concurrency tracking,
+        //    and DELETE /connections vs DELETE /connections/<id> tracking.
+        let storage = makeTempStorage()
+        try storage.ensureDirectories()
+        let controllerPort = try freeLoopbackPort()
+        let mixedPort = try freeLoopbackPort()
+
+        let installID = UUID()
+        let binaryURL = storage.coreBinaryURL(engineID: "mihomo", id: installID)
+        try Self.writeHotReloadAndConnMockBinary(to: binaryURL)
+
+        let state = AppState(storage: storage)
+        defer { Task { @MainActor in await state.shutdown() } }
+        state.isPopoverVisible = true
+        state.settings.controller.port = controllerPort
+        state.settings.controller.secret = "hot-reload-secret"
+        state.settings.proxy.listeners.mixed = ListenerPort(number: mixedPort, enabled: true)
+        state.installations.append(
+            CoreInstallation(
+                id: installID, engineID: "mihomo", version: "v1.19.34-test",
+                binaryPath: binaryURL.path, sha256: "hr-sha"))
+        state.selectedInstallationID = installID
+
+        func fetchMockStats() async throws -> [String: Any] {
+            var req = URLRequest(
+                url: URL(string: "http://127.0.0.1:\(controllerPort)/test-hr-stats")!)
+            req.setValue("Bearer hot-reload-secret", forHTTPHeaderField: "Authorization")
+            let (data, _) = try await URLSession.shared.data(for: req)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        func postMockControl(_ payload: [String: Any]) async throws {
+            var req = URLRequest(
+                url: URL(string: "http://127.0.0.1:\(controllerPort)/test-hr-control")!)
+            req.httpMethod = "POST"
+            req.setValue("Bearer hot-reload-secret", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            _ = try await URLSession.shared.data(for: req)
+        }
+
+        let subAYAML = """
+            mode: rule
+            proxies:
+              - name: Node-1
+                type: ss
+              - name: Node-2
+                type: ss
+              - name: Node-3
+                type: ss
+              - name: Node-4
+                type: ss
+              - name: Node-5
+                type: ss
+              - name: Node-6
+                type: ss
+            proxy-groups:
+              - name: Proxy
+                type: select
+                proxies: [Node-1, Node-2, Node-3, Node-4, Node-5, Node-6]
+            rules:
+              - MATCH,Proxy
+            """
+        let subBYAML = """
+            mode: rule
+            proxies:
+              - name: US-01
+                type: ss
+              - name: SG-02
+                type: ss
+            proxy-groups:
+              - name: Proxy
+                type: select
+                proxies: [US-01, SG-02]
+            rules:
+              - MATCH,Proxy
+            """
+
+        try await state.addLocalSubscription(name: "Sub-A", yaml: subAYAML)
+        let subAID = try XCTUnwrap(state.subscriptions.first?.id)
+        try await state.addLocalSubscription(name: "Sub-B", yaml: subBYAML)
+        let subBID = try XCTUnwrap(state.subscriptions.first { $0.name == "Sub-B" }?.id)
+        if let bIdx = state.subscriptions.firstIndex(where: { $0.id == subBID }) {
+            state.subscriptions[bIdx].selectedNodes["Proxy"] = "SG-02"
+        }
+        state.selectedSubscriptionID = subAID
+        state.saveData()
+
+        await state.startCore()
+        let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+
+        // 3. Verify `latencyConcurrency = 2` caps concurrent `/proxies/<name>/delay` requests to <= 2
+        //    and saving GeneralSettings does NOT restart the running core.
+        state.generalSettings.latencyConcurrency = 2
+        state.generalSettings.latencyTestURL = "http://cp.cloudflare.com/generate_204?holdMs=120"
+        let saveGeneralErr = await state.saveSettingsAndSyncCore(
+            showErrorToast: false, showSavedToast: false)
+        XCTAssertNil(saveGeneralErr)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+
+        let groupA = try XCTUnwrap(state.proxyGroups.first { $0.name == "Proxy" })
+        XCTAssertEqual(groupA.nodes.count, 6)
+        await state.testGroupLatency(group: groupA)
+        let delayStats = try await fetchMockStats()
+        XCTAssertEqual(delayStats["delayCount"] as? Int, 6)
+        XCTAssertEqual(
+            delayStats["peakDelayInFlight"] as? Int,
+            2,
+            "latencyConcurrency = 2 must bound parallel per-node delay probes to 2 in-flight requests")
+
+        // 4. Hot reload on subscription switch:
+        //    Case A: hotReloadOnSubscriptionSwitch = true, closeConnectionsOnHotReload = false
+        try await postMockControl(["reset": true])
+        state.generalSettings.hotReloadOnSubscriptionSwitch = true
+        state.generalSettings.closeConnectionsOnHotReload = false
+        _ = await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false)
+
+        let switchBErr = await state.selectSubscription(subBID, showErrorToast: false)
+        XCTAssertNil(switchBErr)
+        XCTAssertEqual(
+            state.coreState.runningInfo?.pid,
+            initialPID,
+            "Hot-reload subscription switch must keep the same Mihomo PID alive")
+        XCTAssertEqual(state.coreState.runningInfo?.subscriptionID, subBID)
+        XCTAssertEqual(
+            state.proxyGroups.first { $0.name == "Proxy" }?.nodes.map(\.name),
+            ["US-01", "SG-02"])
+        XCTAssertEqual(
+            state.proxyGroups.first { $0.name == "Proxy" }?.selected,
+            "SG-02",
+            "Saved node selection must replay onto hot-reloaded subscription")
+
+        let statsAfterB = try await fetchMockStats()
+        XCTAssertEqual(statsAfterB["reloadCount"] as? Int, 1)
+        XCTAssertEqual(statsAfterB["lastReloadForce"] as? String, "true")
+        XCTAssertEqual(
+            statsAfterB["deleteAllCount"] as? Int,
+            0,
+            "closeConnectionsOnHotReload == false must preserve active connections across hot reload")
+
+        //    Case B: hotReloadOnSubscriptionSwitch = true, closeConnectionsOnHotReload = true
+        try await postMockControl(["reset": true])
+        state.generalSettings.closeConnectionsOnHotReload = true
+        _ = await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false)
+
+        let switchAErr = await state.selectSubscription(subAID, showErrorToast: false)
+        XCTAssertNil(switchAErr)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        let statsAfterA = try await fetchMockStats()
+        XCTAssertEqual(statsAfterA["reloadCount"] as? Int, 1)
+        XCTAssertEqual(
+            statsAfterA["deleteAllCount"] as? Int,
+            1,
+            "closeConnectionsOnHotReload == true must close all connections after subscription switch")
+
+        //    Case C: Refreshing active subscription & adding an override also prefer seamless hot reload,
+        //            WITHOUT closing connections even when closeConnectionsOnHotReload == true.
+        try await postMockControl(["reset": true])
+        let subARecord = try XCTUnwrap(state.subscriptions.first { $0.id == subAID })
+        let updatedSubAYAML = subAYAML.replacingOccurrences(of: "Node-6", with: "Node-6-Updated")
+        try await state.updateSubscription(subARecord, localYAML: updatedSubAYAML)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        XCTAssertTrue(
+            state.proxyGroups.first { $0.name == "Proxy" }?.nodes.map(\.name).contains("Node-6-Updated")
+                == true)
+        try await state.addOverride(
+            name: "IPv6On", yaml: "ipv6: true\n", enabledGlobally: true, showErrorToast: false)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        let statsAfterSync = try await fetchMockStats()
+        XCTAssertEqual(statsAfterSync["reloadCount"] as? Int, 2)
+        XCTAssertEqual(
+            statsAfterSync["deleteAllCount"] as? Int,
+            0,
+            "Active subscription update and override sync must not close connections on hot reload")
+
+        // 5. Scoped connection closing (`autoCloseConnections` & `autoCloseGroupConnectionsOnly`)
+        //    Mock `/connections` exposes 4 connections:
+        //      - conn-proxy-1: ["Node-1", "Proxy"]
+        //      - conn-proxy-2: ["Node-1", "Auto", "Proxy"]
+        //      - conn-direct:  ["DIRECT"]
+        //      - conn-extra:   ["Node-1", "ProxyExtra"] (must NOT match group "Proxy"!)
+        try await postMockControl(["reset": true])
+        state.generalSettings.autoCloseConnections = true
+        state.generalSettings.autoCloseGroupConnectionsOnly = false
+
+        // Selecting already-selected node or mode is a no-op for connection closing
+        let currentSel = try XCTUnwrap(state.proxyGroups.first { $0.name == "Proxy" }?.selected)
+        await state.selectProxy(group: "Proxy", proxy: currentSel)
+        await state.setMode(state.activeMode)
+        let statsNoOp = try await fetchMockStats()
+        XCTAssertEqual(statsNoOp["deleteAllCount"] as? Int, 0)
+        XCTAssertEqual((statsNoOp["deletedIDs"] as? [String]) ?? [], [])
+
+        // Global close on node change & mode change when `autoCloseGroupConnectionsOnly == false`
+        await state.selectProxy(group: "Proxy", proxy: "Node-2")
+        await state.setMode(.global)
+        let statsGlobalClose = try await fetchMockStats()
+        XCTAssertEqual(statsGlobalClose["deleteAllCount"] as? Int, 2)
+        XCTAssertEqual((statsGlobalClose["deletedIDs"] as? [String]) ?? [], [])
+
+        // Group-only close on node change (`triggerSelectProxy`) when `autoCloseGroupConnectionsOnly == true`,
+        // while `setMode` still closes all connections globally.
+        try await postMockControl(["reset": true])
+        state.generalSettings.autoCloseGroupConnectionsOnly = true
+        state.triggerSelectProxy(group: "Proxy", proxy: "Node-3")
+        let triggerDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < triggerDeadline {
+            let s = try await fetchMockStats()
+            if ((s["deletedIDs"] as? [String])?.count ?? 0) >= 2 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let statsGroupOnly = try await fetchMockStats()
+        XCTAssertEqual(statsGroupOnly["deleteAllCount"] as? Int, 0)
+        XCTAssertEqual(
+            Set((statsGroupOnly["deletedIDs"] as? [String]) ?? []),
+            Set(["conn-proxy-1", "conn-proxy-2"]),
+            "Group-scoped close must only terminate connections whose chains contain exact group 'Proxy'")
+
+        await state.setMode(.rule)
+        let statsAfterMode = try await fetchMockStats()
+        XCTAssertEqual(statsAfterMode["deleteAllCount"] as? Int, 1)
+
+        // Disabling `autoCloseConnections` suppresses connection closing on both node & mode switches
+        try await postMockControl(["reset": true])
+        state.generalSettings.autoCloseConnections = false
+        await state.selectProxy(group: "Proxy", proxy: "Node-4")
+        await state.setMode(.global)
+        let statsDisabledClose = try await fetchMockStats()
+        XCTAssertEqual(statsDisabledClose["deleteAllCount"] as? Int, 0)
+        XCTAssertEqual((statsDisabledClose["deletedIDs"] as? [String]) ?? [], [])
+
+        // 6. Hot-reload fallback & disabled toggle:
+        //    (a) If controller rejects `PUT /configs`, CoreManager falls back cleanly to process restart.
+        try await postMockControl(["failNextReload": true])
+        let fallbackErr = await state.selectSubscription(subBID, showErrorToast: false)
+        XCTAssertNil(fallbackErr)
+        let fallbackPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        XCTAssertNotEqual(
+            fallbackPID,
+            initialPID,
+            "Rejected PUT /configs must fall back seamlessly to a clean process restart")
+
+        //    (b) When `hotReloadOnSubscriptionSwitch == false`, switching subscriptions restarts core PID.
+        state.generalSettings.hotReloadOnSubscriptionSwitch = false
+        let restartSwitchErr = await state.selectSubscription(subAID, showErrorToast: false)
+        XCTAssertNil(restartSwitchErr)
+        let restartedPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        XCTAssertNotEqual(restartedPID, fallbackPID)
+    }
+
     // MARK: - Self-Contained Real Mihomo Protocol Test Executable
 
     private static func writeMockMihomoBinary(to url: URL) throws {
@@ -1618,6 +1924,293 @@ final class EndToEndIntegrationTests: XCTestCase {
                     self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
 
             server = ThreadedHTTPServer(("127.0.0.1", port), Handler)
+            signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+            server.serve_forever()
+            """
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(script.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    private static func writeHotReloadAndConnMockBinary(to url: URL) throws {
+        let script = """
+            #!/usr/bin/python3
+            import base64, hashlib, json, os, re, signal, sys, threading, time
+            from http.server import HTTPServer, BaseHTTPRequestHandler
+            from socketserver import ThreadingMixIn
+            from urllib.parse import urlparse, parse_qs, unquote
+
+            if "-v" in sys.argv:
+                print("Mihomo Meta v1.19.34-test darwin arm64")
+                sys.exit(0)
+
+            cfg_path = None
+            for i, a in enumerate(sys.argv):
+                if a == "-f" and i + 1 < len(sys.argv):
+                    cfg_path = sys.argv[i + 1]
+
+            if "-t" in sys.argv:
+                if not cfg_path or not os.path.exists(cfg_path):
+                    sys.exit(1)
+                sys.exit(0)
+
+            def load_text(p):
+                return open(p, "r", encoding="utf-8").read() if p and os.path.exists(p) else ""
+
+            def extract_from(txt, pattern, default):
+                m = re.search(pattern, txt, re.M)
+                return m.group(1).strip().strip('"').strip("'") if m else default
+
+            def parse_nodes(txt):
+                nodes = []
+                in_proxies = False
+                for line in txt.splitlines():
+                    if re.match(r'^proxies:\\s*$', line):
+                        in_proxies = True
+                        continue
+                    if in_proxies and re.match(r'^[^\\s#-][^:]*:', line):
+                        in_proxies = False
+                        continue
+                    if in_proxies:
+                        m = re.match(r'^\\s*(?:-\\s*)?name:\\s*(.+?)\\s*$', line)
+                        if m:
+                            nodes.append(m.group(1).strip().strip('"').strip("'"))
+                return nodes if nodes else ["HK-01"]
+
+            init_text = load_text(cfg_path)
+            ec = extract_from(init_text, r'^external-controller:\\s*(.+)$', '127.0.0.1:9090')
+            port = int(ec.split(':')[-1])
+            secret = extract_from(init_text, r'^secret:\\s*(.+)$', '')
+            mixed_port = int(extract_from(init_text, r'^mixed-port:\\s*(\\d+)', '7890'))
+            init_nodes = parse_nodes(init_text)
+
+            lock = threading.Lock()
+            state = {
+                "mode": extract_from(init_text, r'^mode:\\s*(.+)$', 'rule'),
+                "log-level": extract_from(init_text, r'^log-level:\\s*(.+)$', 'info'),
+                "allow-lan": extract_from(init_text, r'^allow-lan:\\s*(.+)$', 'false') == 'true',
+                "ipv6": extract_from(init_text, r'^ipv6:\\s*(.+)$', 'false') == 'true',
+                "mixed-port": mixed_port,
+                "port": 0,
+                "socks-port": 0,
+                "tun": {"enable": False},
+                "nodes": init_nodes,
+                "selected": init_nodes[0],
+                "delay_count": 0,
+                "delay_in_flight": 0,
+                "peak_delay_in_flight": 0,
+                "reload_count": 0,
+                "last_reload_force": "",
+                "fail_next_reload": False,
+                "delete_all_count": 0,
+                "deleted_ids": [],
+            }
+
+            class Server(ThreadingMixIn, HTTPServer):
+                daemon_threads = True
+                allow_reuse_address = True
+                def server_bind(self):
+                    super(HTTPServer, self).server_bind()
+                    self.server_name = "127.0.0.1"
+                    self.server_port = self.server_address[1]
+
+            class Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                def log_message(self, fmt, *args):
+                    pass
+
+                def check_auth(self):
+                    if secret and self.headers.get("Authorization") != f"Bearer {secret}":
+                        self.send_json(401, {"message": "unauthorized"})
+                        return False
+                    return True
+
+                def send_json(self, code, obj):
+                    body = json.dumps(obj).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def read_json(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+                def handle_ws(self, path):
+                    key = self.headers.get("Sec-WebSocket-Key", "")
+                    acc = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                    ).decode()
+                    self.connection.sendall(
+                        f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {acc}\\r\\n\\r\\n".encode()
+                    )
+                    try:
+                        for _ in range(3):
+                            if path == "/memory":
+                                d = json.dumps({"inuse": 16777216, "oslimit": 0}).encode("utf-8")
+                                self.connection.sendall(bytes([0x81, len(d)]) + d)
+                            elif path == "/traffic":
+                                d = json.dumps({"up": 0, "down": 0}).encode("utf-8")
+                                self.connection.sendall(bytes([0x81, len(d)]) + d)
+                            time.sleep(0.1)
+                    except Exception:
+                        pass
+                    finally:
+                        self.close_connection = True
+
+                def do_GET(self):
+                    if not self.check_auth():
+                        return
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    if self.headers.get("Upgrade", "").lower() == "websocket":
+                        self.handle_ws(parsed.path)
+                        return
+                    p = parsed.path
+                    if p == "/version":
+                        self.send_json(200, {"version": "v1.19.34-test"})
+                    elif p == "/configs":
+                        with lock:
+                            snap = {
+                                "mode": state["mode"],
+                                "log-level": state["log-level"],
+                                "allow-lan": state["allow-lan"],
+                                "ipv6": state["ipv6"],
+                                "mixed-port": state["mixed-port"],
+                                "port": 0,
+                                "socks-port": 0,
+                                "tun": state["tun"],
+                            }
+                        self.send_json(200, snap)
+                    elif p == "/proxies":
+                        with lock:
+                            nodes = list(state["nodes"])
+                            sel = state["selected"] if state["selected"] in nodes else nodes[0]
+                        proxies_map = {
+                            "GLOBAL": {"name": "GLOBAL", "type": "Selector", "now": "Proxy", "all": ["Proxy"]},
+                            "Proxy": {"name": "Proxy", "type": "Selector", "now": sel, "all": nodes},
+                        }
+                        for n in nodes:
+                            proxies_map[n] = {"name": n, "type": "Shadowsocks", "alive": True, "history": [{"time": "2026-11-25T13:00:00Z", "delay": 38}]}
+                        self.send_json(200, {"proxies": proxies_map})
+                    elif p.startswith("/proxies/") and p.endswith("/delay"):
+                        url_arg = qs.get("url", [""])[0]
+                        with lock:
+                            state["delay_count"] += 1
+                            state["delay_in_flight"] += 1
+                            if state["delay_in_flight"] > state["peak_delay_in_flight"]:
+                                state["peak_delay_in_flight"] = state["delay_in_flight"]
+                        try:
+                            if "holdMs=120" in url_arg:
+                                time.sleep(0.12)
+                            self.send_json(200, {"delay": 40})
+                        finally:
+                            with lock:
+                                state["delay_in_flight"] -= 1
+                    elif p == "/connections":
+                        with lock:
+                            sel = state["selected"]
+                        self.send_json(200, {
+                            "downloadTotal": 1000,
+                            "uploadTotal": 500,
+                            "connections": [
+                                {"id": "conn-proxy-1", "chains": [sel, "Proxy"]},
+                                {"id": "conn-proxy-2", "chains": [sel, "Auto", "Proxy"]},
+                                {"id": "conn-direct", "chains": ["DIRECT"]},
+                                {"id": "conn-extra", "chains": [sel, "ProxyExtra"]},
+                            ]
+                        })
+                    elif p == "/test-hr-stats":
+                        with lock:
+                            snap = {
+                                "delayCount": state["delay_count"],
+                                "peakDelayInFlight": state["peak_delay_in_flight"],
+                                "reloadCount": state["reload_count"],
+                                "lastReloadForce": state["last_reload_force"],
+                                "deleteAllCount": state["delete_all_count"],
+                                "deletedIDs": list(state["deleted_ids"]),
+                            }
+                        self.send_json(200, snap)
+                    else:
+                        self.send_json(200, {})
+
+                def do_PATCH(self):
+                    if not self.check_auth():
+                        return
+                    body = self.read_json()
+                    with lock:
+                        for k, v in body.items():
+                            state[k] = v
+                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+
+                def do_PUT(self):
+                    if not self.check_auth():
+                        return
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    body = self.read_json()
+                    if parsed.path == "/configs":
+                        with lock:
+                            if state["fail_next_reload"]:
+                                state["fail_next_reload"] = False
+                                fail = True
+                            else:
+                                fail = False
+                        if fail:
+                            self.send_json(500, {"message": "simulated hot reload failure"})
+                            return
+                        new_path = body.get("path", cfg_path)
+                        new_txt = load_text(new_path)
+                        new_nodes = parse_nodes(new_txt)
+                        with lock:
+                            state["reload_count"] += 1
+                            state["last_reload_force"] = qs.get("force", [""])[0]
+                            state["nodes"] = new_nodes
+                            state["selected"] = new_nodes[0]
+                            state["mode"] = extract_from(new_txt, r'^mode:\\s*(.+)$', state["mode"])
+                            state["ipv6"] = extract_from(new_txt, r'^ipv6:\\s*(.+)$', 'false') == 'true'
+                        self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+                        return
+                    if parsed.path.startswith("/proxies/") and "name" in body:
+                        with lock:
+                            state["selected"] = body["name"]
+                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+
+                def do_DELETE(self):
+                    if not self.check_auth():
+                        return
+                    p = urlparse(self.path).path
+                    with lock:
+                        if p == "/connections":
+                            state["delete_all_count"] += 1
+                        elif p.startswith("/connections/"):
+                            cid = unquote(p[len("/connections/"):])
+                            state["deleted_ids"].append(cid)
+                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+
+                def do_POST(self):
+                    if not self.check_auth():
+                        return
+                    p = urlparse(self.path).path
+                    body = self.read_json()
+                    if p == "/test-hr-control":
+                        with lock:
+                            if body.get("reset"):
+                                state["delay_count"] = 0
+                                state["peak_delay_in_flight"] = 0
+                                state["reload_count"] = 0
+                                state["last_reload_force"] = ""
+                                state["delete_all_count"] = 0
+                                state["deleted_ids"] = []
+                            if "failNextReload" in body:
+                                state["fail_next_reload"] = bool(body["failNextReload"])
+                        self.send_json(200, {"ok": True})
+                        return
+                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+
+            server = Server(("127.0.0.1", port), Handler)
             signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
             server.serve_forever()
             """
