@@ -1,15 +1,17 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Network
 import Synchronization
 
 /// Mihomo REST & WebSocket session with `Mutex` synchronization,
-/// immediate `URLSessionWebSocketTask` teardown, and fast ASCII ISO-8601 parsing.
+/// deterministic `NWConnection` loopback WebSocket teardown, and fast ASCII ISO-8601 parsing.
 public final class MihomoSession: Sendable {
-    public static let restMaxConnectionsPerHost = 64
+    public static let restMaxConnectionsPerHost = 128
 
     private struct SessionState {
         var restSession: URLSession?
-        var wsSession: URLSession?
+        var activeWebSockets: [UUID: LoopbackWebSocketClient] = [:]
         var isClosed = false
     }
 
@@ -29,16 +31,10 @@ public final class MihomoSession: Sendable {
         restConfig.urlCache = nil
         restConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
 
-        // Separate WebSocket session with generous idle timeout so quiet `/logs?level=warning` streams stay alive.
-        let wsConfig = URLSessionConfiguration.ephemeral
-        wsConfig.connectionProxyDictionary = [:]
-        wsConfig.httpMaximumConnectionsPerHost = 16
-        wsConfig.timeoutIntervalForRequest = 60
-
         self.state = Mutex(
             SessionState(
                 restSession: URLSession(configuration: restConfig),
-                wsSession: URLSession(configuration: wsConfig),
+                activeWebSockets: [:],
                 isClosed: false))
     }
 
@@ -47,17 +43,20 @@ public final class MihomoSession: Sendable {
     }
 
     public func close() {
-        let (restToInvalidate, wsToInvalidate) = state.withLock { s -> (URLSession?, URLSession?) in
-            guard !s.isClosed else { return (nil, nil) }
+        let (restToInvalidate, wsToClose) = state.withLock {
+            s -> (URLSession?, [LoopbackWebSocketClient]) in
+            guard !s.isClosed else { return (nil, []) }
             s.isClosed = true
             let rest = s.restSession
-            let ws = s.wsSession
+            let sockets = Array(s.activeWebSockets.values)
             s.restSession = nil
-            s.wsSession = nil
-            return (rest, ws)
+            s.activeWebSockets.removeAll()
+            return (rest, sockets)
         }
         restToInvalidate?.invalidateAndCancel()
-        wsToInvalidate?.invalidateAndCancel()
+        for ws in wsToClose {
+            ws.close()
+        }
     }
 
     // MARK: - Queries
@@ -290,6 +289,16 @@ public final class MihomoSession: Sendable {
         try await sendJSON(method: "PATCH", path: "/configs", body: ["log-level": level.rawValue])
     }
 
+    public func reloadConfig(path: String, force: Bool = true) async throws {
+        let query = force ? [URLQueryItem(name: "force", value: "true")] : []
+        try await sendJSON(
+            method: "PUT",
+            path: "/configs",
+            query: query,
+            body: ["path": path],
+            timeoutSeconds: 30)
+    }
+
     public func selectProxy(group: String, proxy: String) async throws {
         let encoded = encodePathSegment(group)
         try await sendJSON(method: "PUT", path: "/proxies/\(encoded)", body: ["name": proxy])
@@ -331,6 +340,51 @@ public final class MihomoSession: Sendable {
 
     public func closeAllConnections() async throws {
         try await send(method: "DELETE", path: "/connections")
+    }
+
+    public func closeConnections(inGroup group: String? = nil) async throws {
+        guard let group else {
+            try await closeAllConnections()
+            return
+        }
+        struct MinimalRootDTO: Decodable {
+            struct ItemDTO: Decodable {
+                let id: String
+                let chains: [String]?
+            }
+            let connections: [ItemDTO]?
+        }
+        let root = try await getJSON("/connections", timeoutSeconds: 10, as: MinimalRootDTO.self)
+        let targetIDs = (root.connections ?? []).compactMap { item -> String? in
+            guard let chains = item.chains, chains.contains(group) else { return nil }
+            return item.id
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        let maxBatchConcurrency = 20
+        var nextIndex = 0
+        await withTaskGroup(of: Void.self) { taskGroup in
+            while nextIndex < min(maxBatchConcurrency, targetIDs.count) {
+                let connID = targetIDs[nextIndex]
+                nextIndex += 1
+                taskGroup.addTask { [self] in
+                    try? await self.closeConnection(id: connID)
+                }
+            }
+            for await _ in taskGroup {
+                guard !Task.isCancelled else {
+                    taskGroup.cancelAll()
+                    return
+                }
+                if nextIndex < targetIDs.count {
+                    let connID = targetIDs[nextIndex]
+                    nextIndex += 1
+                    taskGroup.addTask { [self] in
+                        try? await self.closeConnection(id: connID)
+                    }
+                }
+            }
+        }
     }
 
     public func refreshProxyProvider(name: String) async throws {
@@ -486,8 +540,17 @@ public final class MihomoSession: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func sendJSON(method: String, path: String, body: [String: String]) async throws {
-        var req = try makeRequest(method: method, path: path)
+    private func sendJSON(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: [String: String],
+        timeoutSeconds: TimeInterval? = nil
+    ) async throws {
+        var req = try makeRequest(method: method, path: path, query: query)
+        if let timeoutSeconds {
+            req.timeoutInterval = timeoutSeconds
+        }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await performDataTask(req)
@@ -513,10 +576,30 @@ public final class MihomoSession: Sendable {
         }
     }
 
-    private static func abortWebSocket(_ ws: URLSessionWebSocketTask, code: URLSessionWebSocketTask.CloseCode)
-    {
-        ws.cancel(with: code, reason: nil)
-        (ws as URLSessionTask).cancel()
+    private func makeWebSocketTarget(path: String, query: [URLQueryItem]) throws -> String {
+        guard (1...65535).contains(endpoint.port), !endpoint.host.isEmpty else {
+            throw AppError.invalidInput(
+                "Invalid controller endpoint URL: \(endpoint.host):\(endpoint.port)\(path)")
+        }
+        var components = URLComponents()
+        components.scheme = "ws"
+        components.host = endpoint.host
+        components.port = endpoint.port
+        components.percentEncodedPath = path
+        if !query.isEmpty { components.queryItems = query }
+        guard components.url != nil else {
+            throw AppError.invalidInput(
+                "Invalid controller endpoint URL: \(endpoint.host):\(endpoint.port)\(path)")
+        }
+        let encodedPath = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
+        if let encodedQuery = components.percentEncodedQuery, !encodedQuery.isEmpty {
+            return "\(encodedPath)?\(encodedQuery)"
+        }
+        return encodedPath
+    }
+
+    private func unregisterWebSocket(_ id: UUID) {
+        _ = state.withLock { $0.activeWebSockets.removeValue(forKey: id) }
     }
 
     private func webSocketStream<T: Sendable>(
@@ -528,22 +611,36 @@ public final class MihomoSession: Sendable {
         makeDecoder: @escaping @Sendable () -> JSONDecoder = { JSONDecoder() },
         decode: @escaping @Sendable (Data, JSONDecoder) throws -> T
     ) -> AsyncThrowingStream<T, Error> {
-        let req: URLRequest
+        let requestTarget: String
         do {
-            req = try makeRequest(method: "GET", path: path, query: query, webSocket: true)
+            requestTarget = try makeWebSocketTarget(path: path, query: query)
         } catch {
             return AsyncThrowingStream { $0.finish(throwing: error) }
         }
+        let targetEndpoint = self.endpoint
         return AsyncThrowingStream(bufferingPolicy: bufferingPolicy) { continuation in
-            let wsTask = state.withLock { s -> URLSessionWebSocketTask? in
-                guard !s.isClosed, let session = s.wsSession else { return nil }
-                return session.webSocketTask(with: req)
+            let streamID = UUID()
+            let client: LoopbackWebSocketClient
+            do {
+                client = try LoopbackWebSocketClient(
+                    endpoint: targetEndpoint,
+                    requestTarget: requestTarget,
+                    maxMessageBytes: maxMessageBytes)
+            } catch {
+                continuation.finish(throwing: error)
+                return
             }
-            guard let ws = wsTask else {
+
+            let registered = self.state.withLock { s -> Bool in
+                guard !s.isClosed else { return false }
+                s.activeWebSockets[streamID] = client
+                return true
+            }
+            guard registered else {
+                client.close()
                 continuation.finish(throwing: AppError.cancelled)
                 return
             }
-            ws.maximumMessageSize = maxMessageBytes
 
             let pingTask: Task<Void, Never>? =
                 enableKeepalivePing
@@ -552,51 +649,29 @@ public final class MihomoSession: Sendable {
                         try? await Task.sleep(for: .seconds(25))
                         guard !Task.isCancelled else { break }
                         do {
-                            try await Self.sendPingWithTimeout(ws, timeoutSeconds: 10)
+                            try await client.sendKeepalivePing(timeoutSeconds: 10)
                         } catch {
-                            Self.abortWebSocket(ws, code: .goingAway)
+                            client.close()
                             break
                         }
                     }
                 }
                 : nil
 
-            let task = Task.detached(priority: .utility) {
+            let task = Task.detached(priority: .utility) { [weak self] in
                 let decoder = makeDecoder()
                 var lastLoggedWarningAt: ContinuousClock.Instant?
-                ws.resume()
                 defer {
                     pingTask?.cancel()
-                    Self.abortWebSocket(ws, code: .normalClosure)
+                    self?.unregisterWebSocket(streamID)
+                    client.close()
                 }
                 do {
+                    try await client.connectAndHandshake(timeoutSeconds: 10)
                     while !Task.isCancelled {
-                        let message = try await ws.receive()
+                        let messageData = try await client.receiveMessage()
                         do {
-                            let decoded: T
-                            switch message {
-                            case .data(let d):
-                                decoded = try decode(d, decoder)
-                            case .string(let s):
-                                var sCopy = s
-                                decoded = try withExtendedLifetime(sCopy) {
-                                    if let fast = try sCopy.withUTF8({ utf8 -> T? in
-                                        guard let base = utf8.baseAddress else {
-                                            return try decode(Data(), decoder)
-                                        }
-                                        let view = Data(
-                                            bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
-                                            count: utf8.count,
-                                            deallocator: .none)
-                                        return try decode(view, decoder)
-                                    }) {
-                                        return fast
-                                    }
-                                    return try decode(Data(sCopy.utf8), decoder)
-                                }
-                            @unknown default:
-                                continue
-                            }
+                            let decoded = try decode(messageData, decoder)
                             continuation.yield(decoded)
                         } catch {
                             let now = ContinuousClock.now
@@ -613,43 +688,17 @@ public final class MihomoSession: Sendable {
                     continuation.finish()
                 } catch {
                     if !Task.isCancelled {
-                        if let http = ws.response as? HTTPURLResponse,
-                            http.statusCode != 101,
-                            !(200...299).contains(http.statusCode)
-                        {
-                            continuation.finish(
-                                throwing: AppError.coreAPIError(
-                                    statusCode: http.statusCode,
-                                    message: "HTTP \(http.statusCode)"))
-                        } else {
-                            continuation.finish(throwing: error)
-                        }
+                        continuation.finish(throwing: error)
                     } else {
                         continuation.finish()
                     }
                 }
             }
-            continuation.onTermination = { _ in
+            continuation.onTermination = { [weak self] _ in
                 pingTask?.cancel()
                 task.cancel()
-                Self.abortWebSocket(ws, code: .normalClosure)
-            }
-        }
-    }
-
-    private static func sendPingWithTimeout(_ ws: URLSessionWebSocketTask, timeoutSeconds: Double)
-        async throws
-    {
-        let _: Bool = try await withAsyncTimeoutAndCancellation(
-            timeoutSeconds: timeoutSeconds,
-            timeoutError: { AppError.network("WebSocket keepalive ping timed out.") }
-        ) { finish in
-            ws.sendPing { error in
-                if let error {
-                    _ = finish(.failure(error))
-                } else {
-                    _ = finish(.success(true))
-                }
+                self?.unregisterWebSocket(streamID)
+                client.close()
             }
         }
     }
@@ -923,5 +972,546 @@ private struct DecodedConnectionSnapshot: Decodable {
             cache.prune(activeIDs: items.map(\.id))
         }
         self.snapshot = ConnectionSnapshot(downloadTotal: down, uploadTotal: up, connections: items)
+    }
+}
+
+// MARK: - Lightweight Loopback RFC 6455 WebSocket Client (Zero CFNetwork Retention)
+
+/// Direct `NWConnection` RFC 6455 client for local `ws://<host>:<port>` Mihomo streams.
+/// Bypasses `CFNetwork` (`URLSessionWebSocketTask` / `URLProtocol` / `ProxyConnectionEstablishment`)
+/// so frequent stream open/cancel cycles (e.g. `/memory` on Popover toggle) release 100% of memory immediately.
+internal final class LoopbackWebSocketClient: Sendable {
+    private static let wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private static let maxHandshakeHeaderBytes = 16 * 1024
+    private static let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+
+    private struct ClientState {
+        var isClosed = false
+        var readBuffer = Data()
+        var readOffset = 0
+        var fragmentBuffer = Data()
+        var isFragmenting = false
+        var pendingRead: OnceContinuation<Data>?
+        var pendingPong: (@Sendable (Result<Bool, Error>) -> Bool)?
+    }
+
+    private let endpoint: CoreControllerEndpoint
+    private let requestTarget: String
+    private let maxMessageBytes: Int
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "com.clashyuer.mihomo.ws", qos: .utility)
+    private let state = Mutex(ClientState())
+
+    init(endpoint: CoreControllerEndpoint, requestTarget: String, maxMessageBytes: Int) throws {
+        guard (1...65535).contains(endpoint.port),
+            let nwPort = NWEndpoint.Port(rawValue: UInt16(endpoint.port))
+        else {
+            throw AppError.invalidInput("Invalid WebSocket port: \(endpoint.port)")
+        }
+        self.endpoint = endpoint
+        self.requestTarget = requestTarget
+        self.maxMessageBytes = max(1024, maxMessageBytes)
+
+        let params = NWParameters.tcp
+        params.preferNoProxies = true
+        let nwHost: NWEndpoint.Host =
+            switch endpoint.host {
+            case "127.0.0.1": .ipv4(.loopback)
+            case "::1": .ipv6(.loopback)
+            default: NWEndpoint.Host(endpoint.host)
+            }
+        self.connection = NWConnection(host: nwHost, port: nwPort, using: params)
+    }
+
+    deinit {
+        close()
+    }
+
+    func close() {
+        let (shouldCancel, reader, pong) = state.withLock {
+            s -> (Bool, OnceContinuation<Data>?, (@Sendable (Result<Bool, Error>) -> Bool)?) in
+            guard !s.isClosed else { return (false, nil, nil) }
+            s.isClosed = true
+            s.readBuffer.removeAll(keepingCapacity: false)
+            s.readOffset = 0
+            s.fragmentBuffer.removeAll(keepingCapacity: false)
+            s.isFragmenting = false
+            let r = s.pendingRead
+            let p = s.pendingPong
+            s.pendingRead = nil
+            s.pendingPong = nil
+            return (true, r, p)
+        }
+        reader?.resume(throwing: AppError.cancelled)
+        _ = pong?(.failure(AppError.cancelled))
+        if shouldCancel {
+            connection.stateUpdateHandler = nil
+            connection.forceCancel()
+        }
+    }
+
+    func connectAndHandshake(timeoutSeconds: Double) async throws {
+        try await waitUntilReady(timeoutSeconds: timeoutSeconds)
+
+        var rng = SystemRandomNumberGenerator()
+        var keyBytes = [UInt8](repeating: 0, count: 16)
+        for idx in keyBytes.indices {
+            keyBytes[idx] = UInt8.random(in: 0...255, using: &rng)
+        }
+        let secKey = Data(keyBytes).base64EncodedString()
+        let expectedAccept = Data(
+            Insecure.SHA1.hash(data: Data((secKey + Self.wsGUID).utf8))
+        ).base64EncodedString()
+
+        let hostField: String
+        if endpoint.host.contains(":") && !endpoint.host.hasPrefix("[") {
+            hostField = "[\(endpoint.host)]:\(endpoint.port)"
+        } else {
+            hostField = "\(endpoint.host):\(endpoint.port)"
+        }
+
+        var requestLines = [
+            "GET \(requestTarget) HTTP/1.1",
+            "Host: \(hostField)",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: \(secKey)",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if !endpoint.secret.isEmpty {
+            requestLines.append("Authorization: Bearer \(endpoint.secret)")
+        }
+        let rawRequest = Data((requestLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        try await sendRaw(rawRequest, timeoutSeconds: timeoutSeconds)
+
+        let headerData = try await readHandshakeHeaders(timeoutSeconds: timeoutSeconds)
+        guard
+            let headerText = String(data: headerData, encoding: .utf8)
+                ?? String(data: headerData, encoding: .isoLatin1)
+        else {
+            throw AppError.network("Malformed HTTP response during WebSocket handshake.")
+        }
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else {
+            throw AppError.network("Empty HTTP status line during WebSocket handshake.")
+        }
+        let statusParts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard statusParts.count >= 2,
+            statusParts[0].hasPrefix("HTTP/1."),
+            let statusCode = Int(statusParts[1])
+        else {
+            throw AppError.network("Invalid HTTP status line during WebSocket handshake.")
+        }
+        guard statusCode == 101 else {
+            throw AppError.coreAPIError(statusCode: statusCode, message: "HTTP \(statusCode)")
+        }
+
+        var acceptHeader: String?
+        var hasUpgrade = false
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if name == "sec-websocket-accept" {
+                acceptHeader = value
+            } else if name == "upgrade", value.lowercased().contains("websocket") {
+                hasUpgrade = true
+            }
+        }
+        guard hasUpgrade, acceptHeader == expectedAccept else {
+            throw AppError.network("WebSocket handshake verification failed.")
+        }
+    }
+
+    func receiveMessage() async throws -> Data {
+        while true {
+            try Task.checkCancellation()
+            try await ensureBufferedBytes(2)
+            let (b0, b1) = state.withLock { s -> (UInt8, UInt8) in
+                let first = s.readBuffer[s.readBuffer.startIndex + s.readOffset]
+                let second = s.readBuffer[s.readBuffer.startIndex + s.readOffset + 1]
+                s.readOffset += 2
+                return (first, second)
+            }
+
+            let fin = (b0 & 0x80) != 0
+            let rsv = b0 & 0x70
+            let opcode = b0 & 0x0F
+            let masked = (b1 & 0x80) != 0
+            let len7 = Int(b1 & 0x7F)
+
+            if rsv != 0 {
+                throw AppError.network("Unsupported WebSocket extension bits (0x\(String(rsv, radix: 16))).")
+            }
+            if opcode >= 0x08 && (!fin || len7 > 125) {
+                throw AppError.network("Invalid WebSocket control frame.")
+            }
+
+            let payloadLength: Int
+            if len7 == 126 {
+                try await ensureBufferedBytes(2)
+                payloadLength = state.withLock { s in
+                    let base = s.readBuffer.startIndex + s.readOffset
+                    let hi = Int(s.readBuffer[base])
+                    let lo = Int(s.readBuffer[base + 1])
+                    s.readOffset += 2
+                    return (hi << 8) | lo
+                }
+            } else if len7 == 127 {
+                try await ensureBufferedBytes(8)
+                let rawLen: UInt64 = state.withLock { s in
+                    let base = s.readBuffer.startIndex + s.readOffset
+                    var v: UInt64 = 0
+                    for i in 0..<8 {
+                        v = (v << 8) | UInt64(s.readBuffer[base + i])
+                    }
+                    s.readOffset += 8
+                    return v
+                }
+                guard rawLen <= UInt64(maxMessageBytes) else {
+                    throw AppError.network("WebSocket frame exceeds \(maxMessageBytes) bytes.")
+                }
+                payloadLength = Int(rawLen)
+            } else {
+                payloadLength = len7
+            }
+
+            guard payloadLength <= maxMessageBytes else {
+                throw AppError.network("WebSocket frame exceeds \(maxMessageBytes) bytes.")
+            }
+
+            var maskKey: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
+            if masked {
+                try await ensureBufferedBytes(4)
+                maskKey = state.withLock { s in
+                    let base = s.readBuffer.startIndex + s.readOffset
+                    s.readOffset += 4
+                    return (
+                        s.readBuffer[base],
+                        s.readBuffer[base + 1],
+                        s.readBuffer[base + 2],
+                        s.readBuffer[base + 3]
+                    )
+                }
+            }
+
+            var payload: Data
+            if payloadLength > 0 {
+                try await ensureBufferedBytes(payloadLength)
+                payload = state.withLock { s in
+                    let start = s.readBuffer.startIndex + s.readOffset
+                    let slice = Data(s.readBuffer[start..<(start + payloadLength)])
+                    s.readOffset += payloadLength
+                    Self.compactReadBufferIfNeeded(&s)
+                    return slice
+                }
+                if masked {
+                    let keyArr = [maskKey.0, maskKey.1, maskKey.2, maskKey.3]
+                    payload.withUnsafeMutableBytes { buf in
+                        guard let ptr = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for i in 0..<buf.count {
+                            ptr[i] ^= keyArr[i & 3]
+                        }
+                    }
+                }
+            } else {
+                payload = Data()
+                state.withLock { Self.compactReadBufferIfNeeded(&$0) }
+            }
+
+            // Any valid frame from the peer proves connection liveness for keepalive ping waiters.
+            let pongWaiter = state.withLock { s -> (@Sendable (Result<Bool, Error>) -> Bool)? in
+                let w = s.pendingPong
+                s.pendingPong = nil
+                return w
+            }
+            _ = pongWaiter?(.success(true))
+
+            switch opcode {
+            case 0x08:  // Close
+                _ = try? await sendMaskedFrame(opcode: 0x08, payload: Data(), timeoutSeconds: 1)
+                close()
+                throw AppError.network("WebSocket closed by controller.")
+            case 0x09:  // Ping -> reply with masked Pong
+                try await sendMaskedFrame(opcode: 0x0A, payload: payload, timeoutSeconds: 5)
+            case 0x0A:  // Pong
+                continue
+            case 0x01, 0x02:  // Text or Binary
+                let wasFragmenting = state.withLock { $0.isFragmenting }
+                if wasFragmenting {
+                    throw AppError.network("Unexpected new WebSocket data frame before FIN.")
+                }
+                if fin {
+                    return payload
+                }
+                state.withLock { s in
+                    s.isFragmenting = true
+                    s.fragmentBuffer = payload
+                }
+            case 0x00:  // Continuation
+                let completed: Data? = try state.withLock { s in
+                    guard s.isFragmenting else {
+                        throw AppError.network("Unexpected WebSocket continuation frame.")
+                    }
+                    guard s.fragmentBuffer.count + payload.count <= self.maxMessageBytes else {
+                        throw AppError.network(
+                            "Fragmented WebSocket message exceeds \(self.maxMessageBytes) bytes.")
+                    }
+                    s.fragmentBuffer.append(payload)
+                    if fin {
+                        let full = s.fragmentBuffer
+                        s.fragmentBuffer.removeAll(keepingCapacity: false)
+                        s.isFragmenting = false
+                        return full
+                    }
+                    return nil
+                }
+                if let completed {
+                    return completed
+                }
+            default:
+                throw AppError.network("Unsupported WebSocket opcode 0x\(String(opcode, radix: 16)).")
+            }
+        }
+    }
+
+    func sendKeepalivePing(timeoutSeconds: Double) async throws {
+        let _: Bool = try await withAsyncTimeoutAndCancellation(
+            timeoutSeconds: timeoutSeconds,
+            timeoutError: { AppError.network("WebSocket keepalive ping timed out.") },
+            onTimeout: { [self] in
+                state.withLock { $0.pendingPong = nil }
+            },
+            onCancel: { [self] in
+                state.withLock { $0.pendingPong = nil }
+            }
+        ) { [self] finish in
+            let installed = state.withLock { s -> Bool in
+                guard !s.isClosed else { return false }
+                let prev = s.pendingPong
+                s.pendingPong = finish
+                _ = prev?(.success(true))
+                return true
+            }
+            guard installed else {
+                _ = finish(.failure(AppError.cancelled))
+                return
+            }
+            Task.detached(priority: .utility) { [self] in
+                do {
+                    try await sendMaskedFrame(
+                        opcode: 0x09, payload: Data(), timeoutSeconds: min(5, timeoutSeconds))
+                } catch {
+                    let cleared = state.withLock { s -> (@Sendable (Result<Bool, Error>) -> Bool)? in
+                        let w = s.pendingPong
+                        s.pendingPong = nil
+                        return w
+                    }
+                    _ = cleared?(.failure(error))
+                }
+            }
+        }
+    }
+
+    private static func compactReadBufferIfNeeded(_ s: inout ClientState) {
+        if s.readOffset >= s.readBuffer.count {
+            s.readBuffer.removeAll(keepingCapacity: s.readBuffer.count <= 65536)
+            s.readOffset = 0
+        } else if s.readOffset >= 8192 {
+            s.readBuffer.removeSubrange(0..<s.readOffset)
+            s.readOffset = 0
+        }
+    }
+
+    private func waitUntilReady(timeoutSeconds: Double) async throws {
+        let _: Bool = try await withAsyncTimeoutAndCancellation(
+            timeoutSeconds: timeoutSeconds,
+            timeoutError: { AppError.network("WebSocket connection timed out.") },
+            onTimeout: { [self] in close() },
+            onCancel: { [self] in close() }
+        ) { [self] finish in
+            let isAlreadyClosed = state.withLock { $0.isClosed }
+            if isAlreadyClosed {
+                _ = finish(.failure(AppError.cancelled))
+                return
+            }
+            connection.stateUpdateHandler = { [weak self] nwState in
+                switch nwState {
+                case .ready:
+                    if finish(.success(true)) {
+                        self?.connection.stateUpdateHandler = nil
+                    }
+                case .failed(let err):
+                    if finish(.failure(AppError.network(err.localizedDescription))) {
+                        self?.close()
+                    }
+                case .cancelled:
+                    _ = finish(.failure(AppError.cancelled))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+    }
+
+    private func readHandshakeHeaders(timeoutSeconds: Double) async throws -> Data {
+        let deadline = ContinuousClock.now + .milliseconds(Int(max(100, timeoutSeconds * 1000)))
+        while true {
+            try Task.checkCancellation()
+            let foundHeader: Data? = try state.withLock { s in
+                if s.isClosed { throw AppError.cancelled }
+                let unread = s.readBuffer[s.readOffset..<s.readBuffer.count]
+                if let range = unread.range(of: Self.headerTerminator) {
+                    let headerSlice = Data(unread[unread.startIndex..<range.lowerBound])
+                    s.readOffset = range.upperBound - s.readBuffer.startIndex
+                    Self.compactReadBufferIfNeeded(&s)
+                    return headerSlice
+                }
+                if unread.count > Self.maxHandshakeHeaderBytes {
+                    throw AppError.network("WebSocket handshake response exceeded maximum header size.")
+                }
+                return nil
+            }
+            if let foundHeader {
+                return foundHeader
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) * 1e-18
+            guard secs > 0.01 else {
+                close()
+                throw AppError.network("WebSocket handshake timed out.")
+            }
+            let chunk: Data = try await withAsyncTimeoutAndCancellation(
+                timeoutSeconds: secs,
+                timeoutError: { AppError.network("WebSocket handshake timed out.") },
+                onTimeout: { [self] in close() },
+                onCancel: { [self] in close() }
+            ) { [self] finish in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) {
+                    data, _, isComplete, error in
+                    if let error {
+                        _ = finish(.failure(AppError.network(error.localizedDescription)))
+                        return
+                    }
+                    if let data, !data.isEmpty {
+                        _ = finish(.success(data))
+                    } else if isComplete {
+                        _ = finish(
+                            .failure(AppError.network("Connection closed during WebSocket handshake.")))
+                    } else {
+                        _ = finish(.success(Data()))
+                    }
+                }
+            }
+            if !chunk.isEmpty {
+                state.withLock { $0.readBuffer.append(chunk) }
+            }
+        }
+    }
+
+    private func ensureBufferedBytes(_ needed: Int) async throws {
+        while true {
+            try Task.checkCancellation()
+            let satisfied = try state.withLock { s -> Bool in
+                if s.isClosed { throw AppError.cancelled }
+                return (s.readBuffer.count - s.readOffset) >= needed
+            }
+            if satisfied { return }
+
+            let chunk = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                    let once = OnceContinuation(cont)
+                    let closedNow = state.withLock { s -> Bool in
+                        if s.isClosed { return true }
+                        s.pendingRead = once
+                        return false
+                    }
+                    if closedNow {
+                        once.resume(throwing: AppError.cancelled)
+                        return
+                    }
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+                        [weak self] data, _, isComplete, error in
+                        _ = self?.state.withLock { s -> Bool in
+                            s.pendingRead = nil
+                            return true
+                        }
+                        if let error {
+                            once.resume(throwing: AppError.network(error.localizedDescription))
+                            return
+                        }
+                        if let data, !data.isEmpty {
+                            once.resume(returning: data)
+                        } else if isComplete {
+                            once.resume(throwing: AppError.network("WebSocket stream EOF."))
+                        } else {
+                            once.resume(returning: Data())
+                        }
+                    }
+                }
+            } onCancel: { [self] in
+                close()
+            }
+            if !chunk.isEmpty {
+                state.withLock { $0.readBuffer.append(chunk) }
+            }
+        }
+    }
+
+    private func sendMaskedFrame(opcode: UInt8, payload: Data, timeoutSeconds: Double) async throws {
+        var rng = SystemRandomNumberGenerator()
+        let mask: [UInt8] = [
+            UInt8.random(in: 0...255, using: &rng),
+            UInt8.random(in: 0...255, using: &rng),
+            UInt8.random(in: 0...255, using: &rng),
+            UInt8.random(in: 0...255, using: &rng),
+        ]
+        var frame = Data()
+        frame.reserveCapacity(6 + payload.count)
+        frame.append(0x80 | (opcode & 0x0F))
+        if payload.count < 126 {
+            frame.append(0x80 | UInt8(payload.count))
+        } else if payload.count <= 65535 {
+            frame.append(0x80 | 126)
+            frame.append(UInt8((payload.count >> 8) & 0xFF))
+            frame.append(UInt8(payload.count & 0xFF))
+        } else {
+            frame.append(0x80 | 127)
+            let len64 = UInt64(payload.count)
+            for shift in stride(from: 56, through: 0, by: -8) {
+                frame.append(UInt8((len64 >> shift) & 0xFF))
+            }
+        }
+        frame.append(contentsOf: mask)
+        for (idx, byte) in payload.enumerated() {
+            frame.append(byte ^ mask[idx & 3])
+        }
+        try await sendRaw(frame, timeoutSeconds: timeoutSeconds)
+    }
+
+    private func sendRaw(_ data: Data, timeoutSeconds: Double) async throws {
+        let _: Bool = try await withAsyncTimeoutAndCancellation(
+            timeoutSeconds: timeoutSeconds,
+            timeoutError: { AppError.network("WebSocket write timed out.") },
+            onTimeout: { [self] in close() },
+            onCancel: { [self] in close() }
+        ) { [self] finish in
+            let isClosed = state.withLock { $0.isClosed }
+            if isClosed {
+                _ = finish(.failure(AppError.cancelled))
+                return
+            }
+            connection.send(
+                content: data,
+                completion: .contentProcessed { error in
+                    if let error {
+                        _ = finish(.failure(AppError.network(error.localizedDescription)))
+                    } else {
+                        _ = finish(.success(true))
+                    }
+                })
+        }
     }
 }
