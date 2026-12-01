@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/measca/ClashYuer/releases/latest"><img src="https://img.shields.io/github/v/release/measca/ClashYuer?style=flat-square&label=Release" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/macOS-26.0%2B-1f7a4c?style=flat-square" alt="macOS 26.0+" />
+    <img src="https://img.shields.io/badge/macOS-15.0%2B-1f7a4c?style=flat-square" alt="macOS 15.0+" />
     <img src="https://img.shields.io/badge/Swift-6.2-F05138?style=flat-square" alt="Swift 6.2" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="GPL-3.0 License" /></a>
     <a href="https://github.com/measca/ClashYuer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/measca/ClashYuer/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
@@ -35,7 +35,7 @@ Most desktop proxy managers rely on Electron or heavy cross-platform web contain
 
 ## Download & Installation
 
-Requirements: **macOS 26.0 or later** (Apple Silicon).
+Requirements: **macOS 15.0 or later** (Apple Silicon).
 
 - **Disk Image (Recommended)**: [ClashYuer.dmg](https://github.com/measca/ClashYuer/releases/latest/download/ClashYuer.dmg)
 - **ZIP Archive**: [ClashYuer.zip](https://github.com/measca/ClashYuer/releases/latest/download/ClashYuer.zip)
@@ -59,7 +59,7 @@ Full documentation is available at **[https://measca.github.io/ClashYuer/en/](ht
 
 ## Build from Source
 
-Requires macOS 26.0+, Xcode 26+ (Swift 6.2), and Python 3:
+Requires Xcode 26+ (Swift 6.2 toolchain, macOS 15.6+) and Python 3:
 
 ```bash
 # Run formatting checks and full test suite

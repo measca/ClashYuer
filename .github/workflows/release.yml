@@ -53,7 +53,7 @@ jobs:
           ZIP_SHA=$(awk '{print $1}' dist/ClashYuer.zip.sha256)
           cat <<EOF > dist/release-notes-header.md
           ### 系统要求 / System Requirements
-          - **macOS 26.0+** (Apple Silicon \`arm64\`)
+          - **macOS 15.0+** (Apple Silicon \`arm64\`)
           - 在线使用文档 / Documentation: https://measca.github.io/ClashYuer/
 
           ### 首次打开放行 / First Launch on macOS

@@ -4,7 +4,7 @@ Get ClashYuer installed and running on macOS in under three minutes.
 
 ## Requirements
 
-- **Operating System**: macOS 26.0 (Tahoe) or later
+- **Operating System**: macOS 15.0 (Sequoia) or later
 - **Architecture**: Apple Silicon (`arm64`)
 
 ## Install & Allow First Launch

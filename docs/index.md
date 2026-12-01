@@ -41,7 +41,7 @@ features:
 ---
 
 <div class="cy-install-box">
-  <h3>安装与首次打开说明（macOS 26.0+ · Apple Silicon）</h3>
+  <h3>安装与首次打开说明（macOS 15.0+ · Apple Silicon）</h3>
   <p>打开下载的 <code>ClashYuer.dmg</code> 并将应用拖入 <code>Applications</code> 文件夹。由于开源版本采用 Ad-hoc 签名（未接入付费公证），首次启动前请在终端执行一次以下命令解除下载隔离属性：</p>
 
 ```bash

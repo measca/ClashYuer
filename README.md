@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/measca/ClashYuer/releases/latest"><img src="https://img.shields.io/github/v/release/measca/ClashYuer?style=flat-square&label=Release" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/macOS-26.0%2B-1f7a4c?style=flat-square" alt="macOS 26.0+" />
+    <img src="https://img.shields.io/badge/macOS-15.0%2B-1f7a4c?style=flat-square" alt="macOS 15.0+" />
     <img src="https://img.shields.io/badge/Swift-6.2-F05138?style=flat-square" alt="Swift 6.2" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="GPL-3.0 License" /></a>
     <a href="https://github.com/measca/ClashYuer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/measca/ClashYuer/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
@@ -35,7 +35,7 @@
 
 ## 下载与安装
 
-系统要求：**macOS 26.0 及以上**（Apple Silicon 原生构建）。
+系统要求：**macOS 15.0 及以上**（Apple Silicon 原生构建）。
 
 - **推荐下载（拖拽安装镜像）**：[ClashYuer.dmg](https://github.com/measca/ClashYuer/releases/latest/download/ClashYuer.dmg)
 - **归档压缩包**：[ClashYuer.zip](https://github.com/measca/ClashYuer/releases/latest/download/ClashYuer.zip)
@@ -60,7 +60,7 @@
 
 ## 从源码编译与测试
 
-环境要求：macOS 26.0+、Xcode 26+（Swift 6.2 工具链）与 Python 3。
+环境要求：Xcode 26+（Swift 6.2 工具链，需 macOS 15.6+）与 Python 3。
 
 ```bash
 # 1. 运行代码格式检查与全量单元测试

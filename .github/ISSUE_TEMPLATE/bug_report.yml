@@ -18,7 +18,7 @@ body:
     id: macos_version
     attributes:
       label: macOS 版本与芯片架构
-      placeholder: "例如：macOS 26.2 (Apple M3)"
+      placeholder: "例如：macOS 15.7 / macOS 26.2 (Apple M3)"
     validations:
       required: true
   - type: input

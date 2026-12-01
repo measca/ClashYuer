@@ -22,7 +22,7 @@ hero:
 features:
   - icon: 🪶
     title: ~5 MB Pure Swift 6.2
-    details: Built natively with AppKit and SwiftUI for macOS 26+. Zero WebView containers and careful window lifecycle memory management.
+    details: Built natively with AppKit and SwiftUI for macOS 15+. Zero WebView containers and careful window lifecycle memory management.
   - icon: 🛡️
     title: Isolated Privileged TUN
     details: Dedicated ClashYuerHelper MachService manages utun routing with caller CDHash verification, route snapshots, and ownership-aware restoration.
@@ -41,7 +41,7 @@ features:
 ---
 
 <div class="cy-install-box">
-  <h3>First-Launch Note (macOS 26.0+ · Apple Silicon)</h3>
+  <h3>First-Launch Note (macOS 15.0+ · Apple Silicon)</h3>
   <p>Open <code>ClashYuer.dmg</code> and drag <code>ClashYuer.app</code> to <code>Applications</code>. Because open-source builds are ad-hoc signed, clear the macOS quarantine attribute once in Terminal before first launch:</p>
 
 ```bash
