@@ -299,6 +299,7 @@ struct OverridesSettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .onAppear {
             draft.loadIfNeeded(from: state)
         }
@@ -676,5 +677,6 @@ struct ResourcesSettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 }

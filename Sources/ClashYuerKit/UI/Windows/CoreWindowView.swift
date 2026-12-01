@@ -259,6 +259,7 @@ struct CoreMaintenancePage: View {
                 items: providers.filter { $0.kind == .rule })
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .background(HostWindowReader(box: hostWindow))
         .task(id: state.coreState) { await loadProviders() }
         .onAppear { state.refreshHelperStatus() }

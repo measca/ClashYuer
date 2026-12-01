@@ -50,7 +50,13 @@ enum POSIXSpawn {
             }
         }
         if let workDir {
-            guard posix_spawn_file_actions_addchdir(&actions, workDir.path) == 0 else {
+            let chdirStatus: Int32
+            if #available(macOS 26.0, *) {
+                chdirStatus = posix_spawn_file_actions_addchdir(&actions, workDir.path)
+            } else {
+                chdirStatus = posix_spawn_file_actions_addchdir_np(&actions, workDir.path)
+            }
+            guard chdirStatus == 0 else {
                 throw AppError.coreProcessFailed("Failed to set child working directory.")
             }
         }

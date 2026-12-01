@@ -52,8 +52,12 @@ enum NativeTextInputSanitizer {
     @MainActor
     static func sanitizeTextField(_ field: NSTextField) {
         field.isAutomaticTextCompletionEnabled = false
-        field.allowsWritingTools = false
-        field.allowsWritingToolsAffordance = false
+        if #available(macOS 15.2, *) {
+            field.allowsWritingTools = false
+        }
+        if #available(macOS 15.4, *) {
+            field.allowsWritingToolsAffordance = false
+        }
         if field.contentType == nil {
             field.contentType = .inertConfigurationInput
         }

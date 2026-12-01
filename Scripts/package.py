@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -41,10 +42,51 @@ contents = app / 'Contents'
 for name in ['MacOS', 'Resources', 'Library/HelperTools', 'Library/LaunchDaemons']:
     (contents / name).mkdir(parents=True)
 
+MINIMUM_MACOS_VERSION = '15.0'
+
+
+def resolve_macos_sdk_version() -> str:
+    sdk_ver = subprocess.check_output(
+        ['xcrun', '--sdk', 'macosx', '--show-sdk-version'],
+        text=True,
+    ).strip()
+    major = int(sdk_ver.split('.', 1)[0])
+    if major < 26:
+        raise SystemExit(f'Expected macOS 26+ SDK for native UI behavior, got {sdk_ver!r}')
+    return sdk_ver
+
+
+def stamp_macho_build_version(binary_path: Path, minos: str, sdk_version: str) -> None:
+    """Ensure SwiftPM swiftbuild executables carry the active Xcode SDK in LC_BUILD_VERSION."""
+    build_info = subprocess.check_output(
+        ['xcrun', 'vtool', '-show-build', str(binary_path)],
+        text=True,
+    )
+    tools = re.findall(r'^\s*tool\s+(\S+)\s*\n\s*version\s+(\S+)', build_info, re.MULTILINE)
+    subprocess.run(
+        ['/usr/bin/codesign', '--remove-signature', str(binary_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cmd = ['xcrun', 'vtool', '-set-build-version', 'macos', minos, sdk_version]
+    for tool_name, tool_ver in tools:
+        lowered = tool_name.lower()
+        if lowered in ('clang', 'swift', 'ld', 'lld'):
+            cmd += ['-tool', lowered, tool_ver]
+    cmd += ['-replace', '-output', str(binary_path), str(binary_path)]
+    subprocess.run(cmd, check=True)
+    os.chmod(binary_path, 0o755)
+
+
 main_exec_src = bin_dir / identity['executable']
 helper_exec_src = bin_dir / identity['helperExecutable']
-shutil.copy2(main_exec_src, contents / 'MacOS' / identity['executable'])
-shutil.copy2(helper_exec_src, contents / 'Library/HelperTools' / identity['helperExecutable'])
+main_exec_dst = contents / 'MacOS' / identity['executable']
+helper_exec_dst = contents / 'Library/HelperTools' / identity['helperExecutable']
+shutil.copy2(main_exec_src, main_exec_dst)
+shutil.copy2(helper_exec_src, helper_exec_dst)
+active_sdk_version = resolve_macos_sdk_version()
+stamp_macho_build_version(main_exec_dst, MINIMUM_MACOS_VERSION, active_sdk_version)
+stamp_macho_build_version(helper_exec_dst, MINIMUM_MACOS_VERSION, active_sdk_version)
 
 for target in ['ClashYuerKit']:
     name = 'ClashYuer_' + target + '.bundle'
@@ -61,7 +103,7 @@ info = {
     'CFBundlePackageType': 'APPL',
     'CFBundleShortVersionString': identity['version'],
     'CFBundleVersion': identity['build'],
-    'LSMinimumSystemVersion': '26.0',
+    'LSMinimumSystemVersion': MINIMUM_MACOS_VERSION,
     'LSUIElement': True,
     'NSPrincipalClass': 'NSApplication',
     'NSHighResolutionCapable': True,

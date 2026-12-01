@@ -1166,6 +1166,7 @@ private struct ConnectionDetailSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
         }
         .frame(
             width: NativeSheetGeometry.connectionDetail.width,

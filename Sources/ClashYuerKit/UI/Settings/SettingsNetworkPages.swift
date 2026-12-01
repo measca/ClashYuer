@@ -252,6 +252,7 @@ struct GeneralSettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 
     private func syncLatencyURLError() {
@@ -389,6 +390,7 @@ struct TunSettingsPage: View {
                 onPendingInputChange: { onPendingInputChange?("tun.routeExclude", $0) })
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 }
 
@@ -459,6 +461,7 @@ struct SystemProxySettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .onAppear {
             pacDraft.loadIfNeeded(from: state.storage)
             localPACScript = pacDraft.currentScript
@@ -533,6 +536,7 @@ struct NetworkRecoverySheet: View {
                     }
                 }
                 .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
 
                 if completed {
                     Label(
@@ -580,7 +584,7 @@ struct NetworkRecoverySheet: View {
             }
         }
         .frame(width: 480, height: 350)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .textBackgroundColor))
         .interactiveDismissDisabled(restoring)
         .onAppear { state.refreshHelperStatus() }
     }
@@ -690,6 +694,7 @@ struct ControllerSettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .confirmationDialog(
             en ? "Regenerate controller secret?" : "确认重新生成管理接口密钥？",
             isPresented: $confirmingResetSecret

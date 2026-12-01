@@ -89,6 +89,18 @@ def verify_all_macho_binaries(bundle: Path, identity: dict, require_timestamp: b
             raise SystemExit(f'{rel} is missing Hardened Runtime flag.')
         if require_timestamp and 'Timestamp=' not in details:
             raise SystemExit(f'{rel} is missing secure timestamp on signed release build.')
+        build_info = subprocess.check_output(
+            ['xcrun', 'vtool', '-show-build', str(target)],
+            text=True,
+        )
+        minos_match = re.search(r'^\s*minos\s+(\S+)$', build_info, re.MULTILINE)
+        sdk_match = re.search(r'^\s*sdk\s+(\S+)$', build_info, re.MULTILINE)
+        if not minos_match or minos_match.group(1) != '15.0':
+            found_minos = minos_match.group(1) if minos_match else None
+            raise SystemExit(f'{rel} has unexpected LC_BUILD_VERSION minos={found_minos!r} (expected 15.0).')
+        if not sdk_match or int(sdk_match.group(1).split('.', 1)[0]) < 26:
+            found_sdk = sdk_match.group(1) if sdk_match else None
+            raise SystemExit(f'{rel} has unexpected LC_BUILD_VERSION sdk={found_sdk!r} (expected >= 26.0).')
     return details_by_rel
 
 

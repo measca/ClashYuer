@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "ClashYuer",
     defaultLocalization: "zh-Hans",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v15)],
     products: [
         .executable(name: "ClashYuer", targets: ["ClashYuer"]),
         .executable(name: "ClashYuerHelper", targets: ["ClashYuerHelper"]),

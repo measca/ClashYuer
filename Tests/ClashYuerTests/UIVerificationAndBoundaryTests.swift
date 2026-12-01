@@ -1214,6 +1214,61 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             appearance: .darkAqua,
             to: outDir?.appendingPathComponent("settings_general_dark.png"))
 
+        // Verify grouped Forms hide scroll content backgrounds in both Light and Dark appearances
+        // so macOS 15 (Sequoia) and macOS 26 (Tahoe) render identical seamless window canvases.
+        func collectScrollViews(in root: NSView) -> [NSScrollView] {
+            var found: [NSScrollView] = []
+            if let sv = root as? NSScrollView {
+                found.append(sv)
+            }
+            for child in root.subviews {
+                found.append(contentsOf: collectScrollViews(in: child))
+            }
+            return found
+        }
+        func assertTransparentFormScrollViews<V: View>(
+            _ view: V, size: NSSize, label: String
+        ) {
+            for mode: NSAppearance.Name in [.aqua, .darkAqua] {
+                let win = NSWindow(
+                    contentRect: NSRect(origin: .zero, size: size),
+                    styleMask: [.titled, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false)
+                win.isReleasedWhenClosed = false
+                win.appearance = NSAppearance(named: mode)
+                let host = NSHostingView(
+                    rootView: view.environment(\.colorScheme, mode == .darkAqua ? .dark : .light))
+                win.contentView = host
+                host.layoutSubtreeIfNeeded()
+                win.displayIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+                let scrollViews = collectScrollViews(in: host)
+                XCTAssertFalse(
+                    scrollViews.isEmpty, "Expected mounted NSScrollView in \(label) (\(mode.rawValue))")
+                for sv in scrollViews {
+                    XCTAssertFalse(
+                        sv.drawsBackground,
+                        "NSScrollView in \(label) (\(mode.rawValue)) must keep drawsBackground == false")
+                }
+                win.contentView = nil
+                win.close()
+            }
+        }
+        assertTransparentFormScrollViews(
+            CoreWindowView(state: state), size: NSSize(width: 470, height: 550), label: "CoreWindowView")
+        assertTransparentFormScrollViews(
+            NetworkRecoverySheet(state: state), size: NSSize(width: 480, height: 350),
+            label: "NetworkRecoverySheet")
+        for tab in SettingsTab.allCases {
+            tabBox.tab = tab
+            assertTransparentFormScrollViews(
+                SettingsWindowView(state: state, selection: tabBox),
+                size: NSSize(width: 650, height: 550),
+                label: "SettingsWindowView.\(tab.rawValue)")
+        }
+        tabBox.tab = .general
+
         if let remoteSub = state.data.subscriptions.first(where: { $0.kind == .remote }) {
             try renderSwiftUI(
                 SourceEditorSheet(state: state, subscription: remoteSub),
@@ -2679,7 +2734,9 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             XCTAssertEqual(field.contentType, NSTextContentType.inertConfigurationInput)
             _ = window.makeFirstResponder(field)
             XCTAssertFalse(field.isAutomaticTextCompletionEnabled)
-            XCTAssertFalse(field.allowsWritingTools)
+            if #available(macOS 15.2, *) {
+                XCTAssertFalse(field.allowsWritingTools)
+            }
             try await Task.sleep(for: .milliseconds(60))
         }
         try await Task.sleep(for: .milliseconds(150))

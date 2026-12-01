@@ -733,14 +733,25 @@ public struct SettingsWindowView: View {
         }
         .frame(maxHeight: .infinity)
         .background {
-            let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
-            shape.fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: .black.opacity(0.075), radius: 12, x: 3)
-                .overlay {
-                    shape.stroke(
-                        Color.white.opacity(colorScheme == .dark ? 0.10 : 0.9),
-                        lineWidth: 1)
-                }
+            if #available(macOS 26.0, *) {
+                let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
+                shape.fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: .black.opacity(0.075), radius: 12, x: 3)
+                    .overlay {
+                        shape.stroke(
+                            Color.white.opacity(colorScheme == .dark ? 0.10 : 0.9),
+                            lineWidth: 1)
+                    }
+            } else {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                shape.fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: .black.opacity(0.075), radius: 12, x: 3)
+                    .overlay {
+                        shape.stroke(
+                            Color.white.opacity(colorScheme == .dark ? 0.10 : 0.9),
+                            lineWidth: 1)
+                    }
+            }
         }
         .padding(.leading, 8)
         .padding(.vertical, 8)
