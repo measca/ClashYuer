@@ -56,6 +56,7 @@ internal struct ValidatedCompileCache {
     let subscriptionYAMLSHA256: String
     let overrideYAMLs: [String]
     let settings: AppSettings
+    let ipv6Available: Bool?
     let compiled: CompiledCoreConfig
 }
 

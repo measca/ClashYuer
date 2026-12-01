@@ -236,6 +236,8 @@ public struct ListenerSettings: Codable, Equatable, Sendable {
 public struct GeneralSettings: Codable, Equatable, Sendable {
     public static let defaultLatencyTestURL = "http://www.gstatic.com/generate_204"
     public static let defaultLatencyTimeoutMs = 5000
+    public static let defaultLatencyConcurrency = 24
+    public static let latencyConcurrencyRange = 1...128
     public static let latencyTestURLPresets: [(label: String, url: String)] = [
         ("Gstatic (HTTP 204)", "http://www.gstatic.com/generate_204"),
         ("Cloudflare (HTTP 204)", "http://cp.cloudflare.com/generate_204"),
@@ -249,7 +251,12 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage
     public var menuDisplay: MenuDisplayMode
     public var latencyTestURL: String
+    public var latencyConcurrency: Int
     public var latencyTimeoutMs: Int
+    public var hotReloadOnSubscriptionSwitch: Bool
+    public var closeConnectionsOnHotReload: Bool
+    public var autoCloseConnections: Bool
+    public var autoCloseGroupConnectionsOnly: Bool
 
     public init(
         launchAtLogin: Bool = false,
@@ -257,14 +264,24 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
         language: AppLanguage = .simplifiedChinese,
         menuDisplay: MenuDisplayMode = .iconAndSpeed,
         latencyTestURL: String = GeneralSettings.defaultLatencyTestURL,
-        latencyTimeoutMs: Int = GeneralSettings.defaultLatencyTimeoutMs
+        latencyConcurrency: Int = GeneralSettings.defaultLatencyConcurrency,
+        latencyTimeoutMs: Int = GeneralSettings.defaultLatencyTimeoutMs,
+        hotReloadOnSubscriptionSwitch: Bool = false,
+        closeConnectionsOnHotReload: Bool = false,
+        autoCloseConnections: Bool = true,
+        autoCloseGroupConnectionsOnly: Bool = false
     ) {
         self.launchAtLogin = launchAtLogin
         self.appearance = appearance
         self.language = language
         self.menuDisplay = menuDisplay
         self.latencyTestURL = latencyTestURL
+        self.latencyConcurrency = latencyConcurrency
         self.latencyTimeoutMs = latencyTimeoutMs
+        self.hotReloadOnSubscriptionSwitch = hotReloadOnSubscriptionSwitch
+        self.closeConnectionsOnHotReload = closeConnectionsOnHotReload
+        self.autoCloseConnections = autoCloseConnections
+        self.autoCloseGroupConnectionsOnly = autoCloseGroupConnectionsOnly
     }
 
     public init(from decoder: any Decoder) throws {
@@ -277,7 +294,16 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
             language: c.decodeOrDefault(.language, default: .simplifiedChinese),
             menuDisplay: c.decodeOrDefault(.menuDisplay, default: .iconAndSpeed),
             latencyTestURL: decodedURL.isEmpty ? Self.defaultLatencyTestURL : decodedURL,
-            latencyTimeoutMs: c.decodeOrDefault(.latencyTimeoutMs, default: Self.defaultLatencyTimeoutMs))
+            latencyConcurrency: c.decodeOrDefault(
+                .latencyConcurrency, default: Self.defaultLatencyConcurrency),
+            latencyTimeoutMs: c.decodeOrDefault(.latencyTimeoutMs, default: Self.defaultLatencyTimeoutMs),
+            hotReloadOnSubscriptionSwitch: c.decodeOrDefault(
+                .hotReloadOnSubscriptionSwitch, default: false),
+            closeConnectionsOnHotReload: c.decodeOrDefault(
+                .closeConnectionsOnHotReload, default: false),
+            autoCloseConnections: c.decodeOrDefault(.autoCloseConnections, default: true),
+            autoCloseGroupConnectionsOnly: c.decodeOrDefault(
+                .autoCloseGroupConnectionsOnly, default: false))
     }
 
     public static func isValidLatencyTestURL(_ raw: String) -> Bool {
@@ -545,6 +571,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
                     message: en
                         ? "Latency test URL must use http:// or https:// with a valid host."
                         : "测速地址需为包含有效主机的 http:// 或 https:// 链接。"))
+        }
+        if !ignoringKeys.contains("latencyConcurrency"),
+            !GeneralSettings.latencyConcurrencyRange.contains(general.latencyConcurrency)
+        {
+            out.append(
+                ValidationEntry(
+                    id: "range-latencyConcurrency",
+                    fieldKey: "latencyConcurrency",
+                    message: en
+                        ? "Latency test concurrency must be between 1 and 128."
+                        : "延迟测试并发数需在 1–128 之间。"))
         }
         if !ignoringKeys.contains("latencyTimeout"), !(500...30000).contains(general.latencyTimeoutMs) {
             out.append(

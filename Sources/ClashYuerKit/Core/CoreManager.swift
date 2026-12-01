@@ -126,6 +126,13 @@ public struct RunningCoreInfo: Equatable, Sendable {
 public struct CoreStartOutcome: Sendable {
     public let info: RunningCoreInfo
     public let reusedRunning: Bool
+    public let hotReloaded: Bool
+
+    public init(info: RunningCoreInfo, reusedRunning: Bool, hotReloaded: Bool = false) {
+        self.info = info
+        self.reusedRunning = reusedRunning
+        self.hotReloaded = hotReloaded
+    }
 }
 
 public struct PreparedTunHandoff: Sendable {
@@ -318,6 +325,8 @@ public actor CoreManager {
     private var exitSource: DispatchSourceProcess?
     private var startupSession: MihomoSession?
     private var activeSession: MihomoSession?
+    private var activeTunPlan: HelperTunNetworkPlan?
+    private var activeTunSection: YAMLMapping?
     private var activeValidations: [UUID: @Sendable () -> Void] = [:]
     private var preemptEpoch: UInt64 = 0
     private var lifecycleGeneration: UInt64 = 0
@@ -438,6 +447,8 @@ public actor CoreManager {
     /// Validates a candidate configuration off the actor executor without `fsync`ing ephemeral files.
     public nonisolated func validateCandidate(
         installation: CoreInstallation,
+        subscriptionID: UUID? = nil,
+        runningInfo: RunningCoreInfo? = nil,
         subscriptionYAML: String,
         preparsedSubscription: YAMLMapping? = nil,
         overrideYAMLs: [String],
@@ -460,12 +471,41 @@ public actor CoreManager {
                 overrideYAMLs: overrideYAMLs,
                 settings: settings,
                 ipv6Available: ipv6Available))
+        if let runningInfo,
+            let subscriptionID,
+            runningInfo.engineID == installation.engineID,
+            runningInfo.installationID == installation.id,
+            runningInfo.subscriptionID == subscriptionID,
+            runningInfo.compiledSHA256 == compiled.sha256
+                || (runningInfo.hotPatchBaseSHA256 == compiled.hotPatchBaseSHA256
+                    && runningInfo.observedConfig.mode == compiled.effectiveMode
+                    && runningInfo.observedConfig.logLevel == compiled.effectiveLogLevel)
+        {
+            return compiled
+        }
         let candidateURL = storage.runtimeDir.appendingPathComponent(
             "config.candidate-\(UUID().uuidString).yaml")
         try AppStorage.writePrivateStringAtomically(compiled.yaml, to: candidateURL, durable: false)
         defer { try? FileManager.default.removeItem(at: candidateURL) }
         try await driver.validate(binaryURL: binaryURL, configURL: candidateURL, workDir: storage.runtimeDir)
         return compiled
+    }
+
+    public func reuseRunningIfUnchanged(
+        compiled: CompiledCoreConfig,
+        installation: CoreInstallation,
+        subscription: Subscription
+    ) async throws -> RunningCoreInfo? {
+        guard !isShuttingDown else { throw AppError.cancelled }
+        let entryPreemptEpoch = preemptEpoch
+        return try await lifecycleGate.withLock {
+            try Task.checkCancellation()
+            guard !self.isShuttingDown, self.preemptEpoch == entryPreemptEpoch else {
+                throw AppError.cancelled
+            }
+            return self.tryReuseRunningIfUnchanged(
+                compiled: compiled, installation: installation, subscription: subscription)?.info
+        }
     }
 
     private func tryReuseRunningIfUnchanged(
@@ -501,6 +541,7 @@ public actor CoreManager {
         ipv6Available: Bool? = nil,
         prevalidatedCompiled: CompiledCoreConfig? = nil,
         skipIfUnchanged: Bool = false,
+        preferHotReload: Bool = false,
         releaseOldTun: @Sendable () async -> Void = {},
         prepareNewTun: @Sendable (HelperTunNetworkPlan) async throws -> PreparedTunHandoff? = { _ in nil },
         onProcessSpawned: (@Sendable (pid_t) async -> Void)? = nil,
@@ -595,6 +636,96 @@ public actor CoreManager {
                     compiled: compiled, installation: installation, subscription: subscription)
             {
                 return reused
+            }
+
+            if preferHotReload,
+                let running = self.state.runningInfo,
+                let pid = self.currentProcess,
+                let session = self.activeSession,
+                running.engineID == installation.engineID,
+                running.installationID == installation.id,
+                running.endpoint == compiled.controllerEndpoint,
+                running.controllerAllowLAN == compiled.controllerAllowLAN,
+                running.tunEnabled == compiled.tunEnabled,
+                !compiled.tunEnabled
+                    || (running.tunDeviceName != nil
+                        && self.activeTunPlan == compiled.tunPlan
+                        && self.activeTunSection == compiled.tunSection)
+            {
+                var aliveStatus: Int32 = 0
+                let aliveReap = Self.waitpidNoEINTR(pid, &aliveStatus, WNOHANG)
+                if aliveReap == 0 && kill(pid, 0) == 0 {
+                    let configURL = self.storage.runtimeConfigURL
+                    let previousRuntimeYAML = try? String(contentsOf: configURL, encoding: .utf8)
+                    let launchSpec = try engineDriver.launchSpec(
+                        binaryURL: binaryURL,
+                        configURL: configURL,
+                        workDir: self.storage.runtimeDir,
+                        compiled: compiled,
+                        inheritedTunFD: compiled.tunEnabled ? Self.inheritedTunFD : nil,
+                        tunDeviceName: compiled.tunEnabled ? running.tunDeviceName : nil)
+                    let finalYAML = launchSpec.configOverrideYAML ?? compiled.yaml
+                    try AppStorage.writePrivateStringAtomically(finalYAML, to: configURL, durable: false)
+                    do {
+                        try await session.reloadConfig(path: configURL.path, force: true)
+                        let anyListenerEnabled =
+                            compiled.listeners.mixed.enabled
+                            || compiled.listeners.http.enabled
+                            || compiled.listeners.socks.enabled
+                        let observed =
+                            (try? await session.config(timeoutSeconds: 3.0))
+                            ?? CoreObservedConfig(
+                                mode: compiled.effectiveMode,
+                                tunEnabled: compiled.tunEnabled,
+                                allowLAN: anyListenerEnabled ? settings.proxy.allowLAN : false,
+                                ipv6: settings.proxy.ipv6,
+                                logLevel: compiled.effectiveLogLevel,
+                                mixedPort: compiled.listeners.mixed.enabled
+                                    ? compiled.listeners.mixed.number : 0,
+                                httpPort: compiled.listeners.http.enabled
+                                    ? compiled.listeners.http.number : 0,
+                                socksPort: compiled.listeners.socks.enabled
+                                    ? compiled.listeners.socks.number : 0)
+                        var postStatus: Int32 = 0
+                        let postReap = Self.waitpidNoEINTR(pid, &postStatus, WNOHANG)
+                        if postReap == 0 && kill(pid, 0) == 0 {
+                            let info = RunningCoreInfo(
+                                pid: pid,
+                                engineID: installation.engineID,
+                                installationID: installation.id,
+                                subscriptionID: subscription.id,
+                                compiledSHA256: compiled.sha256,
+                                hotPatchBaseSHA256: compiled.hotPatchBaseSHA256,
+                                version: running.version,
+                                endpoint: compiled.controllerEndpoint,
+                                controllerAllowLAN: compiled.controllerAllowLAN,
+                                listeners: compiled.listeners,
+                                tunEnabled: compiled.tunEnabled,
+                                tunDeviceName: running.tunDeviceName,
+                                autoDNSAllowed: compiled.autoDNSAllowed,
+                                tunDNSServers: compiled.tunDNSServers,
+                                providerPaths: compiled.providerPaths,
+                                observedConfig: observed)
+                            self.activeTunPlan = compiled.tunEnabled ? compiled.tunPlan : nil
+                            self.activeTunSection = compiled.tunEnabled ? compiled.tunSection : nil
+                            self.state = .running(info)
+                            return CoreStartOutcome(info: info, reusedRunning: false, hotReloaded: true)
+                        }
+                    } catch {
+                        if error is CancellationError
+                            || (error as? AppError) == .cancelled
+                            || self.isShuttingDown
+                            || self.preemptEpoch != entryPreemptEpoch
+                        {
+                            if let previousRuntimeYAML {
+                                try? AppStorage.writePrivateStringAtomically(
+                                    previousRuntimeYAML, to: configURL, durable: false)
+                            }
+                            throw AppError.cancelled
+                        }
+                        // Fall back to clean process restart below if controller rejected hot-reload or core exited.
+                    }
+                }
             }
 
             self.lifecycleGeneration &+= 1
@@ -728,6 +859,8 @@ public actor CoreManager {
                     providerPaths: compiled.providerPaths,
                     observedConfig: observed)
                 self.activeSession = session
+                self.activeTunPlan = compiled.tunEnabled ? compiled.tunPlan : nil
+                self.activeTunSection = compiled.tunEnabled ? compiled.tunSection : nil
                 self.state = .running(info)
                 return CoreStartOutcome(info: info, reusedRunning: false)
             } catch {
@@ -959,6 +1092,8 @@ public actor CoreManager {
             self.currentProcess = nil
             self.activeSession?.close()
             self.activeSession = nil
+            self.activeTunPlan = nil
+            self.activeTunSection = nil
             try? FileManager.default.removeItem(at: self.storage.corePIDURL)
             let cap = self.outputCapture
             self.outputCapture = nil
@@ -985,6 +1120,8 @@ public actor CoreManager {
         startupSession = nil
         activeSession?.close()
         activeSession = nil
+        activeTunPlan = nil
+        activeTunSection = nil
         let cap = outputCapture
         outputCapture = nil
         try? FileManager.default.removeItem(at: storage.corePIDURL)

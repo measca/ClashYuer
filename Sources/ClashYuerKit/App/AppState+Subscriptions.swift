@@ -16,8 +16,14 @@ extension AppState {
         selectedSubscriptionID = id
         saveData()
         guard selectedInstallation != nil else { return nil }
+        let allowHotReload = generalSettings.hotReloadOnSubscriptionSwitch
+        let closeOnHotReload = allowHotReload && generalSettings.closeConnectionsOnHotReload
         let err = await performCoreStartOrSync(
-            skipIfUnchanged: false, stopCurrentOnFailure: false, showErrorToast: showErrorToast)
+            skipIfUnchanged: false,
+            stopCurrentOnFailure: false,
+            allowHotReload: allowHotReload,
+            closeConnectionsOnHotReload: closeOnHotReload,
+            showErrorToast: showErrorToast)
         if err == CoreOperationCoordinator.abortedSyncError {
             return nil
         }
@@ -662,12 +668,17 @@ extension AppState {
         overrideYAMLs: [String],
         settings: AppSettings
     ) async throws {
+        let ipv6Hint = settings.tunEnabled ? lastObservedTunIPv6Available : nil
+        let runningSnapshot = coreState.runningInfo
         let compiled = try await coreManager.validateCandidate(
             installation: installation,
+            subscriptionID: subscriptionID,
+            runningInfo: runningSnapshot,
             subscriptionYAML: subscriptionYAML,
             preparsedSubscription: preparsedSubscription,
             overrideYAMLs: overrideYAMLs,
-            settings: settings)
+            settings: settings,
+            ipv6Available: ipv6Hint)
         if coreState.isRunning {
             pendingValidatedCompile = ValidatedCompileCache(
                 installationID: installation.id,
@@ -675,6 +686,7 @@ extension AppState {
                 subscriptionYAMLSHA256: Self.sha256Hex(subscriptionYAML),
                 overrideYAMLs: overrideYAMLs,
                 settings: settings,
+                ipv6Available: ipv6Hint,
                 compiled: compiled)
         }
     }

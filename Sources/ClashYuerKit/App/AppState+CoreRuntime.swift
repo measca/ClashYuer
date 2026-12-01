@@ -10,6 +10,8 @@ internal final class CoreOperationCoordinator {
     struct PendingSync {
         var skipIfUnchanged: Bool
         var stopCurrentOnFailure: Bool
+        var allowHotReload: Bool
+        var closeConnectionsOnHotReload: Bool
         var silent: Bool
         var showErrorToast: Bool
         var completionWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
@@ -101,6 +103,8 @@ internal final class CoreOperationCoordinator {
     func enqueueAndAwaitSync(
         skipIfUnchanged: Bool,
         stopCurrentOnFailure: Bool,
+        allowHotReload: Bool = false,
+        closeConnectionsOnHotReload: Bool = false,
         silent: Bool,
         showErrorToast: Bool
     ) async -> String? {
@@ -115,6 +119,9 @@ internal final class CoreOperationCoordinator {
                 if var existing = self.pendingSync {
                     existing.skipIfUnchanged = existing.skipIfUnchanged && skipIfUnchanged
                     existing.stopCurrentOnFailure = existing.stopCurrentOnFailure || stopCurrentOnFailure
+                    existing.allowHotReload = existing.allowHotReload && allowHotReload
+                    existing.closeConnectionsOnHotReload =
+                        existing.closeConnectionsOnHotReload || closeConnectionsOnHotReload
                     if !silent {
                         existing.silent = false
                         existing.showErrorToast = existing.showErrorToast || showErrorToast
@@ -125,6 +132,8 @@ internal final class CoreOperationCoordinator {
                     var fresh = PendingSync(
                         skipIfUnchanged: skipIfUnchanged,
                         stopCurrentOnFailure: stopCurrentOnFailure,
+                        allowHotReload: allowHotReload,
+                        closeConnectionsOnHotReload: closeConnectionsOnHotReload,
                         silent: silent,
                         showErrorToast: showErrorToast)
                     fresh.completionWaiters[waiterID] = continuation
@@ -252,12 +261,15 @@ extension AppState {
     @discardableResult
     public func syncRunningCoreIfNeeded(silent: Bool = false, showErrorToast: Bool = true) async -> String? {
         guard !isShuttingDown else { return nil }
+        let allowHotReload = generalSettings.hotReloadOnSubscriptionSwitch
         let err: String?
         if coreOps.isLocked {
             pendingValidatedCompile = nil
             err = await coreOps.enqueueAndAwaitSync(
                 skipIfUnchanged: true,
                 stopCurrentOnFailure: false,
+                allowHotReload: allowHotReload,
+                closeConnectionsOnHotReload: false,
                 silent: silent,
                 showErrorToast: showErrorToast)
         } else {
@@ -267,6 +279,8 @@ extension AppState {
             }
             err = await performCoreStartOrSync(
                 skipIfUnchanged: true,
+                allowHotReload: allowHotReload,
+                closeConnectionsOnHotReload: false,
                 silent: silent,
                 showErrorToast: showErrorToast)
         }
@@ -298,6 +312,8 @@ extension AppState {
     internal func performCoreStartOrSync(
         skipIfUnchanged: Bool,
         stopCurrentOnFailure: Bool = false,
+        allowHotReload: Bool = false,
+        closeConnectionsOnHotReload: Bool = false,
         silent: Bool = false,
         showErrorToast: Bool = true
     ) async -> String? {
@@ -307,6 +323,8 @@ extension AppState {
             return await coreOps.enqueueAndAwaitSync(
                 skipIfUnchanged: skipIfUnchanged,
                 stopCurrentOnFailure: stopCurrentOnFailure,
+                allowHotReload: allowHotReload,
+                closeConnectionsOnHotReload: closeConnectionsOnHotReload,
                 silent: silent,
                 showErrorToast: showErrorToast)
         }
@@ -325,6 +343,8 @@ extension AppState {
                     await self.runCoreSyncLoop(
                         initialSkipIfUnchanged: skipIfUnchanged,
                         initialStopOnFailure: stopCurrentOnFailure,
+                        initialAllowHotReload: allowHotReload,
+                        initialCloseConnectionsOnHotReload: closeConnectionsOnHotReload,
                         initialSilent: silent,
                         initialShowErrorToast: showErrorToast)
                 }
@@ -339,6 +359,8 @@ extension AppState {
     private func runCoreSyncLoop(
         initialSkipIfUnchanged: Bool,
         initialStopOnFailure: Bool,
+        initialAllowHotReload: Bool,
+        initialCloseConnectionsOnHotReload: Bool,
         initialSilent: Bool,
         initialShowErrorToast: Bool
     ) async {
@@ -346,6 +368,8 @@ extension AppState {
 
         var currentSkip = initialSkipIfUnchanged
         var currentStopOnFail = initialStopOnFailure
+        var currentAllowHotReload = initialAllowHotReload
+        var currentCloseOnHotReload = initialCloseConnectionsOnHotReload
         var currentSilent = initialSilent
         var currentShowToast = initialShowErrorToast
         var isFirstIteration = true
@@ -392,13 +416,142 @@ extension AppState {
                 return
             }
 
+            let cached = self.pendingValidatedCompile
+            self.pendingValidatedCompile = nil
+
+            var preloadedInputs:
+                (
+                    subYAML: String,
+                    overrideYAMLs: [String],
+                    probedIPv6: Bool?,
+                    loadedSettings: AppSettings,
+                    prevalidated: CompiledCoreConfig?
+                )?
+
+            // Fast-path `skipIfUnchanged` BEFORE flipping `isCoreLifecycleBusy = true` so no-op
+            // subscription refreshes and non-core settings saves never dim or flicker popover controls.
+            if currentSkip, coreState.isRunning {
+                let storageRef = self.storage
+                let subID = subscription.id
+                let orderedOverrideIDs = self.orderedEnabledOverrideIDs(for: subscription)
+                let inlineYAML = subscription.inlineOverrideYAML
+                let needIPv6Probe = self.tunEnabledPreference && self.proxySettings.ipv6
+                let fallbackIPv6 = self.tunEnabledPreference ? self.lastObservedTunIPv6Available : nil
+                let activeSettings = self.settings
+                let engineDriver = self.driver
+                let engineMatches = installation.engineID == engineDriver.id
+
+                let preloadedTaskResult =
+                    (try? activeSettings.validate()) != nil
+                    ? (try? await Task.detached(
+                        priority: .userInitiated
+                    ) {
+                        () throws -> (
+                            subYAML: String,
+                            overrideYAMLs: [String],
+                            probedIPv6: Bool?,
+                            prevalidated: CompiledCoreConfig?,
+                            candidateForReuse: CompiledCoreConfig?
+                        ) in
+                        let body = try storageRef.readSubscriptionBody(id: subID)
+                        var yamls = orderedOverrideIDs.map { storageRef.readOverrideBody(id: $0) }
+                        if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            yamls.append(inlineYAML)
+                        }
+                        let ipv6 = needIPv6Probe ? MihomoTunIPv6.available() : nil
+                        let effectiveIPv6 = ipv6 ?? fallbackIPv6
+                        if let cached,
+                            cached.installationID == installation.id,
+                            cached.subscriptionID == subID,
+                            cached.overrideYAMLs == yamls,
+                            cached.settings == activeSettings,
+                            cached.ipv6Available == nil || cached.ipv6Available == effectiveIPv6,
+                            cached.subscriptionYAMLSHA256 == Self.sha256Hex(body)
+                        {
+                            return (body, yamls, ipv6, cached.compiled, cached.compiled)
+                        }
+                        let compiledForReuse: CompiledCoreConfig? =
+                            engineMatches
+                            ? (try? engineDriver.compile(
+                                CoreCompileInput(
+                                    subscriptionYAML: body,
+                                    overrideYAMLs: yamls,
+                                    settings: activeSettings,
+                                    ipv6Available: effectiveIPv6)))
+                            : nil
+                        return (body, yamls, ipv6, nil, compiledForReuse)
+                    }.value)
+                    : nil
+
+                if let loaded = preloadedTaskResult {
+                    if self.coreOps.stopRequested || self.isShuttingDown || Task.isCancelled {
+                        coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
+                        return
+                    }
+                    if let candidate = loaded.candidateForReuse,
+                        self.settings == activeSettings,
+                        let reusedInfo = try? await self.coreManager.reuseRunningIfUnchanged(
+                            compiled: candidate,
+                            installation: installation,
+                            subscription: subscription)
+                    {
+                        if self.coreOps.stopRequested || self.isShuttingDown || Task.isCancelled {
+                            coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
+                            return
+                        }
+                        if !currentSilent {
+                            self.lastError = nil
+                        }
+                        let settingsChanged = self.lastSyncedCoreSettings != activeSettings
+                        self.lastSyncedCoreSettings = activeSettings
+                        if reusedInfo.tunEnabled {
+                            if let ipv6 = loaded.probedIPv6 {
+                                self.lastObservedTunIPv6Available = ipv6
+                            }
+                        } else {
+                            self.lastObservedTunIPv6Available = nil
+                        }
+                        if self.coreState != .running(reusedInfo) {
+                            self.handleCoreStateChange(.running(reusedInfo))
+                        }
+                        if settingsChanged {
+                            if reusedInfo.tunEnabled {
+                                await self.networkManager.reapplyActiveTunRoutesIfNeeded()
+                            }
+                            await self.syncNetworkBindings(for: reusedInfo)
+                        }
+                        coreOps.completeActiveBatch(with: nil)
+                        isFirstIteration = false
+                        guard !coreOps.stopRequested, !isShuttingDown,
+                            let nextPending = coreOps.popPendingSync()
+                        else {
+                            pendingValidatedCompile = nil
+                            return
+                        }
+                        currentSkip = nextPending.skipIfUnchanged
+                        currentStopOnFail = nextPending.stopCurrentOnFailure
+                        currentAllowHotReload = nextPending.allowHotReload
+                        currentCloseOnHotReload = nextPending.closeConnectionsOnHotReload
+                        currentSilent = nextPending.silent
+                        currentShowToast = nextPending.showErrorToast
+                        coreOps.replaceActiveBatchWaiters(nextPending.completionWaiters)
+                        continue
+                    }
+                    preloadedInputs = (
+                        subYAML: loaded.subYAML,
+                        overrideYAMLs: loaded.overrideYAMLs,
+                        probedIPv6: loaded.probedIPv6,
+                        loadedSettings: activeSettings,
+                        prevalidated: loaded.prevalidated
+                    )
+                }
+            }
+
             var stepAborted = false
             let stepErr = await runCoreBusy(
                 clearError: !currentSilent,
                 showErrorToast: !currentSilent && currentShowToast
             ) {
-                let cached = self.pendingValidatedCompile
-                self.pendingValidatedCompile = nil
                 do {
                     if self.tunEnabledPreference {
                         let helperReady = await self.ensureHelperReady(
@@ -412,22 +565,31 @@ extension AppState {
                         throw AppError.cancelled
                     }
 
-                    let storageRef = self.storage
-                    let subID = subscription.id
-                    let orderedOverrideIDs = self.orderedEnabledOverrideIDs(for: subscription)
-                    let inlineYAML = subscription.inlineOverrideYAML
-                    let needIPv6Probe = self.tunEnabledPreference && self.proxySettings.ipv6
-                    let (subYAML, overrideYAMLs, probedIPv6) = try await Task.detached(
-                        priority: .userInitiated
-                    ) {
-                        let body = try storageRef.readSubscriptionBody(id: subID)
-                        var yamls = orderedOverrideIDs.map { storageRef.readOverrideBody(id: $0) }
-                        if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            yamls.append(inlineYAML)
-                        }
-                        let ipv6 = needIPv6Probe ? MihomoTunIPv6.available() : nil
-                        return (body, yamls, ipv6)
-                    }.value
+                    let subYAML: String
+                    let overrideYAMLs: [String]
+                    let probedIPv6: Bool?
+                    if let preloadedInputs {
+                        subYAML = preloadedInputs.subYAML
+                        overrideYAMLs = preloadedInputs.overrideYAMLs
+                        probedIPv6 = preloadedInputs.probedIPv6
+                    } else {
+                        let storageRef = self.storage
+                        let subID = subscription.id
+                        let orderedOverrideIDs = self.orderedEnabledOverrideIDs(for: subscription)
+                        let inlineYAML = subscription.inlineOverrideYAML
+                        let needIPv6Probe = self.tunEnabledPreference && self.proxySettings.ipv6
+                        (subYAML, overrideYAMLs, probedIPv6) = try await Task.detached(
+                            priority: .userInitiated
+                        ) {
+                            let body = try storageRef.readSubscriptionBody(id: subID)
+                            var yamls = orderedOverrideIDs.map { storageRef.readOverrideBody(id: $0) }
+                            if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                yamls.append(inlineYAML)
+                            }
+                            let ipv6 = needIPv6Probe ? MihomoTunIPv6.available() : nil
+                            return (body, yamls, ipv6)
+                        }.value
+                    }
 
                     guard !self.isShuttingDown, !self.coreOps.stopRequested, !Task.isCancelled else {
                         throw AppError.cancelled
@@ -435,12 +597,20 @@ extension AppState {
 
                     let net = self.networkManager
                     let activeSettings = self.settings
+                    let effectiveIPv6 =
+                        probedIPv6 ?? (self.tunEnabledPreference ? self.lastObservedTunIPv6Available : nil)
                     let prevalidated: CompiledCoreConfig?
-                    if let cached,
+                    if let preloadedInputs,
+                        let cachedPrevalidated = preloadedInputs.prevalidated,
+                        preloadedInputs.loadedSettings == activeSettings
+                    {
+                        prevalidated = cachedPrevalidated
+                    } else if let cached,
                         cached.installationID == installation.id,
                         cached.subscriptionID == subscription.id,
                         cached.overrideYAMLs == overrideYAMLs,
                         cached.settings == activeSettings,
+                        cached.ipv6Available == nil || cached.ipv6Available == effectiveIPv6,
                         cached.subscriptionYAMLSHA256 == Self.sha256Hex(subYAML)
                     {
                         prevalidated = cached.compiled
@@ -458,6 +628,7 @@ extension AppState {
                         ipv6Available: probedIPv6,
                         prevalidatedCompiled: prevalidated,
                         skipIfUnchanged: currentSkip,
+                        preferHotReload: currentAllowHotReload,
                         releaseOldTun: {
                             await net.unregisterTunCoreProcess()
                             await net.closeTun()
@@ -499,11 +670,20 @@ extension AppState {
                     }
 
                     await self.syncNetworkBindings(for: info)
-                    self.appendLog(.info, "Core started (\(info.engineID) \(info.version), PID \(info.pid)).")
-                    await self.refreshProxyGroups(syncSelectionRecord: false)
-                    await self.replaySavedNodeSelections(for: subscription.id)
-                    if self.releaseIdlePopoverDataWhenHidden && !self.isPopoverVisible {
-                        self.proxyGroups.removeAll(keepingCapacity: false)
+                    if outcome.hotReloaded {
+                        self.appendLog(
+                            .info,
+                            "Core configuration hot-reloaded (\(info.engineID) \(info.version), PID \(info.pid))."
+                        )
+                    } else {
+                        self.appendLog(
+                            .info, "Core started (\(info.engineID) \(info.version), PID \(info.pid)).")
+                    }
+                    await self.loadAndReplayProxyGroups(for: subscription.id)
+                    if outcome.hotReloaded && currentCloseOnHotReload {
+                        if let session = await self.coreManager.session() {
+                            try? await session.closeAllConnections()
+                        }
                     }
 
                     // Guard against core crashing right during post-start group refresh (`[2.2]`).
@@ -545,6 +725,8 @@ extension AppState {
             }
             currentSkip = nextPending.skipIfUnchanged
             currentStopOnFail = nextPending.stopCurrentOnFailure
+            currentAllowHotReload = nextPending.allowHotReload
+            currentCloseOnHotReload = nextPending.closeConnectionsOnHotReload
             currentSilent = nextPending.silent
             currentShowToast = nextPending.showErrorToast
             coreOps.replaceActiveBatchWaiters(nextPending.completionWaiters)
@@ -560,6 +742,7 @@ extension AppState {
     public func setMode(_ mode: CoreMode) async {
         let previousPreference = modePreference
         let previousRunning = coreState.runningInfo
+        let previousEffectiveMode = previousRunning?.observedConfig.mode ?? previousPreference
         modePatchGeneration &+= 1
         let patchGen = modePatchGeneration
 
@@ -584,6 +767,9 @@ extension AppState {
         }
         do {
             try await session.setMode(mode)
+            if previousEffectiveMode != mode && generalSettings.autoCloseConnections {
+                try? await session.closeAllConnections()
+            }
             guard modePatchGeneration == patchGen else { return }
             if let latestInfo = await coreManager.currentState().runningInfo,
                 latestInfo.pid == runningAtStart.pid
@@ -637,14 +823,14 @@ extension AppState {
     }
 
     public func triggerSelectProxy(group: String, proxy: String) {
-        let optimisticSnapshot: (previous: String?, applied: Bool) = {
+        let optimisticSnapshot: (previous: String?, applied: Bool, knownUnchanged: Bool) = {
             guard let idx = proxyGroups.firstIndex(where: { $0.name == group }) else {
-                return (nil, false)
+                return (nil, false, false)
             }
             let prev = proxyGroups[idx].selected
-            guard prev != proxy else { return (prev, false) }
+            guard prev != proxy else { return (prev, false, true) }
             proxyGroups[idx].selected = proxy
-            return (prev, true)
+            return (prev, true, false)
         }()
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -656,16 +842,21 @@ extension AppState {
     }
 
     public func selectProxy(group: String, proxy: String) async {
+        let currentSelected =
+            proxyGroups.first(where: { $0.name == group })?.selected
+            ?? selectedSubscription?.selectedNodes[group]
         await performSelectProxy(
             group: group,
             proxy: proxy,
-            optimisticSnapshot: (previous: nil, applied: false))
+            optimisticSnapshot: (
+                previous: nil, applied: false, knownUnchanged: currentSelected == proxy
+            ))
     }
 
     private func performSelectProxy(
         group: String,
         proxy: String,
-        optimisticSnapshot: (previous: String?, applied: Bool)
+        optimisticSnapshot: (previous: String?, applied: Bool, knownUnchanged: Bool)
     ) async {
         func rollbackOptimisticSelectionIfNeeded() {
             guard optimisticSnapshot.applied,
@@ -681,6 +872,10 @@ extension AppState {
         }
         do {
             try await session.selectProxy(group: group, proxy: proxy)
+            if !optimisticSnapshot.knownUnchanged && generalSettings.autoCloseConnections {
+                let targetGroup = generalSettings.autoCloseGroupConnectionsOnly ? group : nil
+                try? await session.closeConnections(inGroup: targetGroup)
+            }
             if let subID = selectedSubscriptionID,
                 let idx = subscriptions.firstIndex(where: { $0.id == subID }),
                 subscriptions[idx].selectedNodes[group] != proxy
@@ -695,41 +890,55 @@ extension AppState {
         }
     }
 
-    internal func replaySavedNodeSelections(for subscriptionID: UUID) async {
-        guard let sub = subscriptions.first(where: { $0.id == subscriptionID }),
-            let session = await coreManager.session()
-        else { return }
-
-        let pendingSelections: [(group: String, proxy: String)] = proxyGroups.compactMap { group in
-            guard group.isSelectable,
-                let desired = sub.selectedNodes[group.name],
-                desired != group.selected,
-                group.nodes.contains(where: { $0.name == desired })
-            else { return nil }
-            return (group.name, desired)
-        }
-
-        guard !pendingSelections.isEmpty else {
-            syncLiveSelectedNodesFromGroups(subscriptionID: subscriptionID)
+    /// Fetches proxy groups from the running core, replays saved node selections before publishing to UI,
+    /// and updates `proxyGroups` in a single atomic assignment so open popovers never flash default nodes.
+    internal func loadAndReplayProxyGroups(for subscriptionID: UUID) async {
+        guard let session = await coreManager.session() else {
+            proxyGroups = []
             return
         }
-
-        let replayedAny = await withTaskGroup(of: Bool.self) { taskGroup in
-            for item in pendingSelections {
-                taskGroup.addTask {
-                    (try? await session.selectProxy(group: item.group, proxy: item.proxy)) != nil
+        isRefreshingProxyGroups = true
+        defer { isRefreshingProxyGroups = false }
+        do {
+            var fetchedGroups = try await session.proxyGroups()
+            if let sub = subscriptions.first(where: { $0.id == subscriptionID }) {
+                let pendingSelections: [(group: String, proxy: String)] = fetchedGroups.compactMap { group in
+                    guard group.isSelectable,
+                        let desired = sub.selectedNodes[group.name],
+                        desired != group.selected,
+                        group.nodes.contains(where: { $0.name == desired })
+                    else { return nil }
+                    return (group.name, desired)
+                }
+                if !pendingSelections.isEmpty {
+                    let replayedAny = await withTaskGroup(of: Bool.self) { taskGroup in
+                        for item in pendingSelections {
+                            taskGroup.addTask {
+                                (try? await session.selectProxy(group: item.group, proxy: item.proxy)) != nil
+                            }
+                        }
+                        var anySucceeded = false
+                        for await ok in taskGroup where ok {
+                            anySucceeded = true
+                        }
+                        return anySucceeded
+                    }
+                    if replayedAny, let postReplay = try? await session.proxyGroups() {
+                        fetchedGroups = postReplay
+                    }
                 }
             }
-            var anySucceeded = false
-            for await ok in taskGroup where ok {
-                anySucceeded = true
+            let merged = mergeSessionLatencyState(into: fetchedGroups)
+            syncLiveSelectedNodes(from: merged, subscriptionID: subscriptionID)
+            if releaseIdlePopoverDataWhenHidden && !isPopoverVisible {
+                if !proxyGroups.isEmpty {
+                    proxyGroups.removeAll(keepingCapacity: false)
+                }
+            } else {
+                proxyGroups = merged
             }
-            return anySucceeded
-        }
-        if replayedAny {
-            await refreshProxyGroups(syncSelectionRecord: true)
-        } else {
-            syncLiveSelectedNodesFromGroups(subscriptionID: subscriptionID)
+        } catch {
+            appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
         }
     }
 
@@ -742,9 +951,10 @@ extension AppState {
         defer { isRefreshingProxyGroups = false }
         do {
             let fetchedGroups = try await session.proxyGroups()
-            proxyGroups = mergeSessionLatencyState(into: fetchedGroups)
+            let merged = mergeSessionLatencyState(into: fetchedGroups)
+            proxyGroups = merged
             if syncSelectionRecord, let runningSubID = coreState.runningInfo?.subscriptionID {
-                syncLiveSelectedNodesFromGroups(subscriptionID: runningSubID)
+                syncLiveSelectedNodes(from: merged, subscriptionID: runningSubID)
             }
         } catch {
             appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
@@ -790,19 +1000,19 @@ extension AppState {
         }
     }
 
-    private func syncLiveSelectedNodesFromGroups(subscriptionID: UUID) {
+    private func syncLiveSelectedNodes(from groups: [ProxyGroup], subscriptionID: UUID) {
         guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
         var updatedMap = subscriptions[idx].selectedNodes
         var changed = false
-        if !proxyGroups.isEmpty {
-            let validSelectableNames = Set(proxyGroups.lazy.filter(\.isSelectable).map(\.name))
+        if !groups.isEmpty {
+            let validSelectableNames = Set(groups.lazy.filter(\.isSelectable).map(\.name))
             let beforeCount = updatedMap.count
             updatedMap = updatedMap.filter { validSelectableNames.contains($0.key) }
             if updatedMap.count != beforeCount {
                 changed = true
             }
         }
-        for group in proxyGroups where group.isSelectable {
+        for group in groups where group.isSelectable {
             guard let liveSelected = group.selected, !liveSelected.isEmpty else { continue }
             if updatedMap[group.name] != liveSelected {
                 updatedMap[group.name] = liveSelected
@@ -817,7 +1027,15 @@ extension AppState {
 
     // MARK: - Latency Testing (`[5.5]`)
 
-    private static let defaultLatencyConcurrency = 24
+    private static let defaultLatencyConcurrency = GeneralSettings.defaultLatencyConcurrency
+
+    internal var effectiveLatencyConcurrency: Int {
+        let configured = generalSettings.latencyConcurrency
+        if GeneralSettings.latencyConcurrencyRange.contains(configured) {
+            return configured
+        }
+        return GeneralSettings.defaultLatencyConcurrency
+    }
 
     internal func effectiveLatencyTestURL(groupURL: String? = nil) -> String {
         let configured = generalSettings.latencyTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1173,7 +1391,7 @@ extension AppState {
                 leafTargets,
                 session: session,
                 generation: gen,
-                maxConcurrency: Self.defaultLatencyConcurrency
+                maxConcurrency: self.effectiveLatencyConcurrency
             ) { completedNames in
                 let finished = completedNames.filter { remainingNodes.remove($0) != nil }
                 if !finished.isEmpty {
@@ -1244,7 +1462,7 @@ extension AppState {
                 leafTargets,
                 session: session,
                 generation: gen,
-                maxConcurrency: Self.defaultLatencyConcurrency
+                maxConcurrency: self.effectiveLatencyConcurrency
             ) { completedNames in
                 let finished = completedNames.filter { remainingNodes.remove($0) != nil }
                 if !finished.isEmpty {
@@ -1495,17 +1713,27 @@ extension AppState {
         let previousInfo = coreState.runningInfo
         coreState = newState
         clearCachedProviderPaths()
-        if case .running(let newInfo) = newState {
+        switch newState {
+        case .running(let newInfo):
             startNetworkPathMonitorIfNeeded()
             let sameProcess =
                 previousInfo?.pid == newInfo.pid
                 && previousInfo?.endpoint == newInfo.endpoint
-            if !sameProcess {
+            let configBaseChanged =
+                !sameProcess
+                || previousInfo?.subscriptionID != newInfo.subscriptionID
+                || previousInfo?.hotPatchBaseSHA256 != newInfo.hotPatchBaseSHA256
+            if configBaseChanged {
                 modePatchGeneration &+= 1
                 sessionTimedOutNodes.removeAll()
             }
             updateTelemetryStreams(forceRestart: !sameProcess)
-        } else {
+        case .starting:
+            modePatchGeneration &+= 1
+            sessionTimedOutNodes.removeAll()
+            stopNetworkPathMonitor()
+            telemetry.stopAllStreams()
+        case .stopped, .stopping, .failed:
             modePatchGeneration &+= 1
             sessionTimedOutNodes.removeAll()
             stopNetworkPathMonitor()

@@ -223,7 +223,7 @@ public final class TelemetryStore {
         }
     }
 
-    public func ingestMemorySample(_ sample: MemorySample) {
+    public func ingestMemorySample(_ sample: MemorySample, forcePublish: Bool = false) {
         // Mihomo's `/memory` WebSocket hardcodes `inuse: 0` on the first frame of every new connection
         // (`hub/route/server.go`). Ignore zero-byte frames so reopening the popover never flashes `0 B`.
         guard sample.inUseBytes > 0 else { return }
@@ -233,7 +233,7 @@ public final class TelemetryStore {
             sample.inUseBytes >= memory.inUseBytes
             ? sample.inUseBytes - memory.inUseBytes
             : memory.inUseBytes - sample.inUseBytes
-        if zeroTransition || limitChanged || delta >= Self.memoryUpdateThresholdBytes {
+        if forcePublish || zeroTransition || limitChanged || delta >= Self.memoryUpdateThresholdBytes {
             memory = sample
         }
     }
@@ -337,11 +337,11 @@ public final class TelemetryStore {
         configuredLogLevel: LogLevel,
         forceRestart: Bool = false
     ) {
-        if forceRestart && memory.inUseBytes == 0 {
+        if forceRestart {
             memoryWarmupAttempted = false
         }
         let shouldStreamTraffic = isRunning && (menuDisplay != .iconOnly || isPopoverVisible)
-        let needsMemoryWarmup = isRunning && memory.inUseBytes == 0 && !memoryWarmupAttempted
+        let needsMemoryWarmup = isRunning && !memoryWarmupAttempted
         let shouldStreamMemory = isRunning && (isPopoverVisible || needsMemoryWarmup)
 
         if shouldStreamTraffic {
@@ -416,18 +416,23 @@ public final class TelemetryStore {
                     var consecutiveErrors = 0
                     while !Task.isCancelled {
                         guard let session = await coreManager.session() else { return }
+                        var receivedFreshNonZeroSample = false
                         do {
                             for try await sample in session.streamMemory() {
                                 if Task.isCancelled { break }
                                 consecutiveErrors = 0
+                                let isFirstNonZero = sample.inUseBytes > 0 && !receivedFreshNonZeroSample
+                                if isFirstNonZero {
+                                    receivedFreshNonZeroSample = true
+                                }
                                 let keepGoing = await MainActor.run { [weak self] () -> Bool in
                                     guard let self else { return false }
-                                    self.ingestMemorySample(sample)
-                                    if self.memory.inUseBytes > 0 {
+                                    self.ingestMemorySample(sample, forcePublish: isFirstNonZero)
+                                    if isFirstNonZero {
                                         self.memoryWarmupAttempted = true
-                                        if !self.isPopoverVisible {
-                                            return false
-                                        }
+                                    }
+                                    if self.memoryWarmupAttempted && !self.isPopoverVisible {
+                                        return false
                                     }
                                     return self.isPopoverVisible || !self.memoryWarmupAttempted
                                 }
