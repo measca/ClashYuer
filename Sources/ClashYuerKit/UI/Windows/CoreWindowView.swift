@@ -4,31 +4,26 @@ import SwiftUI
 // MARK: - Standalone Core & Maintenance Window
 
 @MainActor
-public struct CoreWindowView: View {
-    public let state: AppState
+struct CoreWindowView: View {
+    let state: AppState
     @State private var presentedError: String?
 
-    public init(state: AppState) {
-        self.state = state
-    }
-
-    private var en: Bool { state.language == .english }
-
-    public var body: some View {
+    var body: some View {
         ZStack(alignment: .top) {
-            CoreMaintenancePage(state: state, onError: presentLocalError)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    Color.clear.frame(height: WindowTitleMetrics.height)
-                }
+            CoreMaintenancePage(
+                state: state,
+                onError: { if !$0.isEmpty { presentedError = $0 } }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Color.clear.frame(height: WindowTitleMetrics.height)
+            }
 
             FeatureHeader(
-                title: state.t("window.core", fallback: en ? "Core & Maintenance" : "内核与维护"),
+                title: state.t("window.core", fallback: state.tr("内核与维护", "Core & Maintenance")),
                 language: state.language,
                 showsPinButton: false
-            ) {
-                EmptyView()
-            }
+            ) { EmptyView() }
             .background(alignment: .top) {
                 NativeHeaderMaterial()
                     .frame(height: WindowTitleMetrics.height + 16)
@@ -36,38 +31,7 @@ public struct CoreWindowView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .alert(
-            en ? "Error" : "操作失败",
-            isPresented: Binding(
-                get: { presentedError != nil },
-                set: { if !$0 { dismissPresentedError() } })
-        ) {
-            Button(en ? "Copy Error" : "复制错误") {
-                if let msg = presentedError {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(msg, forType: .string)
-                }
-                dismissPresentedError()
-            }
-            Button(en ? "OK" : "确认", role: .cancel) {
-                dismissPresentedError()
-            }
-        } message: {
-            Text(presentedError ?? "")
-        }
-    }
-
-    private func presentLocalError(_ message: String) {
-        guard !message.isEmpty else { return }
-        presentedError = message
-    }
-
-    private func dismissPresentedError() {
-        let dismissed = presentedError
-        presentedError = nil
-        if state.lastError == dismissed {
-            state.lastError = nil
-        }
+        .localErrorAlert(state: state, presentedError: $presentedError)
     }
 }
 
@@ -91,41 +55,37 @@ struct CoreMaintenancePage: View {
     @State private var upToDateFeedback = TransientFeedback()
     @State private var hostWindow = WeakWindowBox()
 
-    private var en: Bool { state.language == .english }
-
     var body: some View {
         let dnsCleared = dnsFeedback.isActive
         let fakeIPCleared = fakeIPFeedback.isActive
         let geoSent = geoFeedback.isActive
+
         Form {
-            Section(en ? "Core" : "内核") {
+            Section(state.tr("内核", "Core")) {
                 coreStatusRow
                 coreUpdateRow
             }
 
-            Section(state.t("settings.controller", fallback: en ? "Controller" : "管理接口")) {
-                LabeledContent(en ? "Connection Status" : "连接状态") {
-                    if state.coreState.isRunning {
-                        Text(en ? "Connected" : "已连接").foregroundStyle(.green)
-                    } else {
-                        Text(en ? "Stopped" : "已停止").foregroundStyle(.secondary)
-                    }
+            Section(state.t("settings.controller", fallback: state.tr("管理接口", "Controller"))) {
+                LabeledContent(state.tr("连接状态", "Connection Status")) {
+                    Text(
+                        state.coreState.isRunning ? state.tr("已连接", "Connected") : state.tr("已停止", "Stopped")
+                    )
+                    .foregroundStyle(state.coreState.isRunning ? .green : .secondary)
                 }
                 .frame(height: SettingsFormMetrics.rowContentHeight)
 
                 if let info = state.coreState.runningInfo {
                     let localURL = "http://127.0.0.1:\(info.endpoint.port)"
                     HStack(spacing: 8) {
-                        Text(en ? "Local Address" : "本机地址")
+                        Text(state.tr("本机地址", "Local Address"))
                         Spacer(minLength: 4)
                         Text(localURL)
                             .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                            .foregroundStyle(.secondary).textSelection(.enabled)
                         CopyIconButton(
-                            title: en ? "Copy" : "复制",
-                            copiedTitle: en ? "Copied" : "已复制",
-                            size: 26
+                            title: state.tr("复制", "Copy"),
+                            copiedTitle: state.tr("已复制", "Copied"), size: 26
                         ) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(localURL, forType: .string)
@@ -133,129 +93,96 @@ struct CoreMaintenancePage: View {
                     }
                     .frame(height: SettingsFormMetrics.rowContentHeight)
 
-                    LabeledContent(en ? "LAN Access" : "局域网访问") {
-                        Text(info.controllerAllowLAN ? "0.0.0.0:\(info.endpoint.port)" : (en ? "Off" : "关闭"))
-                            .foregroundStyle(.secondary)
+                    LabeledContent(state.tr("局域网访问", "LAN Access")) {
+                        Text(
+                            info.controllerAllowLAN
+                                ? "0.0.0.0:\(info.endpoint.port)" : state.tr("关闭", "Off")
+                        )
+                        .foregroundStyle(.secondary)
                     }
                     .frame(height: SettingsFormMetrics.rowContentHeight)
                 }
             }
 
-            Section(en ? "Cache Actions" : "缓存清理") {
+            Section(state.tr("缓存清理", "Cache Actions")) {
                 actionRow(
-                    title: en ? "Clear DNS Cache" : "清理 DNS 缓存",
-                    symbol: "network",
+                    title: state.tr("清理 DNS 缓存", "Clear DNS Cache"), symbol: "network",
                     trailing: dnsCleared ? "checkmark" : "trash",
-                    detail: dnsCleared ? (en ? "Cleared" : "已清理") : nil,
-                    detailColor: .green,
-                    first: true, last: false
-                ) {
-                    confirmingCache = "dns"
-                }
+                    detail: dnsCleared ? state.tr("已清理", "Cleared") : nil, detailColor: .green,
+                    first: true
+                ) { confirmingCache = "dns" }
                 .disabled(!state.coreState.isRunning || state.isCoreLifecycleBusy)
 
                 actionRow(
-                    title: en ? "Clear FakeIP Cache" : "清理 FakeIP 缓存",
+                    title: state.tr("清理 FakeIP 缓存", "Clear FakeIP Cache"),
                     symbol: "arrow.triangle.2.circlepath",
                     trailing: fakeIPCleared ? "checkmark" : "trash",
-                    detail: fakeIPCleared ? (en ? "Cleared" : "已清理") : nil,
-                    detailColor: .green,
-                    first: false, last: true
-                ) {
-                    confirmingCache = "fakeip"
-                }
+                    detail: fakeIPCleared ? state.tr("已清理", "Cleared") : nil, detailColor: .green,
+                    last: true
+                ) { confirmingCache = "fakeip" }
                 .disabled(!state.coreState.isRunning || state.isCoreLifecycleBusy)
             }
 
-            Section(en ? "Directories" : "数据目录") {
+            Section(state.tr("数据目录", "Directories")) {
                 actionRow(
-                    title: en ? "Open Subscriptions Directory" : "打开订阅目录", symbol: "folder",
-                    trailing: "arrow.up.forward.square", first: true
-                ) {
-                    state.openDirectory(.sources)
-                }
+                    title: state.tr("打开订阅目录", "Open Subscriptions Directory"),
+                    symbol: "folder", trailing: "arrow.up.forward.square", first: true
+                ) { state.openDirectory(.sources) }
                 actionRow(
-                    title: en ? "Open Logs Directory" : "打开日志目录", symbol: "doc.text",
-                    trailing: "arrow.up.forward.square"
-                ) {
-                    state.openDirectory(.logs)
-                }
+                    title: state.tr("打开日志目录", "Open Logs Directory"),
+                    symbol: "doc.text", trailing: "arrow.up.forward.square"
+                ) { state.openDirectory(.logs) }
                 actionRow(
-                    title: en ? "Open Cores Directory" : "打开内核目录", symbol: "cpu",
-                    trailing: "arrow.up.forward.square"
-                ) {
-                    state.openDirectory(.installations)
-                }
+                    title: state.tr("打开内核目录", "Open Cores Directory"),
+                    symbol: "cpu", trailing: "arrow.up.forward.square"
+                ) { state.openDirectory(.installations) }
                 actionRow(
-                    title: en ? "Open Application Data Directory" : "打开数据根目录", symbol: "externaldrive",
-                    trailing: "arrow.up.forward.square", last: true
-                ) {
-                    state.openDirectory(.applicationData)
-                }
+                    title: state.tr("打开数据根目录", "Open Application Data Directory"),
+                    symbol: "externaldrive", trailing: "arrow.up.forward.square", last: true
+                ) { state.openDirectory(.applicationData) }
             }
 
-            Section(en ? "Maintenance" : "其他维护") {
+            Section(state.tr("其他维护", "Maintenance")) {
                 actionRow(
-                    title: en ? "Update GEO Data" : "更新 GEO 数据",
-                    symbol: "globe.asia.australia",
-                    trailing: "arrow.clockwise",
+                    title: state.tr("更新 GEO 数据", "Update GEO Data"),
+                    symbol: "globe.asia.australia", trailing: "arrow.clockwise",
                     detail: geoCommandDetail,
-                    detailColor: geoSent && !state.isGeoUpdating ? .green : .secondary,
-                    first: true,
-                    last: false
-                ) {
-                    triggerGeoUpdate()
-                }
+                    detailColor: geoSent && !state.isGeoUpdating ? .green : .secondary, first: true
+                ) { triggerGeoUpdate() }
                 .disabled(!state.coreState.isRunning || state.isCoreLifecycleBusy || state.isGeoUpdating)
+
                 actionRow(
                     title: state.hasLegacyLocalHelperDaemon
-                        ? (en ? "Migrate Privileged Helper" : "迁移特权助手至正式服务")
-                        : (en ? "Authorize Privileged Helper" : "授权特权助手"),
-                    symbol: "lock.shield",
-                    trailing: "key",
-                    detail: state.isHelperAuthBusy
-                        ? (en ? "Authorizing…" : "授权中…")
-                        : helperStatusText,
+                        ? state.tr("迁移特权助手至正式服务", "Migrate Privileged Helper")
+                        : state.tr("授权特权助手", "Authorize Privileged Helper"),
+                    symbol: "lock.shield", trailing: "key",
+                    detail: state.isHelperAuthBusy ? state.tr("授权中…", "Authorizing…") : helperStatusText,
                     detailColor: state.helperAuthStatus == .enabled && !state.hasLegacyLocalHelperDaemon
-                        ? .green : .secondary,
-                    first: false,
-                    last: false
-                ) {
-                    Task { await state.authorizeHelperInteractive(anchorWindow: hostWindow.value) }
-                }
+                        ? .green : .secondary
+                ) { Task { await state.authorizeHelperInteractive(anchorWindow: hostWindow.value) } }
                 .disabled(state.isHelperAuthBusy)
 
                 if state.helperAuthStatus == .enabled || state.helperAuthStatus == .needsApproval
                     || state.hasInstalledLocalHelper
                 {
                     actionRow(
-                        title: en ? "Uninstall Privileged Helper…" : "卸载特权助手…",
-                        symbol: "trash.slash",
-                        trailing: "xmark.shield",
-                        first: false,
-                        last: false
-                    ) {
-                        confirmingUninstallHelper = true
-                    }
+                        title: state.tr("卸载特权助手…", "Uninstall Privileged Helper…"),
+                        symbol: "trash.slash", trailing: "xmark.shield"
+                    ) { confirmingUninstallHelper = true }
                     .disabled(state.isHelperAuthBusy || state.isCoreLifecycleBusy)
                 }
 
                 actionRow(
-                    title: en ? "System Network Recovery…" : "系统网络恢复…",
-                    symbol: "bandage",
-                    trailing: "chevron.right",
-                    first: false,
-                    last: true
-                ) {
-                    showingRecovery = true
-                }
+                    title: state.tr("系统网络恢复…", "System Network Recovery…"),
+                    symbol: "bandage", trailing: "chevron.right", last: true
+                ) { showingRecovery = true }
             }
 
             providerSection(
-                title: en ? "Proxy Providers" : "代理集合",
+                title: state.tr("代理集合", "Proxy Providers"),
                 items: providers.filter { $0.kind == .proxy })
             providerSection(
-                title: en ? "Rule Providers" : "规则集合",
+                title: state.tr("规则集合", "Rule Providers"),
                 items: providers.filter { $0.kind == .rule })
         }
         .formStyle(.grouped)
@@ -274,52 +201,45 @@ struct CoreMaintenancePage: View {
             refreshingProviderIDs.removeAll(keepingCapacity: false)
             state.clearCachedProviderPaths()
         }
-        .sheet(isPresented: $showingRecovery) {
-            NetworkRecoverySheet(state: state)
-        }
+        .sheet(isPresented: $showingRecovery) { NetworkRecoverySheet(state: state) }
         .sheet(item: $inspectedProvider) { provider in
-            ProviderInformationSheet(state: state, provider: provider) {
-                await loadProviders()
-            }
+            ProviderInformationSheet(state: state, provider: provider) { await loadProviders() }
         }
         .confirmationDialog(
-            en ? "Uninstall Privileged Helper?" : "确认卸载特权助手？",
+            state.tr("确认卸载特权助手？", "Uninstall Privileged Helper?"),
             isPresented: $confirmingUninstallHelper
         ) {
-            Button(en ? "Uninstall" : "卸载", role: .destructive) {
+            Button(state.tr("卸载", "Uninstall"), role: .destructive) {
                 Task {
-                    if let err = await state.uninstallHelperInteractive(),
-                        !err.isEmpty
-                    {
+                    if let err = await state.uninstallHelperInteractive(), !err.isEmpty {
                         onError?(err)
                     }
                 }
             }
-            Button(en ? "Cancel" : "取消", role: .cancel) {}
+            Button(state.tr("取消", "Cancel"), role: .cancel) {}
         } message: {
             Text(
-                en
-                    ? "System Proxy and TUN will be disabled and the background helper service will be removed."
-                    : "将关闭系统代理与 TUN 虚拟网卡，并移除后台特权助手服务。")
+                state.tr(
+                    "将关闭系统代理与 TUN 虚拟网卡，并移除后台特权助手服务。",
+                    "System Proxy and TUN will be disabled and the background helper service will be removed."
+                ))
         }
         .confirmationDialog(
             confirmingCache == "dns"
-                ? (en ? "Clear DNS Cache?" : "确认清理 DNS 缓存？")
-                : (en ? "Clear FakeIP Cache?" : "确认清理 FakeIP 缓存？"),
+                ? state.tr("确认清理 DNS 缓存？", "Clear DNS Cache?")
+                : state.tr("确认清理 FakeIP 缓存？", "Clear FakeIP Cache?"),
             isPresented: Binding(get: { confirmingCache != nil }, set: { if !$0 { confirmingCache = nil } })
         ) {
-            Button(en ? "Clear" : "清理", role: .destructive) {
+            Button(state.tr("清理", "Clear"), role: .destructive) {
                 let target = confirmingCache
                 confirmingCache = nil
                 Task {
-                    let err: String?
-                    if target == "dns" {
-                        err = await state.clearDNSCache(showErrorToast: false, showSuccessToast: false)
-                    } else if target == "fakeip" {
-                        err = await state.clearFakeIPCache(showErrorToast: false, showSuccessToast: false)
-                    } else {
-                        err = nil
-                    }
+                    let err =
+                        target == "dns"
+                        ? await state.clearDNSCache(showErrorToast: false, showSuccessToast: false)
+                        : (target == "fakeip"
+                            ? await state.clearFakeIPCache(showErrorToast: false, showSuccessToast: false)
+                            : nil)
                     if let err, !err.isEmpty {
                         onError?(err)
                     } else if target == "dns" {
@@ -329,7 +249,7 @@ struct CoreMaintenancePage: View {
                     }
                 }
             }
-            Button(en ? "Cancel" : "取消", role: .cancel) { confirmingCache = nil }
+            Button(state.tr("取消", "Cancel"), role: .cancel) { confirmingCache = nil }
         }
     }
 
@@ -338,62 +258,52 @@ struct CoreMaintenancePage: View {
         let isTransitioning =
             state.isCoreLifecycleBusy || state.coreState == .starting || state.coreState == .stopping
         let inst = state.selectedInstallation
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 27, weight: .light))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 32)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(inst?.engineID.capitalized ?? (en ? "Core" : "代理内核"))
-                        .font(.system(size: 14, weight: .semibold))
-                    if let inst {
-                        Text("\(inst.version) · \(CoreArchitecture.current.rawValue)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(en ? "No core installed" : "尚未安装内核")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 8)
-                Button {
-                    Task {
-                        let err =
-                            isRunning
-                            ? await state.restartCore(showErrorToast: false)
-                            : await state.startCore(showErrorToast: false)
-                        if let err, !err.isEmpty {
-                            onError?(err)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isTransitioning {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Circle().fill(isRunning ? Color.green : .secondary).frame(width: 5, height: 5)
-                        }
-                        Text(isRunning ? (en ? "Running" : "运行中") : (en ? "Stopped" : "已停止"))
-                        if !isTransitioning {
-                            Image(systemName: isRunning ? "arrow.clockwise" : "play")
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                    }
-                    .font(.system(size: 11))
-                }
-                .buttonStyle(WindowActionStyle(minWidth: 78, height: 28, inset: 5))
-                .disabled(
-                    inst == nil || state.selectedSubscription == nil || isTransitioning
-                        || state.isNetworkRecoveryBusy
+        return HStack(spacing: 12) {
+            Image(systemName: "cpu")
+                .font(.system(size: 27, weight: .light)).foregroundStyle(.secondary).frame(width: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(inst?.engineID.capitalized ?? state.tr("代理内核", "Core"))
+                    .font(.system(size: 14, weight: .semibold))
+                Text(
+                    inst.map { "\($0.version) · \(CoreArchitecture.current.rawValue)" }
+                        ?? state.tr("尚未安装内核", "No core installed")
                 )
-                .help(
-                    isRunning
-                        ? (en ? "Click to restart core" : "点击重启内核") : (en ? "Click to start core" : "点击启动内核"))
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             }
-            .frame(minHeight: 44)
+            Spacer(minLength: 8)
+            Button {
+                Task {
+                    let err =
+                        isRunning
+                        ? await state.restartCore(showErrorToast: false)
+                        : await state.startCore(showErrorToast: false)
+                    if let err, !err.isEmpty { onError?(err) }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isTransitioning {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Circle().fill(isRunning ? Color.green : .secondary).frame(width: 5, height: 5)
+                    }
+                    Text(isRunning ? state.tr("运行中", "Running") : state.tr("已停止", "Stopped"))
+                    if !isTransitioning {
+                        Image(systemName: isRunning ? "arrow.clockwise" : "play")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                }
+                .font(.system(size: 11))
+            }
+            .buttonStyle(WindowActionStyle(minWidth: 78, height: 28, inset: 5))
+            .disabled(
+                inst == nil || state.selectedSubscription == nil || isTransitioning
+                    || state.isNetworkRecoveryBusy
+            )
+            .help(
+                isRunning
+                    ? state.tr("点击重启内核", "Click to restart core") : state.tr("点击启动内核", "Click to start core"))
         }
+        .frame(minHeight: 44)
         .padding(.vertical, 4)
     }
 
@@ -402,15 +312,10 @@ struct CoreMaintenancePage: View {
         let isDownloading = state.isDownloadingCore
         return Group {
             if state.selectedInstallation == nil {
-                Button {
-                    triggerDownloadLatestCore()
-                } label: {
+                Button(action: triggerDownloadLatestCore) {
                     updateRowLabel(
-                        title: en ? "Download Core" : "下载内核",
-                        detail: coreDownloadDetail,
-                        detailColor: .secondary,
-                        loading: isChecking || isDownloading,
-                        accent: false,
+                        title: state.tr("下载内核", "Download Core"), detail: coreDownloadDetail,
+                        detailColor: .secondary, loading: isChecking || isDownloading, accent: false,
                         trailing: "arrow.down.to.line")
                 }
                 .buttonStyle(SettingsActionRowStyle(last: true))
@@ -420,28 +325,19 @@ struct CoreMaintenancePage: View {
                     triggerInstallCoreUpdate(release: release, asset: asset)
                 } label: {
                     updateRowLabel(
-                        title: en ? "Update Core" : "更新内核",
-                        detail: isDownloading
-                            ? coreDownloadingText
-                            : release.version,
+                        title: state.tr("更新内核", "Update Core"),
+                        detail: isDownloading ? coreDownloadingText : release.version,
                         detailColor: isDownloading ? .secondary : AppTheme.accent(for: colorScheme),
-                        loading: isDownloading,
-                        accent: true,
-                        trailing: "arrow.down.to.line")
+                        loading: isDownloading, accent: true, trailing: "arrow.down.to.line")
                 }
                 .buttonStyle(SettingsActionRowStyle(last: true))
                 .disabled(isDownloading)
             } else {
-                Button {
-                    triggerCheckCoreUpdate()
-                } label: {
+                Button(action: triggerCheckCoreUpdate) {
                     updateRowLabel(
-                        title: en ? "Check for Core Updates" : "检查内核更新",
-                        detail: coreCheckDetail,
+                        title: state.tr("检查内核更新", "Check for Core Updates"), detail: coreCheckDetail,
                         detailColor: upToDateFeedback.isActive && !isChecking ? .green : .secondary,
-                        loading: isChecking,
-                        accent: false,
-                        trailing: "arrow.clockwise")
+                        loading: isChecking, accent: false, trailing: "arrow.clockwise")
                 }
                 .buttonStyle(SettingsActionRowStyle(last: true))
                 .disabled(isChecking || isDownloading)
@@ -450,23 +346,21 @@ struct CoreMaintenancePage: View {
     }
 
     private var coreDownloadingText: String {
-        if let progress = state.coreDownloadProgress {
-            let pct = min(100, max(0, Int((progress * 100).rounded())))
-            return en ? "Downloading \(pct)%" : "下载中 \(pct)%"
+        guard let progress = state.coreDownloadProgress else {
+            return state.tr("下载中…", "Downloading…")
         }
-        return en ? "Downloading…" : "下载中…"
+        let pct = min(100, max(0, Int((progress * 100).rounded())))
+        return state.tr("下载中 \(pct)%", "Downloading \(pct)%")
     }
 
     private var coreDownloadDetail: String? {
         if state.isDownloadingCore { return coreDownloadingText }
-        if state.isCheckingCoreUpdate { return en ? "Checking…" : "检查中…" }
-        return nil
+        return state.isCheckingCoreUpdate ? state.tr("检查中…", "Checking…") : nil
     }
 
     private var coreCheckDetail: String? {
-        if state.isCheckingCoreUpdate { return en ? "Checking…" : "检查中…" }
-        if upToDateFeedback.isActive { return en ? "Up to date" : "已是最新版本" }
-        return nil
+        if state.isCheckingCoreUpdate { return state.tr("检查中…", "Checking…") }
+        return upToDateFeedback.isActive ? state.tr("已是最新版本", "Up to date") : nil
     }
 
     private func triggerDownloadLatestCore() {
@@ -476,12 +370,11 @@ struct CoreMaintenancePage: View {
                 onError?(checkErr)
                 return
             }
-            if let release = state.latestRelease, let asset = release.assets.first {
-                if let installErr = await state.installCoreRelease(
-                    release, asset: asset, showErrorToast: false), !installErr.isEmpty
-                {
-                    onError?(installErr)
-                }
+            if let release = state.latestRelease, let asset = release.assets.first,
+                let installErr = await state.installCoreRelease(release, asset: asset, showErrorToast: false),
+                !installErr.isEmpty
+            {
+                onError?(installErr)
             }
         }
     }
@@ -511,30 +404,19 @@ struct CoreMaintenancePage: View {
     }
 
     private func updateRowLabel(
-        title: String,
-        detail: String?,
-        detailColor: Color,
-        loading: Bool = false,
-        accent: Bool,
-        trailing: String
+        title: String, detail: String?, detailColor: Color, loading: Bool = false,
+        accent: Bool, trailing: String
     ) -> some View {
         HStack(spacing: 9) {
             Image(systemName: "arrow.down.circle")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
+                .font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 18)
             Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(accent ? AppTheme.accent(for: colorScheme) : .primary)
             Spacer(minLength: 6)
-            if loading {
-                ProgressView().controlSize(.mini)
-            }
+            if loading { ProgressView().controlSize(.mini) }
             if let detail {
-                Text(detail)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .lineLimit(1)
+                Text(detail).font(.system(size: 11)).monospacedDigit().lineLimit(1)
                     .foregroundStyle(detailColor)
             }
             Image(systemName: trailing).font(.system(size: 12)).frame(width: 26)
@@ -543,9 +425,8 @@ struct CoreMaintenancePage: View {
     }
 
     private var geoCommandDetail: String? {
-        if state.isGeoUpdating { return en ? "Sending…" : "发送中…" }
-        if geoFeedback.isActive { return en ? "Sent to core" : "指令已发送至内核" }
-        return nil
+        if state.isGeoUpdating { return state.tr("发送中…", "Sending…") }
+        return geoFeedback.isActive ? state.tr("指令已发送至内核", "Sent to core") : nil
     }
 
     private func triggerGeoUpdate() {
@@ -561,10 +442,10 @@ struct CoreMaintenancePage: View {
 
     private var helperStatusText: String {
         switch state.helperAuthStatus {
-        case .enabled: en ? "Authorized" : "已授权"
-        case .needsApproval: en ? "Needs Approval" : "需在系统设置批准"
-        case .notInstalled: en ? "Not Installed" : "未安装"
-        case .notConfigured: en ? "Not Authorized" : "未授权"
+        case .enabled: state.tr("已授权", "Authorized")
+        case .needsApproval: state.tr("需在系统设置批准", "Needs Approval")
+        case .notInstalled: state.tr("未安装", "Not Installed")
+        case .notConfigured: state.tr("未授权", "Not Authorized")
         case .error(let msg): msg
         }
     }
@@ -581,10 +462,7 @@ struct CoreMaintenancePage: View {
                 Text(title).font(.system(size: 13))
                 Spacer(minLength: 6)
                 if let detail {
-                    Text(detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(detailColor)
-                        .lineLimit(1)
+                    Text(detail).font(.system(size: 11)).foregroundStyle(detailColor).lineLimit(1)
                 }
                 Image(systemName: trailing)
                     .font(.system(size: 12))
@@ -601,33 +479,28 @@ struct CoreMaintenancePage: View {
 
     @ViewBuilder
     private func providerSection(title: String, items: [ProviderInfo]) -> some View {
-        Section {
+        Section(state.coreState.isRunning && !items.isEmpty ? "\(title) · \(items.count)" : title) {
             if !state.coreState.isRunning {
-                Text(en ? "Start core to view runtime providers." : "启动内核后可查看运行期集合。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Text(state.tr("启动内核后可查看运行期集合。", "Start core to view runtime providers."))
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
                     .frame(height: SettingsFormMetrics.rowContentHeight)
             } else if items.isEmpty {
-                Text(en ? "No \(title.lowercased()) in the active subscription." : "当前订阅未配置\(title)。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(height: SettingsFormMetrics.rowContentHeight)
+                Text(
+                    state.tr(
+                        "当前订阅未配置\(title)。", "No \(title.lowercased()) in the active subscription.")
+                )
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+                .frame(height: SettingsFormMetrics.rowContentHeight)
             } else {
                 ForEach(items) { provider in
                     let vehicle = provider.vehicleType.lowercased()
-                    let canOpenFile = resolvableProviderIDs.contains(provider.id)
                     let isRefreshing = refreshingProviderIDs.contains(provider.id)
                     HStack(spacing: 8) {
                         Image(systemName: vehicle == "file" ? "doc.text" : "globe")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
+                            .font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 18)
                         Text(provider.name)
-                            .font(.system(size: 13))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .layoutPriority(1)
-                            .help(provider.name)
+                            .font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+                            .layoutPriority(1).help(provider.name)
                         Spacer(minLength: 4)
                         if vehicle == "http" {
                             Button {
@@ -641,36 +514,30 @@ struct CoreMaintenancePage: View {
                             }
                             .buttonStyle(WindowActionStyle(minWidth: 26, height: 26, inset: 0))
                             .disabled(isRefreshing)
-                            .help(en ? "Refresh \(provider.name)" : "刷新 \(provider.name)")
+                            .help(state.tr("刷新 \(provider.name)", "Refresh \(provider.name)"))
                         }
                         WindowIconButton(
                             symbol: "arrow.up.forward.app",
-                            title: en ? "Open Resource File" : "使用默认程序打开资源文件",
-                            size: 26
+                            title: state.tr("使用默认程序打开资源文件", "Open Resource File"), size: 26
                         ) {
                             Task {
                                 if let err = await state.openProviderFileAsync(
-                                    provider, showErrorToast: false),
-                                    !err.isEmpty
+                                    provider, showErrorToast: false), !err.isEmpty
                                 {
                                     onError?(err)
                                 }
                             }
                         }
-                        .disabled(!canOpenFile)
+                        .disabled(!resolvableProviderIDs.contains(provider.id))
+
                         WindowIconButton(
                             symbol: "info.circle",
-                            title: en ? "Source & Info" : "来源与信息",
-                            size: 26
-                        ) {
-                            inspectedProvider = provider
-                        }
+                            title: state.tr("来源与信息", "Source & Info"), size: 26
+                        ) { inspectedProvider = provider }
                     }
                     .frame(height: SettingsFormMetrics.rowContentHeight)
                 }
             }
-        } header: {
-            Text(state.coreState.isRunning && !items.isEmpty ? "\(title) · \(items.count)" : title)
         }
     }
 
@@ -684,10 +551,8 @@ struct CoreMaintenancePage: View {
         var validIDs: Set<String> = []
         for provider in loaded {
             let vehicle = provider.vehicleType.lowercased()
-            if vehicle == "file" || vehicle == "http" {
-                if await state.hasProviderFileAsync(for: provider) {
-                    validIDs.insert(provider.id)
-                }
+            if (vehicle == "file" || vehicle == "http"), await state.hasProviderFileAsync(for: provider) {
+                validIDs.insert(provider.id)
             }
         }
         providers = loaded
@@ -695,8 +560,9 @@ struct CoreMaintenancePage: View {
     }
 
     private func refreshProvider(_ provider: ProviderInfo) async {
-        guard !refreshingProviderIDs.contains(provider.id) else { return }
-        guard let session = await state.currentSession() else { return }
+        guard !refreshingProviderIDs.contains(provider.id),
+            let session = await state.currentSession()
+        else { return }
         refreshingProviderIDs.insert(provider.id)
         defer { refreshingProviderIDs.remove(provider.id) }
         do {
@@ -708,8 +574,7 @@ struct CoreMaintenancePage: View {
             await loadProviders()
         } catch {
             state.reportError(error, showToast: false)
-            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            onError?(msg)
+            onError?((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
     }
 }

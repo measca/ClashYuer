@@ -8,7 +8,7 @@ import Synchronization
 extension AppState {
     // MARK: - Privileged Helper, System Proxy, PAC, TUN & Network Path Monitoring
 
-    public func refreshHelperStatus() {
+    func refreshHelperStatus() {
         Task { @MainActor [weak self] in
             let snap = await SystemServices.helperStatusSnapshotAsync()
             guard let self, !self.isShuttingDown else { return }
@@ -18,63 +18,63 @@ extension AppState {
         }
     }
 
-    public func authorizeHelperInteractive(anchorWindow: NSWindow? = nil) async {
+    func authorizeHelperInteractive(anchorWindow: NSWindow? = nil) async {
         guard !isHelperAuthBusy else { return }
-        _ = await ensureHelperReady(
+        let wasRunningCore = coreState.isRunning || coreOps.isLocked
+        let wasTunPreferred = tunEnabledPreference
+        let ready = await ensureHelperReady(
             featureZh: "特权助手",
             featureEn: "Privileged Helper",
             interactive: true,
             forceReauthorizeIfEnabled: true,
             anchorWindow: anchorWindow)
+        guard ready, !isShuttingDown, !coreOps.stopRequested else { return }
+        if wasRunningCore && wasTunPreferred {
+            _ = await performCoreStartOrSync(skipIfUnchanged: false, showErrorToast: false)
+        } else if let info = coreState.runningInfo {
+            await syncNetworkBindings(for: info)
+        }
     }
 
-    /// Unregisters and/or uninstalls the Privileged Helper after cleanly releasing TUN/System Proxy/Auto-DNS.
     @discardableResult
-    public func uninstallHelperInteractive() async -> String? {
+    func uninstallHelperInteractive() async -> String? {
         guard !isHelperAuthBusy else { return nil }
         isHelperAuthBusy = true
         defer { isHelperAuthBusy = false }
 
-        let en = language == .english
         await coreOps.waitUntilIdle()
-        if coreState.runningInfo?.tunEnabled == true {
-            await stopCore()
-        }
-        try? await networkManager.restoreAll(timeoutSeconds: 5)
+        if coreState.runningInfo?.tunEnabled == true { await stopCore() }
         await networkManager.cleanupAll()
+        try? await networkManager.restoreResidualOnLaunch(timeoutSeconds: 5)
         systemProxySettings.enabled = false
         tunEnabledPreference = false
         lastSyncedCoreSettings = settings
         saveData()
 
-        let result = await SystemServices.uninstallHelperInteractive(english: en)
+        let result = await SystemServices.uninstallHelperInteractive(english: language == .english)
         helperAuthStatus = result.status
         hasLegacyLocalHelperDaemon = SystemServices.hasLegacyLocalHelperDaemonForSignedBuild()
         hasInstalledLocalHelper = SystemServices.hasInstalledLocalHelperFiles()
 
-        if result.cancelled {
-            return nil
-        }
+        if result.cancelled { return nil }
         if let err = result.error {
             appendLog(.error, "Helper uninstall failed: \(err)", source: "helper")
             return reportError(AppError.helper(err), showToast: false)
         }
         appendLog(.info, "Privileged Helper uninstalled.", source: "helper")
-        showToast(en ? "Privileged Helper uninstalled." : "特权助手已卸载")
+        showToast(tr("特权助手已卸载", "Privileged Helper uninstalled."))
         return nil
     }
 
     @discardableResult
-    public func ensureHelperReady(
+    func ensureHelperReady(
         featureZh: String,
         featureEn: String,
         interactive: Bool = true,
         forceReauthorizeIfEnabled: Bool = false,
         anchorWindow: NSWindow? = nil
     ) async -> Bool {
-        if let override = helperReadyOverrideForTesting {
-            return override
-        }
+        if let override = helperReadyOverrideForTesting { return override }
         let snap = await SystemServices.helperStatusSnapshotAsync()
         helperAuthStatus = snap.status
         hasLegacyLocalHelperDaemon = snap.hasLegacyLocal
@@ -82,19 +82,21 @@ extension AppState {
         let en = language == .english
         let featureName = en ? featureEn : featureZh
 
-        // Detect stale Helper protocol version when daemon is already `.enabled` so Re-authorize / toggle
-        // unregisters + re-registers the updated bundled daemon instead of no-oping (`[2.10]`).
         var needsProtocolUpgradeReinstall = forceReauthorizeIfEnabled && helperAuthStatus == .enabled
-        if interactive && !needsProtocolUpgradeReinstall && helperAuthStatus == .enabled
-            && !hasLegacyLocalHelperDaemon
-        {
+        if !needsProtocolUpgradeReinstall && helperAuthStatus == .enabled && !hasLegacyLocalHelperDaemon {
             do {
                 _ = try await networkManager.helperStatus()
             } catch let err as AppError where err.isHelperProtocolMismatch {
-                needsProtocolUpgradeReinstall = true
-            } catch {
-                // Transient launchd cold-start errors are retried on the actual command.
-            }
+                if interactive {
+                    needsProtocolUpgradeReinstall = true
+                } else {
+                    appendLog(
+                        .warning,
+                        "Privileged Helper protocol mismatch detected during non-interactive check; re-authorization required.",
+                        source: "helper")
+                    return false
+                }
+            } catch {}
         }
 
         if interactive,
@@ -104,8 +106,7 @@ extension AppState {
             isHelperAuthBusy = true
             defer { isHelperAuthBusy = false }
             let (updated, cancelled) = await SystemServices.authorizeHelperInteractive(
-                english: en,
-                forceReinstall: needsProtocolUpgradeReinstall)
+                english: en, forceReinstall: needsProtocolUpgradeReinstall)
             helperAuthStatus = updated
             hasLegacyLocalHelperDaemon = SystemServices.hasLegacyLocalHelperDaemonForSignedBuild()
             hasInstalledLocalHelper = SystemServices.hasInstalledLocalHelperFiles()
@@ -117,7 +118,7 @@ extension AppState {
                 lastError = nil
                 lastHelperPrompt = nil
                 appendLog(.info, "Privileged Helper authorized.", source: "helper")
-                showToast(en ? "Privileged Helper authorized." : "特权助手授权成功")
+                showToast(tr("特权助手授权成功", "Privileged Helper authorized."))
                 return true
             }
             if case .error(let detail) = updated {
@@ -130,34 +131,27 @@ extension AppState {
             lastHelperPrompt = nil
             return true
         case .notInstalled:
-            lastError =
-                en
-                ? "Privileged Helper is not installed."
-                : "后台特权服务尚未安装。"
+            lastError = tr("后台特权服务尚未安装。", "Privileged Helper is not installed.")
             if interactive {
                 presentHelperPrompt(
                     .error(
-                        title: en ? "Authorization Incomplete" : "特权服务未完成授权",
-                        message: en
-                            ? "Could not install the Privileged Helper to enable \(featureName)."
-                            : "未能完成后台特权服务安装，无法启用\(featureName)。"),
+                        title: tr("特权服务未完成授权", "Authorization Incomplete"),
+                        message: tr(
+                            "未能完成后台特权服务安装，无法启用\(featureName)。",
+                            "Could not install the Privileged Helper to enable \(featureName).")),
                     anchorWindow: anchorWindow)
             }
             return false
         case .needsApproval:
-            lastError =
-                en
-                ? "Allow ClashYuer in System Settings → Login Items & Extensions to enable \(featureName)."
-                : "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer 后再启用\(featureName)。"
+            lastError = tr(
+                "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer 后再启用\(featureName)。",
+                "Allow ClashYuer in System Settings → Login Items & Extensions to enable \(featureName).")
             if interactive {
                 presentHelperPrompt(.needsApproval(featureName: featureName), anchorWindow: anchorWindow)
             }
             return false
         case .notConfigured:
-            lastError =
-                en
-                ? "Privileged Helper binary is unavailable in this build."
-                : "当前运行环境缺少内置特权助手组件。"
+            lastError = tr("当前运行环境缺少内置特权助手组件。", "Privileged Helper binary is unavailable in this build.")
             if interactive {
                 presentHelperPrompt(.unsignedBuild(featureName: featureName), anchorWindow: anchorWindow)
             }
@@ -166,9 +160,7 @@ extension AppState {
             lastError = detail
             if interactive {
                 presentHelperPrompt(
-                    .error(
-                        title: en ? "Helper Authorization Failed" : "特权服务授权失败",
-                        message: detail),
+                    .error(title: tr("特权服务授权失败", "Helper Authorization Failed"), message: detail),
                     anchorWindow: anchorWindow)
             }
             return false
@@ -179,15 +171,12 @@ extension AppState {
         activeHelperPrompt = nil
     }
 
-    internal func presentHelperPrompt(_ prompt: HelperPrompt, anchorWindow: NSWindow? = nil) {
+    func presentHelperPrompt(_ prompt: HelperPrompt, anchorWindow: NSWindow? = nil) {
         lastHelperPrompt = prompt
-        if statusToastStyle == .error {
-            dismissToast()
-        }
+        if statusToastStyle == .error { dismissToast() }
         guard !Self.isRunningUnderXCTest || helperPromptPresenter != nil else { return }
         guard activeHelperPrompt == nil else { return }
 
-        let en = language == .english
         let alertStyle: NSAlert.Style
         let title: String
         let message: String
@@ -198,29 +187,29 @@ extension AppState {
         switch prompt {
         case .needsApproval(let featureName):
             alertStyle = .informational
-            title = en ? "Background Service Approval Required" : "需要允许后台特权服务"
-            message =
-                en
-                ? "Allow ClashYuer in System Settings → General → Login Items & Extensions to enable \(featureName)."
-                : "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer，完成后即可启用\(featureName)。"
-            primaryTitle = en ? "Open System Settings" : "打开系统设置"
-            secondaryTitle = en ? "Cancel" : "取消"
+            title = tr("需要允许后台特权服务", "Background Service Approval Required")
+            message = tr(
+                "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer，完成后即可启用\(featureName)。",
+                "Allow ClashYuer in System Settings → General → Login Items & Extensions to enable \(featureName)."
+            )
+            primaryTitle = tr("打开系统设置", "Open System Settings")
+            secondaryTitle = tr("取消", "Cancel")
             onPrimary = { SystemServices.openLoginItemsSettings() }
         case .unsignedBuild(let featureName):
             alertStyle = .informational
-            title = en ? "Cannot Enable \(featureName)" : "无法启用\(featureName)"
-            message =
-                en
-                ? "The bundled Privileged Helper binary is missing from this application bundle. Please run the packaged ClashYuer.app to enable \(featureName)."
-                : "当前运行包缺少内置特权助手组件（ClashYuerHelper）。请运行完整打包后的 ClashYuer.app 以启用\(featureName)。"
-            primaryTitle = en ? "OK" : "好"
+            title = tr("无法启用\(featureName)", "Cannot Enable \(featureName)")
+            message = tr(
+                "当前运行包缺少内置特权助手组件（ClashYuerHelper）。请运行完整打包后的 ClashYuer.app 以启用\(featureName)。",
+                "The bundled Privileged Helper binary is missing from this application bundle. Please run the packaged ClashYuer.app to enable \(featureName)."
+            )
+            primaryTitle = tr("好", "OK")
             secondaryTitle = nil
             onPrimary = {}
         case .error(let errTitle, let errMessage):
             alertStyle = .warning
             title = errTitle
             message = errMessage
-            primaryTitle = en ? "OK" : "好"
+            primaryTitle = tr("好", "OK")
             secondaryTitle = nil
             onPrimary = {}
         }
@@ -241,25 +230,18 @@ extension AppState {
     }
 
     @discardableResult
-    public func restoreSystemNetwork(showErrorToast: Bool = true, showSuccessToast: Bool = true) async
-        -> String?
-    {
+    func restoreSystemNetwork(showErrorToast: Bool = true, showSuccessToast: Bool = true) async -> String? {
         guard !isNetworkRecoveryBusy else { return nil }
         guard !coreOps.isLocked else {
-            let en = language == .english
             return reportError(
                 AppError.coreProcessFailed(
-                    en ? "Core is currently changing state. Please try again in a moment." : "内核正在切换状态，请稍后再试。"
-                ),
+                    tr("内核正在切换状态，请稍后再试。", "Core is currently changing state. Please try again in a moment.")),
                 showToast: showErrorToast)
         }
         isNetworkRecoveryBusy = true
         defer { isNetworkRecoveryBusy = false }
 
-        if coreState.runningInfo?.tunEnabled == true {
-            await stopCore()
-        }
-        let en = language == .english
+        if coreState.runningInfo?.tunEnabled == true { await stopCore() }
         lastError = nil
         do {
             try await networkManager.restoreAll()
@@ -267,16 +249,14 @@ extension AppState {
             lastSyncedCoreSettings.systemProxy.enabled = false
             saveData()
             appendLog(.info, "System network settings restored.", source: "helper")
-            if showSuccessToast {
-                showToast(en ? "System network restored." : "系统网络已恢复")
-            }
+            if showSuccessToast { showToast(tr("系统网络已恢复", "System network restored.")) }
             return nil
         } catch {
             return reportError(error, showToast: showErrorToast)
         }
     }
 
-    internal func syncNetworkBindings(for info: RunningCoreInfo) async {
+    func syncNetworkBindings(for info: RunningCoreInfo) async {
         if systemProxySettings.enabled {
             if !info.listeners.hasProxyListener {
                 systemProxySettings.enabled = false
@@ -287,13 +267,18 @@ extension AppState {
             } else {
                 do {
                     try await networkManager.applySystemProxy(
-                        settings: systemProxySettings,
-                        listeners: info.listeners)
+                        settings: systemProxySettings, listeners: info.listeners)
                 } catch {
                     systemProxySettings.enabled = false
                     saveData()
+                    await networkManager.clearSystemProxy()
                     appendLog(
                         .warning, "System proxy disabled after apply failure: \(error.localizedDescription)")
+                    showToast(
+                        tr(
+                            "系统代理已自动关闭：\(error.localizedDescription)",
+                            "System proxy disabled: \(error.localizedDescription)"),
+                        style: .error)
                 }
             }
         } else {
@@ -305,7 +290,7 @@ extension AppState {
             dnsServers: info.tunDNSServers)
     }
 
-    public func setSystemProxyEnabled(_ enabled: Bool) async {
+    func setSystemProxyEnabled(_ enabled: Bool) async {
         guard !systemProxyOperationInFlight else { return }
         systemProxyOperationInFlight = true
         defer { systemProxyOperationInFlight = false }
@@ -313,16 +298,17 @@ extension AppState {
         if enabled {
             let listeners = coreState.runningInfo?.listeners ?? proxySettings.listeners
             guard listeners.hasProxyListener else {
-                let en = language == .english
-                let msg =
-                    en
-                    ? "Enable at least one Mixed, HTTP, or SOCKS port in General Settings first."
-                    : "请先在通用设置中启用混合、HTTP 或 SOCKS 入站端口。"
-                showToast(msg, style: .warning)
+                showToast(
+                    tr(
+                        "请先在通用设置中启用混合、HTTP 或 SOCKS 入站端口。",
+                        "Enable at least one Mixed, HTTP, or SOCKS port in General Settings first."),
+                    style: .warning)
                 return
             }
             guard await ensureHelperReady(featureZh: "系统代理", featureEn: "System Proxy", interactive: true)
-            else { return }
+            else {
+                return
+            }
         }
 
         let previous = systemProxySettings.enabled
@@ -340,55 +326,42 @@ extension AppState {
         }
         do {
             try await networkManager.applySystemProxy(
-                settings: systemProxySettings,
-                listeners: info.listeners)
+                settings: systemProxySettings, listeners: info.listeners)
             lastSyncedCoreSettings.systemProxy.enabled = enabled
         } catch {
             systemProxySettings.enabled = previous
             lastSyncedCoreSettings.systemProxy.enabled = previous
             saveData()
             reportError(error, showToast: false)
-            let en = language == .english
             let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            presentHelperPrompt(
-                .error(
-                    title: en ? "System Proxy Failed" : "无法启用系统代理",
-                    message: raw))
+            presentHelperPrompt(.error(title: tr("无法启用系统代理", "System Proxy Failed"), message: raw))
         }
     }
 
-    public func savePACScript(_ template: String) async throws {
+    func savePACScript(_ template: String) async throws {
         let listeners = coreState.runningInfo?.listeners ?? proxySettings.listeners
         let rendered = PACServer.render(template: template, listeners: listeners)
-        try await PACServer.validateAsync(script: rendered)
+        try Task.checkCancellation()
+        try PACServer.validate(script: rendered)
+        let previousTemplate = storage.readPACScript()
         try await storage.writePACScriptAsync(template)
         if coreState.isRunning && systemProxySettings.enabled && systemProxySettings.mode == .pac
             && listeners.hasProxyListener
         {
-            try await networkManager.reloadPAC(
-                listeners: listeners,
-                bypass: systemProxySettings.bypass,
-                skipValidation: true,
-                forceCacheBust: false)
+            do {
+                try await networkManager.reloadPAC(
+                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+            } catch {
+                try? await storage.writePACScriptAsync(previousTemplate)
+                _ = try? await networkManager.reloadPAC(
+                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+                throw error
+            }
         }
         appendLog(.info, "PAC script validated and saved.")
     }
 
-    public func reloadPACScript() async {
-        let listeners = coreState.runningInfo?.listeners ?? proxySettings.listeners
-        do {
-            try await networkManager.reloadPAC(
-                listeners: listeners,
-                bypass: systemProxySettings.bypass,
-                forceCacheBust: true)
-            showToast(t("ui.pacReloaded", fallback: "PAC script validated and reloaded."))
-            appendLog(.info, "PAC script validated and reloaded.")
-        } catch {
-            reportError(error)
-        }
-    }
-
-    public func setTunEnabled(_ enabled: Bool) async {
+    func setTunEnabled(_ enabled: Bool) async {
         guard !coreOps.isTunToggleInFlight else { return }
         coreOps.isTunToggleInFlight = true
         defer { coreOps.isTunToggleInFlight = false }
@@ -398,25 +371,20 @@ extension AppState {
                 return
             }
         }
-
-        if coreOps.isLocked {
-            await coreOps.waitUntilIdle(timeout: .seconds(6))
-        }
+        if coreOps.isLocked { await coreOps.waitUntilIdle(timeout: .seconds(6)) }
         guard !isShuttingDown, !coreOps.stopRequested else { return }
 
         let previous = tunEnabledPreference
         let willPresentTunAlertOnFailure = enabled && !previous
         tunEnabledPreference = enabled
         saveData()
-        if coreState.isRunning {
+        if coreState.isRunning || coreOps.isLocked {
             let syncErr = await syncRunningCoreIfNeeded(showErrorToast: !willPresentTunAlertOnFailure)
             if let info = coreState.runningInfo, info.tunEnabled != enabled {
                 tunEnabledPreference = previous
                 saveData()
                 if willPresentTunAlertOnFailure,
-                    let syncErr,
-                    !syncErr.isEmpty,
-                    syncErr != CoreOperationCoordinator.abortedSyncError
+                    let syncErr, !syncErr.isEmpty, syncErr != CoreOperationCoordinator.abortedSyncError
                 {
                     presentTunEnableFailedPrompt(errText: syncErr, restoredNormalProxy: true)
                 }
@@ -426,8 +394,7 @@ extension AppState {
                     tunEnabledPreference = previous
                     saveData()
                     let restoreErr = await performCoreStartOrSync(
-                        skipIfUnchanged: false,
-                        showErrorToast: false)
+                        skipIfUnchanged: false, showErrorToast: false)
                     presentTunEnableFailedPrompt(
                         errText: errText,
                         restoredNormalProxy: restoreErr == nil && coreState.isRunning)
@@ -443,59 +410,43 @@ extension AppState {
     }
 
     private func presentTunEnableFailedPrompt(errText: String?, restoredNormalProxy: Bool) {
-        let en = language == .english
-        let isConflict: Bool
-        if let errText {
-            isConflict =
-                errText.localizedCaseInsensitiveContains("already present")
-                || errText.localizedCaseInsensitiveContains("resourceOccupied")
-                || errText.localizedCaseInsensitiveContains("tunnel interface")
-        } else {
-            isConflict = false
-        }
+        let isConflict =
+            errText.map {
+                $0.localizedCaseInsensitiveContains("already present")
+                    || $0.localizedCaseInsensitiveContains("resourceOccupied")
+                    || $0.localizedCaseInsensitiveContains("tunnel interface")
+            } ?? false
         let friendlyMsg: String
         if isConflict {
-            if restoredNormalProxy {
-                friendlyMsg =
-                    en
-                    ? "Another proxy or VPN TUN interface is already active. Please disable it first. Restored normal proxy mode."
-                    : "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。已自动恢复常规代理运行。"
-            } else {
-                friendlyMsg =
-                    en
-                    ? "Another proxy or VPN TUN interface is already active. Please disable it first."
-                    : "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。"
-            }
+            friendlyMsg =
+                restoredNormalProxy
+                ? tr(
+                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。已自动恢复常规代理运行。",
+                    "Another proxy or VPN TUN interface is already active. Please disable it first. Restored normal proxy mode."
+                )
+                : tr(
+                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。",
+                    "Another proxy or VPN TUN interface is already active. Please disable it first.")
         } else {
-            let base = errText ?? (en ? "Unknown error" : "未知错误")
-            if restoredNormalProxy {
-                friendlyMsg =
-                    en
-                    ? "\(base). Restored normal proxy mode."
-                    : "\(base)，已自动恢复常规代理运行。"
-            } else {
-                friendlyMsg = base
-            }
+            let base = errText ?? tr("未知错误", "Unknown error")
+            friendlyMsg =
+                restoredNormalProxy
+                ? tr("\(base)，已自动恢复常规代理运行。", "\(base). Restored normal proxy mode.")
+                : base
         }
-        presentHelperPrompt(
-            .error(
-                title: en ? "Failed to Enable TUN" : "无法启用 TUN",
-                message: friendlyMsg))
+        presentHelperPrompt(.error(title: tr("无法启用 TUN", "Failed to Enable TUN"), message: friendlyMsg))
     }
 
-    internal func installWakeObserver() {
+    func installWakeObserver() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown else { return }
-                // Re-evaluate subscription wall-clock deadlines immediately on wake (`[2.13]`).
                 self.rescheduleSubscriptionTimerIfActive()
                 guard self.coreState.isRunning else { return }
                 self.updateTelemetryStreams(forceRestart: true)
-                await self.refreshProxyGroups()
+                if self.isPopoverVisible { await self.refreshProxyGroups() }
                 guard let latestInfo = self.coreState.runningInfo else { return }
                 await self.reapplyActiveNetworkBindings(for: latestInfo)
             }
@@ -534,17 +485,14 @@ extension AppState {
                 let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
                 let raw = withUnsafeBytes(of: sin6) { UInt128(bigEndian: $0.loadUnaligned(as: UInt128.self)) }
                 let v6 = TunIPv6Address(raw)
-                if v6.isGlobalUnicast {
-                    items.append("\(name):v6:\(v6.text)")
-                }
+                if v6.isGlobalUnicast { items.append("\(name):v6:\(v6.text)") }
             }
         }
         items.sort()
         return items.joined(separator: ",")
     }
 
-    /// Runs `NWPathMonitor` ONLY while core is active so stopped mode consumes zero background wakeups (`[5.4]`).
-    internal func startNetworkPathMonitorIfNeeded() {
+    func startNetworkPathMonitorIfNeeded() {
         guard pathMonitor == nil, !isShuttingDown else { return }
         let monitor = NWPathMonitor()
         struct PathGateState {
@@ -565,11 +513,10 @@ extension AppState {
                 return
             }
             let (isInitial, recoveringFromUnsatisfied) = pathGate.withLock { s -> (Bool, Bool) in
-                let first = s.isFirstSatisfiedCallback
-                let rec = s.sawUnsatisfiedTransition
+                let pair = (s.isFirstSatisfiedCallback, s.sawUnsatisfiedTransition)
                 s.isFirstSatisfiedCallback = false
                 s.sawUnsatisfiedTransition = false
-                return (first, rec)
+                return pair
             }
             let interfaces = path.availableInterfaces
                 .filter { !VirtualInterfaceFilter.isExcludedBSDName($0.name) }
@@ -577,9 +524,8 @@ extension AppState {
                 .sorted()
                 .joined(separator: ",")
             let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
-            let addrDigest = Self.activePhysicalAddressesDigest()
             let fingerprint =
-                "\(path.status)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|if=\(interfaces)|gw=\(gateways)|ip=\(addrDigest)"
+                "\(path.status)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|if=\(interfaces)|gw=\(gateways)|ip=\(Self.activePhysicalAddressesDigest())"
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown, self.coreState.isRunning else { return }
                 if isInitial && self.lastNetworkPathFingerprint == nil {
@@ -596,7 +542,7 @@ extension AppState {
                     guard !Task.isCancelled, let self, !self.isShuttingDown,
                         let info = self.coreState.runningInfo
                     else { return }
-                    if info.tunEnabled && self.proxySettings.ipv6 {
+                    if info.tunEnabled {
                         let ipv6Now = await Task.detached(priority: .utility) {
                             MihomoTunIPv6.available()
                         }.value
@@ -616,7 +562,7 @@ extension AppState {
         pathMonitor = monitor
     }
 
-    internal func stopNetworkPathMonitor() {
+    func stopNetworkPathMonitor() {
         pathMonitor?.cancel()
         pathMonitor = nil
         pathDebounceTask?.cancel()
@@ -624,15 +570,12 @@ extension AppState {
         lastNetworkPathFingerprint = nil
     }
 
-    internal func reapplyActiveNetworkBindings(for info: RunningCoreInfo) async {
-        if info.tunEnabled {
-            await networkManager.reapplyActiveTunRoutesIfNeeded()
-        }
+    func reapplyActiveNetworkBindings(for info: RunningCoreInfo) async {
+        if info.tunEnabled { await networkManager.reapplyActiveTunRoutesIfNeeded() }
         if systemProxySettings.enabled && info.listeners.hasProxyListener {
             do {
                 try await networkManager.applySystemProxy(
-                    settings: systemProxySettings,
-                    listeners: info.listeners)
+                    settings: systemProxySettings, listeners: info.listeners)
             } catch {
                 appendLog(
                     .warning,
@@ -642,9 +585,7 @@ extension AppState {
         }
         if tunSettings.autoDNS && info.autoDNSAllowed {
             await networkManager.applyAutoDNSIfNeeded(
-                enabled: true,
-                allowed: true,
-                dnsServers: info.tunDNSServers)
+                enabled: true, allowed: true, dnsServers: info.tunDNSServers)
         }
     }
 }

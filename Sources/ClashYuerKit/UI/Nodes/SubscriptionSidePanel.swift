@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Subscription Display Helpers
 
 enum SubscriptionDisplay {
-    private static func clampedUsedBytes(for usage: SubscriptionUsage) -> Int64 {
+    static func clampedUsedBytes(for usage: SubscriptionUsage) -> Int64 {
         let upload = max(0, usage.uploadBytes)
         let download = max(0, usage.downloadBytes)
         let (sum, overflow) = upload.addingReportingOverflow(download)
@@ -128,6 +128,10 @@ final class SubscriptionMenuController {
     @ObservationIgnored private var nativeMenuTarget: SubscriptionMenuTarget?
     @ObservationIgnored private var activeMenu: NSMenu?
 
+    internal var hasLiveAnchorForTesting: Bool {
+        anchorView != nil
+    }
+
     func registerAnchor(_ view: NSView) {
         anchorView = view
     }
@@ -135,6 +139,7 @@ final class SubscriptionMenuController {
     func cancelTracking() {
         activeMenu?.cancelTracking()
         activeMenu = nil
+        nativeMenuTarget = nil
     }
 
     /// Builds a spacious native `NSMenu` with custom-padded `SubscriptionMenuItemView` rows.

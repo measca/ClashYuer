@@ -36,7 +36,7 @@ public enum ClashYuerAppRunner {
     /// Accessory apps launched without a storyboard have `mainMenu == nil`, which breaks Cmd+C/V/X/A/Z/W/Q
     /// inside all TextFields, TextEditors, and windows. Install a standard minimal main menu.
     @MainActor
-    public static func installMainMenu(on app: NSApplication, language: AppLanguage? = nil) {
+    static func installMainMenu(on app: NSApplication, language: AppLanguage? = nil) {
         let resolvedLang =
             language
             ?? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? .simplifiedChinese : .english)

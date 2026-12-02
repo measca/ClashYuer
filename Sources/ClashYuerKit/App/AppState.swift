@@ -6,51 +6,28 @@ import Network
 import Observation
 import Synchronization
 
-public enum HelperPrompt: Equatable, Sendable {
+enum HelperPrompt: Equatable, Sendable {
     case needsApproval(featureName: String)
     case unsignedBuild(featureName: String)
     case error(title: String, message: String)
 }
 
-public struct SubscriptionPreviewContext: Equatable, Sendable {
-    public var replacementYAML: String?
-    public var replacementData: Data?
-    public var ageIdentityKey: String?
-    public var enabledOverrideIDs: [UUID]?
-    public var inlineOverrideYAML: String?
-    public var overrideLibrary: [UUID: String]?
-    public var globalOverrideIDs: [UUID]?
-    public var settings: AppSettings?
-
-    public init(
-        replacementYAML: String? = nil,
-        replacementData: Data? = nil,
-        ageIdentityKey: String? = nil,
-        enabledOverrideIDs: [UUID]? = nil,
-        inlineOverrideYAML: String? = nil,
-        overrideLibrary: [UUID: String]? = nil,
-        globalOverrideIDs: [UUID]? = nil,
-        settings: AppSettings? = nil
-    ) {
-        self.replacementYAML = replacementYAML
-        self.replacementData = replacementData
-        self.ageIdentityKey = ageIdentityKey
-        self.enabledOverrideIDs = enabledOverrideIDs
-        self.inlineOverrideYAML = inlineOverrideYAML
-        self.overrideLibrary = overrideLibrary
-        self.globalOverrideIDs = globalOverrideIDs
-        self.settings = settings
-    }
+struct SubscriptionPreviewContext: Equatable, Sendable {
+    var replacementYAML: String? = nil
+    var replacementData: Data? = nil
+    var ageIdentityKey: String? = nil
+    var enabledOverrideIDs: [UUID]? = nil
+    var inlineOverrideYAML: String? = nil
+    var overrideLibrary: [UUID: String]? = nil
+    var globalOverrideIDs: [UUID]? = nil
+    var settings: AppSettings? = nil
 }
 
-public enum ToastStyle: Equatable, Sendable {
-    case success
-    case info
-    case warning
-    case error
+enum ToastStyle: Equatable, Sendable {
+    case success, info, warning, error
 }
 
-internal struct ValidatedCompileCache {
+struct ValidatedCompileCache {
     let installationID: UUID
     let subscriptionID: UUID
     let subscriptionYAMLSHA256: String
@@ -62,87 +39,81 @@ internal struct ValidatedCompileCache {
 
 @Observable
 @MainActor
-public final class AppState {
-    public static let maxBufferedLogs = TelemetryStore.maxBufferedLogs
-    internal static var isRunningUnderXCTest: Bool {
-        NSClassFromString("XCTestCase") != nil
-    }
+final class AppState {
+    static let maxBufferedLogs = TelemetryStore.maxBufferedLogs
+    static var isRunningUnderXCTest: Bool { NSClassFromString("XCTestCase") != nil }
 
-    public let storage: AppStorage
-    public let driver: MihomoDriver
-    public let coreManager: CoreManager
-    public let networkManager: SystemNetworkManager
-    public let telemetry: TelemetryStore
+    let storage: AppStorage
+    let driver: MihomoDriver
+    let coreManager: CoreManager
+    let networkManager: SystemNetworkManager
+    let telemetry: TelemetryStore
 
-    // Fine-grained persisted @Observable domains
-    @ObservationIgnored internal var schemaVersionStorage: Int
-    public var generalSettings: GeneralSettings
-    public var proxySettings: ProxySettings
-    public var controllerSettings: ControllerSettings
-    public var tunSettings: TunSettings
-    public var systemProxySettings: SystemProxySettings
-    public var geoSettings: GeoSettings
-    public var modePreference: CoreMode
-    public var tunEnabledPreference: Bool
-    public var subscriptions: [Subscription]
-    public var selectedSubscriptionID: UUID?
-    public var overrides: [OverrideItem]
-    public var globalOverrideIDs: [UUID]?
-    public var installations: [CoreInstallation]
-    public var selectedInstallationID: UUID?
+    @ObservationIgnored var schemaVersionStorage: Int
+    var generalSettings: GeneralSettings
+    var proxySettings: ProxySettings
+    var controllerSettings: ControllerSettings
+    var tunSettings: TunSettings
+    var systemProxySettings: SystemProxySettings
+    var geoSettings: GeoSettings
+    var modePreference: CoreMode
+    var tunEnabledPreference: Bool
+    var subscriptions: [Subscription]
+    var selectedSubscriptionID: UUID?
+    var overrides: [OverrideItem]
+    var globalOverrideIDs: [UUID]?
+    var installations: [CoreInstallation]
+    var selectedInstallationID: UUID?
 
-    // Live runtime state
-    public var coreState: CoreRunState = .stopped
-    public var proxyGroups: [ProxyGroup] = []
-    public var helperAuthStatus: HelperAuthorizationStatus = .notConfigured
-    public var latestRelease: CoreReleaseInfo?
+    var coreState: CoreRunState = .stopped
+    var proxyGroups: [ProxyGroup] = []
+    var helperAuthStatus: HelperAuthorizationStatus = .notConfigured
+    var latestRelease: CoreReleaseInfo?
 
-    // Telemetry forwarding properties (tracked via TelemetryStore's independent ObservationRegistrar)
-    public var traffic: TrafficSample {
+    var traffic: TrafficSample {
         get { telemetry.traffic }
         set { telemetry.traffic = newValue }
     }
 
-    public var trafficHistory: [TrafficSample] {
+    var trafficHistory: [TrafficSample] {
         get { telemetry.trafficHistory }
         set { telemetry.setTrafficHistory(newValue) }
     }
 
-    public var memory: MemorySample {
+    var memory: MemorySample {
         get { telemetry.memory }
         set { telemetry.memory = newValue }
     }
 
-    public var logs: [LogEntry] {
+    var logs: [LogEntry] {
         get { telemetry.logs }
         set { telemetry.logs = newValue }
     }
 
-    // UI transient state
-    public var isCoreLifecycleBusy: Bool = false
-    public var isCheckingCoreUpdate: Bool = false
-    public var isDownloadingCore: Bool = false
-    public var isGeoUpdating: Bool = false
-    public var isNetworkRecoveryBusy: Bool = false
-    public var isHelperAuthBusy: Bool = false
-    public var hasLegacyLocalHelperDaemon: Bool = false
-    public var hasInstalledLocalHelper: Bool = false
-    public var isBusy: Bool {
+    var isCoreLifecycleBusy = false
+    var isCheckingCoreUpdate = false
+    var isDownloadingCore = false
+    var isGeoUpdating = false
+    var isNetworkRecoveryBusy = false
+    var isHelperAuthBusy = false
+    var hasLegacyLocalHelperDaemon = false
+    var hasInstalledLocalHelper = false
+    var isBusy: Bool {
         isCoreLifecycleBusy || isCheckingCoreUpdate || isDownloadingCore || isGeoUpdating
             || isNetworkRecoveryBusy
     }
-    public var coreDownloadProgress: Double?
-    public var lastError: String?
-    public var statusToast: String?
-    public var statusToastStyle: ToastStyle = .success
-    public var statusToastID = UUID()
-    public var lastHelperPrompt: HelperPrompt?
-    public var testingProxies: Set<String> = []
-    public var isTestingAllGroups: Bool = false
-    public internal(set) var isRefreshingProxyGroups: Bool = false
-    public var refreshingSubscriptionIDs: Set<UUID> = []
+    var coreDownloadProgress: Double?
+    var lastError: String?
+    var statusToast: String?
+    var statusToastStyle: ToastStyle = .success
+    var statusToastID = UUID()
+    var lastHelperPrompt: HelperPrompt?
+    var testingProxies: Set<String> = []
+    var isTestingAllGroups = false
+    var isRefreshingProxyGroups = false
+    var refreshingSubscriptionIDs: Set<UUID> = []
 
-    @ObservationIgnored public var isPopoverVisible: Bool {
+    @ObservationIgnored var isPopoverVisible: Bool {
         get { telemetry.isPopoverVisible }
         set {
             if telemetry.isPopoverVisible != newValue {
@@ -152,7 +123,7 @@ public final class AppState {
         }
     }
 
-    @ObservationIgnored public var isLogsWindowOpen: Bool {
+    @ObservationIgnored var isLogsWindowOpen: Bool {
         get { telemetry.isLogsWindowOpen }
         set {
             if telemetry.isLogsWindowOpen != newValue {
@@ -166,7 +137,7 @@ public final class AppState {
         }
     }
 
-    @ObservationIgnored public var isLogsWindowVisible: Bool {
+    @ObservationIgnored var isLogsWindowVisible: Bool {
         get { telemetry.isLogsWindowVisible }
         set {
             if newValue && !telemetry.isLogsWindowOpen {
@@ -175,56 +146,49 @@ public final class AppState {
             }
             if telemetry.isLogsWindowVisible != newValue {
                 telemetry.isLogsWindowVisible = newValue
-                if !newValue {
-                    telemetry.releaseLogsSnapshotCache()
-                }
+                if !newValue { telemetry.releaseLogsSnapshotCache() }
             }
         }
     }
 
-    // Internal coordination state shared across AppState+*.swift extensions
-    @ObservationIgnored internal let coreOps = CoreOperationCoordinator()
-    @ObservationIgnored internal private(set) var isShuttingDown = false
-    @ObservationIgnored internal var systemProxyOperationInFlight = false
-    @ObservationIgnored internal var lastCoreStateSequence: UInt64 = 0
-    internal var activeHelperPrompt: HelperPromptPresentation?
-    @ObservationIgnored internal var helperPromptPresenter: ((HelperPromptPresentation) -> Void)?
-    @ObservationIgnored internal var helperReadyOverrideForTesting: Bool?
-    @ObservationIgnored internal var onAppearanceChanged: (@MainActor (NSAppearance?) -> Void)?
-    @ObservationIgnored internal var coreDownloadGeneration: UInt64 = 0
-    @ObservationIgnored internal var modePatchGeneration: UInt64 = 0
-    @ObservationIgnored internal var latencyGeneration: UInt64 = 0
-    @ObservationIgnored internal var sessionTimedOutNodes: Set<String> = []
-    @ObservationIgnored internal var testingProxyCounts: [String: Int] = [:]
-    @ObservationIgnored internal var activeLatencyTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored internal var activeSubscriptionRefreshTasks: [UUID: Task<String?, Never>] = [:]
-    @ObservationIgnored internal var subscriptionRetryAfter: [UUID: Date] = [:]
-    @ObservationIgnored internal var subscriptionFailureCount: [UUID: Int] = [:]
-    @ObservationIgnored internal var lastNetworkPathFingerprint: String?
-    @ObservationIgnored internal var lastObservedTunIPv6Available: Bool?
-    @ObservationIgnored internal var pendingValidatedCompile: ValidatedCompileCache?
-    @ObservationIgnored internal var lastSyncedCoreSettings: AppSettings = .init()
-    @ObservationIgnored internal var cachedProviderPathsKey: String?
-    @ObservationIgnored internal var cachedProviderPaths: [String: URL] = [:]
-    @ObservationIgnored internal var releaseIdlePopoverDataWhenHidden = false
-    @ObservationIgnored internal var toastTask: Task<Void, Never>?
-    @ObservationIgnored internal var scheduleTask: Task<Void, Never>?
-    @ObservationIgnored internal var schedulerSleepTask: Task<Void, Never>?
-    @ObservationIgnored internal var pathDebounceTask: Task<Void, Never>?
-    @ObservationIgnored nonisolated(unsafe) internal var pathMonitor: NWPathMonitor?
-    @ObservationIgnored nonisolated(unsafe) internal var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored let coreOps = CoreOperationCoordinator()
+    @ObservationIgnored private(set) var isShuttingDown = false
+    @ObservationIgnored var systemProxyOperationInFlight = false
+    @ObservationIgnored var lastCoreStateSequence: UInt64 = 0
+    var activeHelperPrompt: HelperPromptPresentation?
+    @ObservationIgnored var helperPromptPresenter: ((HelperPromptPresentation) -> Void)?
+    @ObservationIgnored var helperReadyOverrideForTesting: Bool?
+    @ObservationIgnored var onAppearanceChanged: (@MainActor (NSAppearance?) -> Void)?
+    @ObservationIgnored var coreDownloadGeneration: UInt64 = 0
+    @ObservationIgnored var modePatchGeneration: UInt64 = 0
+    @ObservationIgnored var latencyGeneration: UInt64 = 0
+    @ObservationIgnored var sessionTimedOutNodes: Set<String> = []
+    @ObservationIgnored var replayingSubscriptionID: UUID?
+    @ObservationIgnored var testingProxyCounts: [String: Int] = [:]
+    @ObservationIgnored var activeLatencyTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var activeSubscriptionRefreshTasks: [UUID: Task<String?, Never>] = [:]
+    @ObservationIgnored var subscriptionRetryAfter: [UUID: Date] = [:]
+    @ObservationIgnored var subscriptionFailureCount: [UUID: Int] = [:]
+    @ObservationIgnored var lastNetworkPathFingerprint: String?
+    @ObservationIgnored var lastObservedTunIPv6Available: Bool?
+    @ObservationIgnored var pendingValidatedCompile: ValidatedCompileCache?
+    @ObservationIgnored var lastSyncedCoreSettings: AppSettings = .init()
+    @ObservationIgnored var cachedProviderPathsKey: String?
+    @ObservationIgnored var cachedProviderPaths: [String: URL] = [:]
+    @ObservationIgnored var releaseIdlePopoverDataWhenHidden = false
+    @ObservationIgnored var toastTask: Task<Void, Never>?
+    @ObservationIgnored var scheduleTask: Task<Void, Never>?
+    @ObservationIgnored var schedulerSleepTask: Task<Void, Never>?
+    @ObservationIgnored var pathDebounceTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var pathMonitor: NWPathMonitor?
+    @ObservationIgnored nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
 
-    public var settings: AppSettings {
+    var settings: AppSettings {
         get {
             AppSettings(
-                general: generalSettings,
-                proxy: proxySettings,
-                controller: controllerSettings,
-                tun: tunSettings,
-                systemProxy: systemProxySettings,
-                geo: geoSettings,
-                mode: modePreference,
-                tunEnabled: tunEnabledPreference)
+                general: generalSettings, proxy: proxySettings, controller: controllerSettings,
+                tun: tunSettings, systemProxy: systemProxySettings, geo: geoSettings,
+                mode: modePreference, tunEnabled: tunEnabledPreference)
         }
         set {
             let menuDisplayChanged = generalSettings.menuDisplay != newValue.general.menuDisplay
@@ -236,13 +200,11 @@ public final class AppState {
             if geoSettings != newValue.geo { geoSettings = newValue.geo }
             if modePreference != newValue.mode { modePreference = newValue.mode }
             if tunEnabledPreference != newValue.tunEnabled { tunEnabledPreference = newValue.tunEnabled }
-            if menuDisplayChanged {
-                updateTelemetryStreams()
-            }
+            if menuDisplayChanged { updateTelemetryStreams() }
         }
     }
 
-    public var data: PersistedData {
+    var data: PersistedData {
         get {
             var snapshot = PersistedData()
             snapshot.schemaVersion = schemaVersionStorage
@@ -272,7 +234,7 @@ public final class AppState {
         }
     }
 
-    internal func applyNormalizedOverrides(_ items: [OverrideItem], explicitGlobalIDs: [UUID]?) {
+    func applyNormalizedOverrides(_ items: [OverrideItem], explicitGlobalIDs: [UUID]?) {
         let resolvedGlobals = PersistedData.resolveGlobalOverrideIDs(
             overrides: items, explicit: explicitGlobalIDs)
         let resolvedGlobalSet = Set(resolvedGlobals)
@@ -281,56 +243,26 @@ public final class AppState {
             copy.enabledGlobally = resolvedGlobalSet.contains(item.id)
             return copy
         }
-        let normalizedGlobalIDs = explicitGlobalIDs.map { _ in resolvedGlobals } ?? resolvedGlobals
         if overrides != normalizedOverrides { overrides = normalizedOverrides }
-        if globalOverrideIDs != normalizedGlobalIDs { globalOverrideIDs = normalizedGlobalIDs }
+        if globalOverrideIDs != resolvedGlobals { globalOverrideIDs = resolvedGlobals }
     }
 
-    public var resolvedGlobalOverrideIDs: [UUID] {
+    var resolvedGlobalOverrideIDs: [UUID] {
         PersistedData.resolveGlobalOverrideIDs(overrides: overrides, explicit: globalOverrideIDs)
     }
 
-    public var language: AppLanguage { generalSettings.language }
-
-    public var selectedSubscription: Subscription? {
-        subscriptions.first { $0.id == selectedSubscriptionID }
-    }
-
-    public var selectedInstallation: CoreInstallation? {
-        installations.first { $0.id == selectedInstallationID }
-    }
-
-    public var activeMode: CoreMode {
-        if let observed = coreState.runningInfo?.observedConfig.mode {
-            return observed
-        }
-        return modePreference
-    }
-
-    public var activeTunEnabled: Bool {
-        if let info = coreState.runningInfo {
-            return info.tunEnabled
-        }
-        return tunEnabledPreference
-    }
-
-    /// Reflects target TUN preference immediately during an active lifecycle sync (`-t` pre-validation / `.starting`)
-    /// so clicking the TUN pill gives instant visual feedback and rolls back cleanly on failure.
-    public var displayTunEnabled: Bool {
-        isCoreLifecycleBusy ? tunEnabledPreference : activeTunEnabled
-    }
-
-    /// Keeps status chrome (dot, aurora backdrop, rate labels) visually steady across transient `.starting`
-    /// hot restarts while interactive controls remain gated by `coreState.isRunning`.
-    public var isCoreVisuallyActive: Bool {
-        coreState.isRunning || coreState == .starting
-    }
-
-    public var hasProxyListener: Bool {
+    var language: AppLanguage { generalSettings.language }
+    var selectedSubscription: Subscription? { subscriptions.first { $0.id == selectedSubscriptionID } }
+    var selectedInstallation: CoreInstallation? { installations.first { $0.id == selectedInstallationID } }
+    var activeMode: CoreMode { coreState.runningInfo?.observedConfig.mode ?? modePreference }
+    var activeTunEnabled: Bool { coreState.runningInfo?.tunEnabled ?? tunEnabledPreference }
+    var displayTunEnabled: Bool { isCoreLifecycleBusy ? tunEnabledPreference : activeTunEnabled }
+    var isCoreVisuallyActive: Bool { coreState.isRunning || coreState == .starting }
+    var hasProxyListener: Bool {
         (coreState.runningInfo?.listeners ?? proxySettings.listeners).hasProxyListener
     }
 
-    public var resolvedAppearance: NSAppearance? {
+    var resolvedAppearance: NSAppearance? {
         switch generalSettings.appearance {
         case .light: NSAppearance(named: .aqua)
         case .dark: NSAppearance(named: .darkAqua)
@@ -338,7 +270,7 @@ public final class AppState {
         }
     }
 
-    public init(storage: AppStorage = AppStorage(), driver: MihomoDriver = MihomoDriver()) {
+    init(storage: AppStorage = AppStorage(), driver: MihomoDriver = MihomoDriver()) {
         self.storage = storage
         self.driver = driver
         self.telemetry = TelemetryStore()
@@ -397,11 +329,8 @@ public final class AppState {
             helper: helperClient,
             storage: storage,
             onHelperLog: { level, message in
-                Task { @MainActor in
-                    weakBox.value?.appendLog(level, message, source: "helper")
-                }
+                Task { @MainActor in weakBox.value?.appendLog(level, message, source: "helper") }
             })
-
         self.coreManager = CoreManager(
             storage: storage,
             driver: driver,
@@ -417,6 +346,7 @@ public final class AppState {
                 }
             })
         weakBox.value = self
+        _ = GroupIconCache.shared
 
         if let notice = loaded.recoveryNotice {
             lastError = notice
@@ -433,7 +363,7 @@ public final class AppState {
 
     // MARK: - Lifecycle & Persistence
 
-    public func bootstrap() async {
+    func bootstrap() async {
         guard !isShuttingDown, !Task.isCancelled else { return }
         try? storage.ensureDirectories()
         if Bundle.main.bundlePath.hasSuffix(".app") {
@@ -452,7 +382,6 @@ public final class AppState {
         guard !isShuttingDown, !Task.isCancelled else { return }
 
         let shouldAutoStart = selectedInstallation != nil && selectedSubscription != nil
-
         let baselinePath = "/Library/Application Support/ClashYuerHelper/baseline.json"
         if Darwin.access(baselinePath, F_OK) == 0 || hadOrphanPID,
             let status = try? await networkManager.helperStatus(),
@@ -475,6 +404,12 @@ public final class AppState {
         installWakeObserver()
 
         if shouldAutoStart, !isShuttingDown, !Task.isCancelled {
+            if !Self.isRunningUnderXCTest && (tunEnabledPreference || systemProxySettings.enabled) {
+                _ = await ensureHelperReady(
+                    featureZh: tunEnabledPreference ? "TUN" : "系统代理",
+                    featureEn: tunEnabledPreference ? "TUN" : "System Proxy",
+                    interactive: true)
+            }
             await startCore()
         }
         if !isShuttingDown, !Task.isCancelled {
@@ -482,7 +417,7 @@ public final class AppState {
         }
     }
 
-    public func prepareShutdown() -> (CoreManager, SystemNetworkManager) {
+    func prepareShutdown() -> (CoreManager, SystemNetworkManager) {
         isShuttingDown = true
         coreOps.abortForShutdown()
         if let wakeObserver {
@@ -491,9 +426,7 @@ public final class AppState {
         }
         stopNetworkPathMonitor()
         cancelActiveLatencyTasks()
-        for refreshTask in activeSubscriptionRefreshTasks.values {
-            refreshTask.cancel()
-        }
+        for refreshTask in activeSubscriptionRefreshTasks.values { refreshTask.cancel() }
         activeSubscriptionRefreshTasks.removeAll()
         toastTask?.cancel()
         toastTask = nil
@@ -502,32 +435,31 @@ public final class AppState {
         scheduleTask?.cancel()
         scheduleTask = nil
         pendingValidatedCompile = nil
+        releasePopoverTransientData()
+        clearCachedProviderPaths()
         telemetry.stopAllStreams()
+        MemoryReclamation.shared.notify(.shutdown)
         storage.flushLogsSync()
         try? storage.saveState(data)
         return (coreManager, networkManager)
     }
 
-    public func shutdown() async {
+    func shutdown() async {
         let (core, net) = prepareShutdown()
         await core.markShuttingDown()
         await core.stop()
         await net.cleanupAll()
     }
 
-    public func saveData() {
+    func saveData() {
         guard !isShuttingDown else { return }
         let snapshot = data
         storage.saveStateAsync(snapshot) { [weak self] error in
-            Task { @MainActor [weak self] in
-                self?.reportError(error)
-            }
+            Task { @MainActor [weak self] in self?.reportError(error) }
         }
     }
 
-    public func applyAppearance() {
-        // Leave `NSApplication.shared.appearance` nil so the macOS menu bar `NSStatusBarButton`
-        // preserves native menu bar contrast against arbitrary desktop wallpapers.
+    func applyAppearance() {
         if NSApplication.shared.appearance != nil {
             NSApplication.shared.appearance = nil
         }
@@ -535,17 +467,19 @@ public final class AppState {
     }
 
     @discardableResult
-    public func saveSettingsAndSyncCore(
+    func saveSettingsAndSyncCore(
         forceCoreSync: Bool = false,
         showErrorToast: Bool = true,
         showSavedToast: Bool = true
     ) async -> String? {
         lastError = nil
-        let candidateSettings = settings
         do {
-            try candidateSettings.validate()
+            try settings.validate()
         } catch {
             pendingValidatedCompile = nil
+            var restored = lastSyncedCoreSettings
+            restored.general = generalSettings
+            settings = restored
             return reportError(error, showToast: showErrorToast)
         }
         let previousSynced = lastSyncedCoreSettings
@@ -564,27 +498,22 @@ public final class AppState {
         }
 
         let currentSettings = settings
-        let coreSettingsUnchanged =
-            currentSettings.proxy == previousSynced.proxy
-            && currentSettings.controller == previousSynced.controller
-            && currentSettings.tun == previousSynced.tun
-            && currentSettings.systemProxy == previousSynced.systemProxy
-            && currentSettings.geo == previousSynced.geo
-            && currentSettings.mode == previousSynced.mode
-            && currentSettings.tunEnabled == previousSynced.tunEnabled
+        var curWithoutGeneral = currentSettings
+        curWithoutGeneral.general = previousSynced.general
+        let coreSettingsUnchanged = curWithoutGeneral == previousSynced
+
+        let hasActiveOverrides: Bool = {
+            guard let sub = selectedSubscription else { return !resolvedGlobalOverrideIDs.isEmpty }
+            return !resolvedGlobalOverrideIDs.isEmpty
+                || !sub.enabledOverrideIDs.isEmpty
+                || !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }()
 
         let onlyLogLevelChanged: Bool = {
-            guard coreState.isRunning, !coreSettingsUnchanged else { return false }
-            var proxyWithoutLog = currentSettings.proxy
-            proxyWithoutLog.logLevel = previousSynced.proxy.logLevel
-            return proxyWithoutLog == previousSynced.proxy
-                && currentSettings.proxy.logLevel != previousSynced.proxy.logLevel
-                && currentSettings.controller == previousSynced.controller
-                && currentSettings.tun == previousSynced.tun
-                && currentSettings.systemProxy == previousSynced.systemProxy
-                && currentSettings.geo == previousSynced.geo
-                && currentSettings.mode == previousSynced.mode
-                && currentSettings.tunEnabled == previousSynced.tunEnabled
+            guard coreState.isRunning, !coreSettingsUnchanged, !hasActiveOverrides else { return false }
+            var probe = curWithoutGeneral
+            probe.proxy.logLevel = previousSynced.proxy.logLevel
+            return probe == previousSynced && currentSettings.proxy.logLevel != previousSynced.proxy.logLevel
         }()
 
         var syncError: String?
@@ -606,8 +535,7 @@ public final class AppState {
                 info.listeners.hasProxyListener
             {
                 try? await networkManager.applySystemProxy(
-                    settings: rollback.systemProxy,
-                    listeners: info.listeners)
+                    settings: rollback.systemProxy, listeners: info.listeners)
             }
             saveData()
             return syncError
@@ -616,11 +544,9 @@ public final class AppState {
         saveData()
         lastSyncedCoreSettings = settings
         if autoDisabledSystemProxy {
-            let en = language == .english
             showToast(
-                en
-                    ? "Saved. System proxy disabled (no proxy listener enabled)."
-                    : "已保存，无可用代理端口已自动关闭系统代理", style: .info)
+                tr("已保存，无可用代理端口已自动关闭系统代理", "Saved. System proxy disabled (no proxy listener enabled)."),
+                style: .info)
         } else if showSavedToast {
             showToast(t("state.saved", fallback: "Saved"))
         }
@@ -629,67 +555,50 @@ public final class AppState {
 
     // MARK: - Telemetry & Utilities
 
-    public func ingestTrafficSample(_ sample: TrafficSample) {
-        telemetry.ingestTrafficSample(sample)
-    }
+    func ingestTrafficSample(_ sample: TrafficSample) { telemetry.ingestTrafficSample(sample) }
+    func ingestMemorySample(_ sample: MemorySample) { telemetry.ingestMemorySample(sample) }
+    func clearDisplayedLogs() { telemetry.clearDisplayedLogs() }
 
-    public func ingestMemorySample(_ sample: MemorySample) {
-        telemetry.ingestMemorySample(sample)
-    }
-
-    public func clearDisplayedLogs() {
-        telemetry.clearDisplayedLogs()
-    }
-
-    public func appendLog(_ level: LogLevel, _ message: String, source: String = "app") {
+    func appendLog(_ level: LogLevel, _ message: String, source: String = "app") {
         telemetry.appendLog(level, message, source: source, storage: storage)
     }
 
-    internal func updateTelemetryStreams(forceRestart: Bool = false) {
+    func updateTelemetryStreams(forceRestart: Bool = false) {
+        let effectiveLevel = coreState.runningInfo?.observedConfig.logLevel ?? proxySettings.logLevel
         telemetry.updateStreams(
-            coreManager: coreManager,
-            storage: storage,
-            isRunning: coreState.isRunning,
-            menuDisplay: generalSettings.menuDisplay,
-            configuredLogLevel: proxySettings.logLevel,
+            coreManager: coreManager, storage: storage, isRunning: coreState.isRunning,
+            menuDisplay: generalSettings.menuDisplay, configuredLogLevel: effectiveLevel,
             forceRestart: forceRestart)
     }
 
-    internal func syncLogStream(forceRestart: Bool = false) {
+    func syncLogStream(forceRestart: Bool = false) {
+        let effectiveLevel = coreState.runningInfo?.observedConfig.logLevel ?? proxySettings.logLevel
         telemetry.syncLogStream(
-            coreManager: coreManager,
-            storage: storage,
-            isRunning: coreState.isRunning,
-            configuredLogLevel: proxySettings.logLevel,
-            forceRestart: forceRestart)
+            coreManager: coreManager, storage: storage, isRunning: coreState.isRunning,
+            configuredLogLevel: effectiveLevel, forceRestart: forceRestart)
     }
 
-    public func copyTerminalProxyCommand(host: String = "127.0.0.1", shell: TerminalProxyShell = .bashZsh) {
+    func copyTerminalProxyCommand(host: String = "127.0.0.1", shell: TerminalProxyShell = .bashZsh) {
         let listeners = coreState.runningInfo?.listeners ?? proxySettings.listeners
         let command = AppSettings.terminalProxyCommand(for: listeners, host: host, shell: shell)
         guard !command.isEmpty else {
-            let msg =
-                language == .english
-                ? "No HTTP, SOCKS, or Mixed listener is enabled."
-                : "请先启用至少一个 HTTP、SOCKS 或混合入站端口。"
+            let msg = tr(
+                "请先启用至少一个 HTTP、SOCKS 或混合入站端口。",
+                "No HTTP, SOCKS, or Mixed listener is enabled.")
             lastError = msg
             showToast(msg, style: .warning)
             return
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
-        let toast =
-            language == .english
-            ? "Copied \(shell.displayTitle) (\(host))"
-            : "已复制 \(shell.displayTitle)（\(host)）"
-        showToast(toast)
+        showToast(tr("已复制 \(shell.displayTitle)（\(host)）", "Copied \(shell.displayTitle) (\(host))"))
     }
 
-    public enum AppDirectoryKind: Sendable {
+    enum AppDirectoryKind: Sendable {
         case sources, logs, installations, applicationData
     }
 
-    public func openDirectory(_ kind: AppDirectoryKind) {
+    func openDirectory(_ kind: AppDirectoryKind) {
         try? storage.ensureDirectories()
         let url: URL =
             switch kind {
@@ -701,28 +610,30 @@ public final class AppState {
         NSWorkspace.shared.open(url)
     }
 
-    public func readSubscriptionBody(id: UUID) -> String? {
+    func readSubscriptionBody(id: UUID) -> String? {
         try? storage.readSubscriptionBody(id: id)
     }
 
-    internal func clearCachedProviderPaths() {
+    func clearCachedProviderPaths() {
         cachedProviderPathsKey = nil
         cachedProviderPaths.removeAll(keepingCapacity: false)
     }
 
-    internal func releasePopoverTransientData() {
+    func releasePopoverTransientData() {
         cancelActiveLatencyTasks()
-        if !proxyGroups.isEmpty {
-            proxyGroups.removeAll(keepingCapacity: false)
-        }
+        if !proxyGroups.isEmpty { proxyGroups.removeAll(keepingCapacity: false) }
         GroupIconCache.shared.purgeMemoryCache()
     }
 
-    public func t(_ key: String, fallback: String? = nil) -> String {
+    func t(_ key: String, fallback: String? = nil) -> String {
         L10n.text(key, language: language, fallback: fallback)
     }
 
-    public func showToast(
+    func tr(_ zh: String, _ en: String) -> String {
+        language == .english ? en : zh
+    }
+
+    func showToast(
         _ message: String, style: ToastStyle = .success, duration: Duration = .milliseconds(2400)
     ) {
         toastTask?.cancel()
@@ -739,24 +650,22 @@ public final class AppState {
         }
     }
 
-    public func dismissToast() {
+    func dismissToast() {
         toastTask?.cancel()
         toastTask = nil
         statusToast = nil
     }
 
     @discardableResult
-    public func reportError(_ error: Error, showToast: Bool = true) -> String {
+    func reportError(_ error: Error, showToast: Bool = true) -> String {
         let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         lastError = msg
         appendLog(.error, msg)
-        if showToast {
-            self.showToast(msg, style: .error, duration: .seconds(4))
-        }
+        if showToast { self.showToast(msg, style: .error, duration: .seconds(4)) }
         return msg
     }
 
-    nonisolated internal static func sha256Hex(_ text: String) -> String {
+    nonisolated static func sha256Hex(_ text: String) -> String {
         var hasher = SHA256()
         var copy = text
         copy.withUTF8 { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }

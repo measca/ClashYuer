@@ -238,8 +238,14 @@ public final class HelperState: Sendable {
                         s.registeredCore = nil
                     }
                     if let tunSessionID {
-                        try? closeTunLocked(&s, sessionID: tunSessionID, connectionID: connectionID)
-                    } else if let tun = s.activeTun, tun.connectionID == connectionID {
+                        if let tun = s.activeTun, tun.sessionID == tunSessionID,
+                            tun.connectionID == connectionID || tun.clientUID == clientUID
+                        {
+                            closeActiveTunLocked(&s, sessionID: tun.sessionID)
+                        }
+                    } else if let tun = s.activeTun,
+                        tun.connectionID == connectionID || tun.clientUID == clientUID
+                    {
                         closeActiveTunLocked(&s, sessionID: tun.sessionID)
                     }
                     var firstError: Error?
@@ -377,9 +383,18 @@ public final class HelperState: Sendable {
                 code: .permissionDenied, stage: "tun.activate",
                 message: "TUN session belongs to another connection.")
         }
+        let previousRoutes = tun.appliedRoutes
         if !tun.profile.routes.isEmpty {
-            tun.appliedRoutes = try tunNetwork.reconcileRoutes(tun.profile.routes, on: tun.interface)
+            let nextRoutes = try tunNetwork.reconcileRoutes(tun.profile.routes, on: tun.interface)
+            let obsolete = previousRoutes.filter { old in !nextRoutes.contains(old) }
+            if !obsolete.isEmpty {
+                tunNetwork.removeBatchIfUnchanged(Array(obsolete.reversed()), on: tun.interface)
+            }
+            tun.appliedRoutes = nextRoutes
         } else {
+            if !previousRoutes.isEmpty {
+                tunNetwork.removeBatchIfUnchanged(Array(previousRoutes.reversed()), on: tun.interface)
+            }
             tun.appliedRoutes = []
         }
         s.activeTun = tun
@@ -761,8 +776,13 @@ final class HelperConnectionHandler: NSObject, HelperXPCInterface, Sendable {
 }
 
 public final class HelperListenerDelegate: NSObject, NSXPCListenerDelegate, Sendable {
+    private struct SendableXPCBox: @unchecked Sendable {
+        let connection: NSXPCConnection
+    }
+
     private let authenticator = HelperCallerAuthenticator()
     private let state: HelperState
+    private let liveConnections = Mutex<[UUID: SendableXPCBox]>([:])
 
     public override init() {
         self.state = HelperState()
@@ -770,6 +790,17 @@ public final class HelperListenerDelegate: NSObject, NSXPCListenerDelegate, Send
     }
 
     public func shutdownAndRestoreAllSync() {
+        // Invalidate accepted peer XPC connections BEFORE terminating registered `mihomo` so the app
+        // observes XPC interruption while `coreState.runningInfo` is still active (`[P1-10]`).
+        let openPeers = liveConnections.withLock { map -> [SendableXPCBox] in
+            let all = Array(map.values)
+            map.removeAll()
+            return all
+        }
+        for box in openPeers {
+            box.connection.invalidationHandler = nil
+            box.connection.invalidate()
+        }
         state.shutdownAndRestoreAll()
     }
 
@@ -789,9 +820,13 @@ public final class HelperListenerDelegate: NSObject, NSXPCListenerDelegate, Send
         guard state.clientConnected(connectionID: handler.connectionID, clientUID: clientUID) else {
             return false
         }
+        let connID = handler.connectionID
+        let box = SendableXPCBox(connection: newConnection)
+        liveConnections.withLock { $0[connID] = box }
         newConnection.exportedInterface = HelperXPC.makeInterface()
         newConnection.exportedObject = handler
-        newConnection.invalidationHandler = {
+        newConnection.invalidationHandler = { [weak self] in
+            _ = self?.liveConnections.withLock { $0.removeValue(forKey: connID) }
             handler.disconnect()
         }
         newConnection.resume()

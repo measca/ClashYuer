@@ -46,7 +46,7 @@ final class ContextMenuTableView: NSTableView {
             && event.buttonNumber == 0
             && !event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.control)
         super.mouseDown(with: event)
-        guard isPrimaryUnmodifiedClick, r >= 0, event.clickCount == 1, onRowPrimaryClick != nil else {
+        guard isPrimaryUnmodifiedClick, r >= 0, event.clickCount >= 1, onRowPrimaryClick != nil else {
             return
         }
         if let endEvent = window?.currentEvent,

@@ -2,15 +2,15 @@ import ClashYuerHelperProtocol
 import Foundation
 import Synchronization
 
-public struct FetchedSubscription: Sendable {
-    public let yaml: String
-    public let parsedMapping: YAMLMapping?
-    public let suggestedName: String?
-    public let usage: SubscriptionUsage?
-    public let websiteURL: URL?
-    public let recommendedIntervalMinutes: Int?
+struct FetchedSubscription: Sendable {
+    let yaml: String
+    let parsedMapping: YAMLMapping?
+    let suggestedName: String?
+    let usage: SubscriptionUsage?
+    let websiteURL: URL?
+    let recommendedIntervalMinutes: Int?
 
-    public init(
+    init(
         yaml: String,
         parsedMapping: YAMLMapping? = nil,
         suggestedName: String?,
@@ -27,16 +27,16 @@ public struct FetchedSubscription: Sendable {
     }
 }
 
-/// Fetches remote subscriptions (direct or via current running core proxy),
+/// Fetches remote subscriptions (direct, or preferring the running core's local proxy port with automatic fallback when unavailable),
 /// parses Subscription-Userinfo / profile-web-page-url / profile-update-interval headers,
 /// decrypts `age` payloads if needed, and validates YAML (building full AST only when requested).
-public enum SourceFetcher {
-    public static let maxArmoredWireBytes = 22 * 1024 * 1024
+enum SourceFetcher {
+    static let maxArmoredWireBytes = 22 * 1024 * 1024
 
     /// Builds a Mihomo/Clash.Meta-compatible default `User-Agent` so unified subscription panels
     /// (V2Board, Xboard, SSPanel, Sub-Store, Subconverter) recognize VLESS/Hysteria2/TUIC/AnyTLS support
     /// instead of misclassifying `"ClashYuer"` as legacy non-Meta Clash (`HTTP 422`).
-    public static func defaultUserAgent(coreVersion: String? = nil) -> String {
+    static func defaultUserAgent(coreVersion: String? = nil) -> String {
         let trimmed = coreVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isValidToken =
             !trimmed.isEmpty
@@ -50,7 +50,7 @@ public enum SourceFetcher {
         return "clash.meta/\(ver) (\(ProductInfo.name))"
     }
 
-    public static func extractHTTPErrorDetail(from data: Data) -> String? {
+    static func extractHTTPErrorDetail(from data: Data) -> String? {
         guard !data.isEmpty else { return nil }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for key in ["message", "detail", "error", "msg"] {
@@ -80,7 +80,38 @@ public enum SourceFetcher {
         return String(collapsed.prefix(maxChars)) + "…"
     }
 
-    public static func fetch(
+    static func resolvedProxyDictionary(
+        proxyRoute: SubscriptionProxyRoute,
+        runningListeners: ListenerSettings?
+    ) -> [String: Any] {
+        switch proxyRoute {
+        case .direct:
+            return [:]
+        case .currentCore:
+            if let listeners = runningListeners, let httpPort = listeners.effectiveHTTPPort {
+                return [
+                    kCFNetworkProxiesHTTPEnable as String: 1,
+                    kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+                    kCFNetworkProxiesHTTPPort as String: httpPort,
+                    kCFNetworkProxiesHTTPSEnable as String: 1,
+                    kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+                    kCFNetworkProxiesHTTPSPort as String: httpPort,
+                ]
+            } else if let listeners = runningListeners, let socksPort = listeners.effectiveSOCKSPort {
+                return [
+                    kCFNetworkProxiesSOCKSEnable as String: 1,
+                    kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+                    kCFNetworkProxiesSOCKSPort as String: socksPort,
+                ]
+            } else {
+                // Core stopped or local HTTP/SOCKS/Mixed listeners disabled (e.g. pure TUN mode):
+                // fall back to a normal request, which automatically traverses TUN when active.
+                return [:]
+            }
+        }
+    }
+
+    static func fetch(
         url: URL,
         userAgent: String,
         coreVersion: String? = nil,
@@ -101,32 +132,9 @@ public enum SourceFetcher {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = effectiveTimeout
         config.timeoutIntervalForResource = max(60, effectiveTimeout * 2)
-
-        switch proxyRoute {
-        case .direct:
-            config.connectionProxyDictionary = [:]
-        case .currentCore:
-            if let listeners = runningListeners, let httpPort = listeners.effectiveHTTPPort {
-                config.connectionProxyDictionary = [
-                    kCFNetworkProxiesHTTPEnable as String: 1,
-                    kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-                    kCFNetworkProxiesHTTPPort as String: httpPort,
-                    kCFNetworkProxiesHTTPSEnable as String: 1,
-                    kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-                    kCFNetworkProxiesHTTPSPort as String: httpPort,
-                ]
-            } else if let listeners = runningListeners, let socksPort = listeners.effectiveSOCKSPort {
-                config.connectionProxyDictionary = [
-                    kCFNetworkProxiesSOCKSEnable as String: 1,
-                    kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
-                    kCFNetworkProxiesSOCKSPort as String: socksPort,
-                ]
-            } else {
-                throw AppError.network(
-                    "Subscription requires Current Core proxy, but no active HTTP, SOCKS, or Mixed listener is available."
-                )
-            }
-        }
+        config.connectionProxyDictionary = resolvedProxyDictionary(
+            proxyRoute: proxyRoute,
+            runningListeners: runningListeners)
 
         var request = URLRequest(
             url: url,
@@ -172,7 +180,7 @@ public enum SourceFetcher {
             recommendedIntervalMinutes: interval)
     }
 
-    public static func parseWebsiteHeader(_ header: String?) -> URL? {
+    static func parseWebsiteHeader(_ header: String?) -> URL? {
         guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
             let url = URL(string: raw),
             let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -181,14 +189,14 @@ public enum SourceFetcher {
         return url
     }
 
-    public static func parseUpdateIntervalHeader(_ header: String?) -> Int? {
+    static func parseUpdateIntervalHeader(_ header: String?) -> Int? {
         guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
             let hours = Int(raw), hours > 0
         else { return nil }
         return min(hours, 30 * 24) * 60
     }
 
-    public static func parseUsageHeader(_ header: String?) -> SubscriptionUsage? {
+    static func parseUsageHeader(_ header: String?) -> SubscriptionUsage? {
         guard let header, !header.isEmpty else { return nil }
         let recognizedKeys: Set<String> = ["upload", "download", "total", "expire"]
         var values: [String: Int64] = [:]
@@ -362,7 +370,7 @@ public enum SourceFetcher {
     }
 
     /// Strictly matches local loopback endpoints (`127.0.0.0/8`, `::1`, `localhost`) and NEVER LAN addresses.
-    public static func isStrictLoopbackHost(_ rawHost: String) -> Bool {
+    static func isStrictLoopbackHost(_ rawHost: String) -> Bool {
         let host = normalizeHost(rawHost)
         guard !host.isEmpty else { return false }
         if host == "localhost" { return true }
@@ -394,7 +402,7 @@ public enum SourceFetcher {
 
     /// Matches loopback, RFC 1918, link-local, CGNAT, FakeIP, 6to4/NAT64-embedded private IPs, multicast/reserved,
     /// FQDN trailing-dot, and non-canonical shorthand/octal/hex/integer numeric IPv4 SSRF bypass hosts.
-    public static func isNonPublicHost(_ rawHost: String) -> Bool {
+    static func isNonPublicHost(_ rawHost: String) -> Bool {
         let host = normalizeHost(rawHost)
         guard !host.isEmpty else { return true }
         if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local")

@@ -5,7 +5,7 @@ import Foundation
 /// Streaming `age-encryption.org/v1` (X25519 + HKDF-SHA256 + STREAM ChaCha20-Poly1305) decryptor (`[3.3]`).
 /// Pulls 4 KB Base64 batches and 64 KB ChaCha20-Poly1305 chunks incrementally without allocating an intermediate
 /// decoded binary payload copy.
-public enum AgeDecryptor {
+enum AgeDecryptor {
     private static let v1HeaderBytes: [UInt8] = Array("age-encryption.org/v1\n".utf8)
     private static let armorBeginBytes: [UInt8] = Array("-----BEGIN AGE ENCRYPTED FILE-----".utf8)
     private static let armorEndBytes: [UInt8] = Array("-----END AGE ENCRYPTED FILE-----".utf8)
@@ -15,7 +15,7 @@ public enum AgeDecryptor {
     private static let maxHeaderBytes = 64 * 1024
     private static let maxRecipientStanzas = 64
 
-    public static func isEncrypted(_ data: Data) -> Bool {
+    static func isEncrypted(_ data: Data) -> Bool {
         if data.starts(with: v1HeaderBytes) {
             return true
         }
@@ -25,7 +25,7 @@ public enum AgeDecryptor {
         return trimmed.starts(with: armorBeginBytes)
     }
 
-    public static func decryptIfNeeded(_ data: Data, identityKey: String?) throws -> String {
+    static func decryptIfNeeded(_ data: Data, identityKey: String?) throws -> String {
         guard isEncrypted(data) else {
             guard let text = String(data: data, encoding: .utf8) else {
                 throw AppError.decryption("Subscription payload is not valid UTF-8.")
@@ -52,7 +52,7 @@ public enum AgeDecryptor {
     }
 
     /// Streams 64 KB authenticated chunks directly to an atomic private `0o600` file on disk (`[3.3]`).
-    public static func decryptToFileIfNeeded(
+    static func decryptToFileIfNeeded(
         _ data: Data,
         identityKey: String?,
         to destinationURL: URL
@@ -231,7 +231,8 @@ public enum AgeDecryptor {
         private var sawShortBodyLine = false
         private var bodyLineCount = 0
 
-        init(data: Data) throws {
+        init(data rawData: Data) throws {
+            let data = rawData.startIndex == 0 ? rawData : Data(rawData)
             if data.starts(with: AgeDecryptor.v1HeaderBytes) {
                 self.source = data
                 self.isArmored = false
@@ -443,18 +444,6 @@ public enum AgeDecryptor {
                 }
             } else if !isArmored && rawCursor < rawEnd {
                 throw AppError.decryption("Unexpected trailing data after age STREAM final chunk.")
-            }
-        }
-
-        var isAtEOF: Bool {
-            get throws {
-                if !isArmored {
-                    return rawCursor >= rawEnd
-                }
-                if bufferedCount > 0 { return false }
-                if sawFooter { return true }
-                try pumpArmorIfNeeded(minBuffered: 1)
-                return bufferedCount == 0 && sawFooter
             }
         }
     }

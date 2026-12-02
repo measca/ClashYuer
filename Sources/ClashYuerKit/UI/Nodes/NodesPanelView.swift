@@ -1,16 +1,18 @@
 import AppKit
 import SwiftUI
 
-public struct NodesPanelView: View {
-    public let state: AppState
-    public let sidePanel: ProxyGroupSidePanelController
-    public let maxGroupsHeight: CGFloat
-    public let openWindow: @MainActor (FeatureWindowKind) -> Void
+struct NodesPanelView: View {
+    static let busyDimmingDelay: Duration = .milliseconds(300)
+
+    let state: AppState
+    let sidePanel: ProxyGroupSidePanelController
+    let maxGroupsHeight: CGFloat
+    let openWindow: @MainActor (FeatureWindowKind) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var showLifecycleBusyDimming = false
     @State private var busyDimmingTask: Task<Void, Never>?
 
-    public init(
+    init(
         state: AppState,
         sidePanel: ProxyGroupSidePanelController = ProxyGroupSidePanelController(),
         maxGroupsHeight: CGFloat = 520,
@@ -21,8 +23,6 @@ public struct NodesPanelView: View {
         self.maxGroupsHeight = maxGroupsHeight
         self.openWindow = openWindow
     }
-
-    private var en: Bool { state.language == .english }
 
     private var hasHeroError: Bool {
         if case .failed(let msg) = state.coreState,
@@ -38,7 +38,7 @@ public struct NodesPanelView: View {
         return false
     }
 
-    public var body: some View {
+    var body: some View {
         VStack(spacing: 0) {
             NetworkDashboardHeroCard(
                 state: state,
@@ -65,7 +65,10 @@ public struct NodesPanelView: View {
 
             VStack(spacing: 7) {
                 if state.selectedInstallation == nil {
-                    noCorePrompt
+                    NoCoreEmptyPrompt(
+                        isDownloading: state.isDownloadingCore,
+                        language: state.language,
+                        onOpenCore: { openWindow(.core) })
                 } else if state.activeMode == .direct {
                     directModeNotice
                 } else {
@@ -95,7 +98,7 @@ public struct NodesPanelView: View {
             busyDimmingTask = nil
             if isBusy {
                 busyDimmingTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(150))
+                    try? await Task.sleep(for: Self.busyDimmingDelay)
                     guard !Task.isCancelled else { return }
                     showLifecycleBusyDimming = true
                 }
@@ -103,9 +106,7 @@ public struct NodesPanelView: View {
                 showLifecycleBusyDimming = false
             }
         }
-        .onChange(of: state.activeMode) { _, _ in
-            sidePanel.close()
-        }
+        .onChange(of: state.activeMode) { _, _ in sidePanel.close() }
         .onDisappear {
             busyDimmingTask?.cancel()
             busyDimmingTask = nil
@@ -123,25 +124,21 @@ public struct NodesPanelView: View {
         return HStack(spacing: 6) {
             HStack(spacing: 2) {
                 ForEach(CoreMode.allCases, id: \.self) { mode in
-                    let selected = state.activeMode == mode
-                    let symbol =
+                    let (symbol, title): (String, String) =
                         switch mode {
-                        case .rule: "shield.lefthalf.filled"
-                        case .global: "globe"
-                        case .direct: "bolt.fill"
-                        }
-                    let title =
-                        switch mode {
-                        case .rule: state.t("mode.rule", fallback: en ? "Rule" : "规则")
-                        case .global: state.t("mode.global", fallback: en ? "Global" : "全局")
-                        case .direct: state.t("mode.direct", fallback: en ? "Direct" : "直连")
+                        case .rule:
+                            ("shield.lefthalf.filled", state.t("mode.rule", fallback: state.tr("规则", "Rule")))
+                        case .global:
+                            ("globe", state.t("mode.global", fallback: state.tr("全局", "Global")))
+                        case .direct:
+                            ("bolt.fill", state.t("mode.direct", fallback: state.tr("直连", "Direct")))
                         }
                     ModeSegmentButton(
                         title: title,
                         symbol: symbol,
-                        selected: selected,
+                        selected: state.activeMode == mode,
                         disabled: state.isCoreLifecycleBusy || !state.coreState.isRunning,
-                        dimmed: showLifecycleBusyDimming || !state.coreState.isRunning
+                        dimmed: showLifecycleBusyDimming || !state.isCoreVisuallyActive
                     ) {
                         Task { await state.setMode(mode) }
                     }
@@ -152,42 +149,46 @@ public struct NodesPanelView: View {
 
             HStack(spacing: 5) {
                 let proxyAvailable = state.hasProxyListener
-                let proxyOn = state.systemProxySettings.enabled
+                let proxyPrefOn = state.systemProxySettings.enabled
                 ControlPillButton(
-                    title: en ? "Proxy" : "代理",
+                    title: state.tr("代理", "Proxy"),
                     dotColor: AppTheme.accent(for: colorScheme),
                     tintFill: AppTheme.accentFill(for: colorScheme),
-                    isOn: proxyOn,
+                    isOn: proxyPrefOn && state.coreState.isRunning,
                     disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy
-                        || (!proxyOn && !proxyAvailable),
+                        || (!proxyPrefOn && !proxyAvailable),
                     dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy
-                        || (!proxyOn && !proxyAvailable),
-                    tooltip: proxyAvailable
-                        ? state.t("settings.systemProxy", fallback: en ? "System Proxy" : "系统代理")
-                        : (en
-                            ? "Enable Mixed, HTTP, or SOCKS port in General Settings first"
-                            : "请先在通用设置启用混合 / HTTP / SOCKS 入站端口")
+                        || (!proxyPrefOn && !proxyAvailable),
+                    tooltip: !proxyAvailable
+                        ? state.tr(
+                            "请先在通用设置启用混合 / HTTP / SOCKS 入站端口",
+                            "Enable Mixed, HTTP, or SOCKS port in General Settings first")
+                        : (state.coreState.isRunning || !proxyPrefOn
+                            ? state.t("settings.systemProxy", fallback: state.tr("系统代理", "System Proxy"))
+                            : state.tr(
+                                "系统代理已预设开启（内核启动后生效）",
+                                "System Proxy enabled (will apply when core starts)"))
                 ) {
-                    let next = !proxyOn
-                    Task { await state.setSystemProxyEnabled(next) }
+                    Task { await state.setSystemProxyEnabled(!proxyPrefOn) }
                 }
 
-                let tunOn = state.displayTunEnabled
-                let tunPreferenceOn = state.tunEnabledPreference
+                let tunPrefOn = state.tunEnabledPreference
+                let tunActiveOn =
+                    state.isCoreLifecycleBusy ? tunPrefOn : (state.coreState.runningInfo?.tunEnabled ?? false)
                 ControlPillButton(
                     title: "TUN",
                     dotColor: emerald,
                     tintFill: AppTheme.greenFill(for: colorScheme),
-                    isOn: tunOn,
+                    isOn: tunActiveOn,
                     disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy,
                     dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy,
                     tooltip: state.coreState.isRunning
-                        ? (en ? "TUN Virtual Interface" : "TUN 虚拟网卡接管")
-                        : (tunPreferenceOn
-                            ? (en ? "TUN enabled (will apply when core starts)" : "TUN 已预设开启（内核启动后生效）")
-                            : (en ? "TUN Virtual Interface (core stopped)" : "TUN 虚拟网卡接管（内核未运行）"))
+                        ? state.tr("TUN 虚拟网卡接管", "TUN Virtual Interface")
+                        : (tunPrefOn
+                            ? state.tr("TUN 已预设开启（内核启动后生效）", "TUN enabled (will apply when core starts)")
+                            : state.tr("TUN 虚拟网卡接管（内核未运行）", "TUN Virtual Interface (core stopped)"))
                 ) {
-                    let next = !state.activeTunEnabled
+                    let next = !(state.coreState.runningInfo?.tunEnabled ?? tunPrefOn)
                     Task { await state.setTunEnabled(next) }
                 }
             }
@@ -200,27 +201,19 @@ public struct NodesPanelView: View {
             Image(systemName: "bolt.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-            Text(en ? "Direct mode — all traffic connects directly." : "当前为直连模式，所有流量直接连接。")
+            Text(state.tr("当前为直连模式，所有流量直接连接。", "Direct mode — all traffic connects directly."))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)
     }
-
-    private var noCorePrompt: some View {
-        NoCoreEmptyPrompt(
-            isDownloading: state.isDownloadingCore,
-            en: en,
-            onOpenCore: { openWindow(.core) }
-        )
-    }
 }
 
 @MainActor
 private struct NoCoreEmptyPrompt: View {
     let isDownloading: Bool
-    let en: Bool
+    let language: AppLanguage
     let onOpenCore: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -237,13 +230,13 @@ private struct NoCoreEmptyPrompt: View {
                 .foregroundStyle(.tertiary)
 
             VStack(spacing: 4) {
-                Text(en ? "No Core Installed" : "尚未安装内核")
+                Text(L10n.tr(language, "尚未安装内核", "No Core Installed"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
                 Text(
                     isDownloading
-                        ? (en ? "Downloading proxy core in background…" : "正在后台下载代理内核…")
-                        : (en ? "Download Mihomo core to start proxying." : "下载代理内核后即可启动连接")
+                        ? L10n.tr(language, "正在后台下载代理内核…", "Downloading proxy core in background…")
+                        : L10n.tr(language, "下载代理内核后即可启动连接", "Download Mihomo core to start proxying.")
                 )
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
@@ -253,17 +246,15 @@ private struct NoCoreEmptyPrompt: View {
             Button(action: onOpenCore) {
                 HStack(spacing: 5) {
                     if isDownloading {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.8)
+                        ProgressView().controlSize(.mini).scaleEffect(0.8)
                     } else {
                         Image(systemName: "arrow.down.to.line")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     Text(
                         isDownloading
-                            ? (en ? "View Progress" : "查看进度")
-                            : (en ? "Download Core" : "下载内核")
+                            ? L10n.tr(language, "查看进度", "View Progress")
+                            : L10n.tr(language, "下载内核", "Download Core")
                     )
                     .font(.system(size: 12, weight: .semibold))
                 }
@@ -271,11 +262,7 @@ private struct NoCoreEmptyPrompt: View {
                 .padding(.horizontal, 14)
                 .frame(height: 29)
                 .background(
-                    accent.opacity(
-                        dark
-                            ? (isHovered ? 0.22 : 0.16)
-                            : (isHovered ? 0.145 : 0.105)
-                    ),
+                    accent.opacity(dark ? (isHovered ? 0.22 : 0.16) : (isHovered ? 0.145 : 0.105)),
                     in: buttonShape
                 )
                 .contentShape(buttonShape)
@@ -326,19 +313,18 @@ private struct ModeSegmentButton: View {
                         .fill(AppTheme.segmentThumbFill(for: colorScheme))
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.09), radius: 3, y: 1)
                 } else if isHovered && !disabled {
-                    Capsule()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055))
+                    Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055))
                 }
             }
             .overlay {
                 if selected {
-                    Capsule()
-                        .strokeBorder(AppTheme.segmentThumbBorder(for: colorScheme), lineWidth: 0.5)
+                    Capsule().strokeBorder(AppTheme.segmentThumbBorder(for: colorScheme), lineWidth: 0.5)
                 }
             }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.undimmedPlain)
+        .focusEffectDisabled()
         .disabled(disabled)
         .opacity(dimmed ? 0.45 : 1)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -361,18 +347,17 @@ private struct ControlPillButton: View {
     @State private var isHovered = false
 
     var body: some View {
+        let dark = colorScheme == .dark
         let offBg =
-            colorScheme == .dark
+            dark
             ? Color.white.opacity(isHovered ? 0.11 : 0.065)
             : Color.primary.opacity(isHovered ? 0.08 : 0.048)
         let onBg =
-            colorScheme == .dark
-            ? tintFill.opacity(isHovered ? 0.34 : 0.26)
-            : tintFill.opacity(isHovered ? 0.18 : 0.13)
+            dark ? tintFill.opacity(isHovered ? 0.34 : 0.26) : tintFill.opacity(isHovered ? 0.18 : 0.13)
         let border =
             isOn
-            ? tintFill.opacity(colorScheme == .dark ? 0.56 : 0.42)
-            : (colorScheme == .dark
+            ? tintFill.opacity(dark ? 0.56 : 0.42)
+            : (dark
                 ? Color.white.opacity(isHovered ? 0.18 : 0.10)
                 : Color.primary.opacity(isHovered ? 0.14 : 0.08))
 
@@ -380,12 +365,10 @@ private struct ControlPillButton: View {
             HStack(spacing: 5.5) {
                 ZStack {
                     if isOn {
-                        Circle()
-                            .fill(dotColor.opacity(0.32))
-                            .frame(width: 10, height: 10)
+                        Circle().fill(dotColor.opacity(0.32)).frame(width: 10, height: 10)
                     }
                     Circle()
-                        .fill(isOn ? dotColor : Color.primary.opacity(colorScheme == .dark ? 0.28 : 0.25))
+                        .fill(isOn ? dotColor : Color.primary.opacity(dark ? 0.28 : 0.25))
                         .frame(width: 5.5, height: 5.5)
                 }
                 .frame(width: 8, height: 8)
@@ -401,7 +384,8 @@ private struct ControlPillButton: View {
             .overlay(Capsule().strokeBorder(border, lineWidth: 0.6))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.undimmedPlain)
+        .focusEffectDisabled()
         .disabled(disabled)
         .opacity(dimmed ? 0.45 : 1)
         .help(tooltip)
@@ -410,7 +394,7 @@ private struct ControlPillButton: View {
     }
 }
 
-// MARK: - Inline Proxy Groups List & Drill-Down (`[4.4]`, `[6.4]`)
+// MARK: - Inline Proxy Groups List & Drill-Down
 
 @MainActor
 private struct NodesGroupsListView: View {
@@ -420,8 +404,6 @@ private struct NodesGroupsListView: View {
     let showLifecycleBusyDimming: Bool
     private let groupHeight: CGFloat = 26
     private let rowSpacing: CGFloat = 1
-
-    private var en: Bool { state.language == .english }
 
     private var visibleGroups: [ProxyGroup] {
         switch state.activeMode {
@@ -446,6 +428,7 @@ private struct NodesGroupsListView: View {
                     state: state,
                     groupName: activeGroupName,
                     maxListHeight: maxListHeight,
+                    showLifecycleBusyDimming: showLifecycleBusyDimming,
                     onDismiss: { sidePanel.close() }
                 )
             } else {
@@ -457,16 +440,15 @@ private struct NodesGroupsListView: View {
                     if groups.isEmpty {
                         if state.isRefreshingProxyGroups && state.coreState.isRunning {
                             HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(en ? "Loading proxy groups…" : "正在读取代理组…")
+                                ProgressView().controlSize(.small)
+                                Text(state.tr("正在读取代理组…", "Loading proxy groups…"))
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(12)
                         } else {
-                            Text(state.t("ui.noProxyGroups", fallback: en ? "No Proxy Groups" : "暂无代理组"))
+                            Text(state.t("ui.noProxyGroups", fallback: state.tr("暂无代理组", "No Proxy Groups")))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity)
@@ -476,35 +458,48 @@ private struct NodesGroupsListView: View {
                         let totalHeight =
                             groupHeight * CGFloat(groups.count)
                             + CGFloat(max(0, groups.count - 1)) * rowSpacing
-                        let listHeight = min(maxListHeight, totalHeight)
                         ScrollView {
                             LazyVStack(spacing: rowSpacing) {
                                 ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                                    let groupName = group.name
+                                    let hasTestableNodes = group.nodes.contains { !$0.isBuiltInPolicy }
+                                    let isTesting =
+                                        state.isTestingAllGroups || state.testingProxies.contains(groupName)
                                     ProxyGroupInlineRow(
-                                        group: group,
-                                        isHighlighted: activeGroupName == group.name,
+                                        groupName: groupName,
+                                        selectedNode: group.selected,
+                                        iconURL: group.icon,
+                                        isHighlighted: activeGroupName == groupName,
                                         latencyStatus: ProxyLatencyStatus.resolve(
                                             for: group, groupsByName: groupsByName),
-                                        isTesting: state.isTestingAllGroups
-                                            || state.testingProxies.contains(group.name),
-                                        canTestLatency: state.coreState.isRunning
+                                        isTesting: isTesting,
+                                        canTestLatency: hasTestableNodes
+                                            && state.coreState.isRunning
                                             && !state.isCoreLifecycleBusy
-                                            && !state.isTestingAllGroups
-                                            && !state.testingProxies.contains(group.name),
-                                        dimTestButton: !state.coreState.isRunning
+                                            && !isTesting,
+                                        dimTestButton: !hasTestableNodes
+                                            || !state.isCoreVisuallyActive
                                             || showLifecycleBusyDimming
-                                            || state.isTestingAllGroups
-                                            || state.testingProxies.contains(group.name),
+                                            || isTesting,
                                         language: state.language,
-                                        onToggle: { sidePanel.toggleGroup(group.name) },
-                                        onTestLatency: { Task { await state.testGroupLatency(group: group) } }
+                                        onToggle: { sidePanel.toggleGroup(groupName) },
+                                        onTestLatency: {
+                                            Task {
+                                                guard
+                                                    let latest = state.proxyGroups.first(where: {
+                                                        $0.name == groupName
+                                                    })
+                                                else { return }
+                                                await state.testGroupLatency(group: latest)
+                                            }
+                                        }
                                     )
                                     .frame(height: groupHeight)
                                 }
                             }
                         }
                         .scrollIndicators(.hidden)
-                        .frame(height: listHeight)
+                        .frame(height: min(maxListHeight, totalHeight))
                     }
                 }
             }
@@ -517,11 +512,12 @@ private struct NodesGroupsListView: View {
     }
 
     private func sectionHeader(count: Int) -> some View {
-        HStack(spacing: 5) {
+        let testAllLabel = state.tr("全部测速", "Test All Latency")
+        return HStack(spacing: 5) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-            Text(en ? "Proxy Groups" : "代理组")
+            Text(state.tr("代理组", "Proxy Groups"))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text("\(count)")
@@ -532,9 +528,7 @@ private struct NodesGroupsListView: View {
                 .background(Color.primary.opacity(0.06), in: Capsule())
             Spacer(minLength: 4)
             if state.isTestingAllGroups {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 20, height: 20)
+                ProgressView().controlSize(.mini).frame(width: 20, height: 20)
             } else {
                 Button {
                     Task { await state.testAllGroupsLatency() }
@@ -545,17 +539,18 @@ private struct NodesGroupsListView: View {
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.undimmedPlain)
+                .focusEffectDisabled()
                 .disabled(
                     !state.coreState.isRunning || count == 0 || state.isCoreLifecycleBusy
                         || !state.testingProxies.isEmpty
                 )
                 .opacity(
-                    (!state.coreState.isRunning || count == 0 || showLifecycleBusyDimming
+                    (!state.isCoreVisuallyActive || count == 0 || showLifecycleBusyDimming
                         || !state.testingProxies.isEmpty) ? 0.35 : 1
                 )
-                .help(en ? "Test All Latency" : "全部测速")
-                .accessibilityLabel(en ? "Test All Latency" : "全部测速")
+                .help(testAllLabel)
+                .accessibilityLabel(testAllLabel)
             }
         }
         .padding(.horizontal, 5)
@@ -565,7 +560,9 @@ private struct NodesGroupsListView: View {
 
 @MainActor
 private struct ProxyGroupInlineRow: View {
-    let group: ProxyGroup
+    let groupName: String
+    let selectedNode: String?
+    let iconURL: String?
     let isHighlighted: Bool
     let latencyStatus: ProxyLatencyStatus
     let isTesting: Bool
@@ -579,25 +576,21 @@ private struct ProxyGroupInlineRow: View {
     @State private var isMainHovered = false
     @State private var isTestHovered = false
 
-    private var en: Bool { language == .english }
-
     var body: some View {
         HStack(spacing: 4) {
             Button(action: onToggle) {
                 HStack(spacing: 5) {
-                    if let icon = group.icon, !icon.isEmpty {
+                    if let icon = iconURL, !icon.isEmpty {
                         DemandIconView(urlString: icon, size: 14)
                             .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
                     }
-
-                    Text(group.name)
+                    Text(groupName)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(minWidth: 52, maxWidth: 102, alignment: .leading)
-
-                    Text(group.selected ?? "—")
+                    Text(selectedNode ?? "—")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -606,10 +599,8 @@ private struct ProxyGroupInlineRow: View {
                         .padding(.vertical, 1.5)
                         .background(Color.primary.opacity(0.06), in: Capsule())
                         .frame(maxWidth: .infinity, alignment: .leading)
-
                     LatencyBarBadge(status: latencyStatus, language: language)
                         .frame(width: 48, alignment: .trailing)
-
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.tertiary)
@@ -617,14 +608,13 @@ private struct ProxyGroupInlineRow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(group.name), \(group.selected ?? "—")")
+            .buttonStyle(.undimmedPlain)
+            .focusEffectDisabled()
+            .accessibilityLabel("\(groupName), \(selectedNode ?? "—")")
             .onHover { isMainHovered = $0 }
 
             if isTesting {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 18, height: 18)
+                ProgressView().controlSize(.mini).frame(width: 18, height: 18)
             } else {
                 Button(action: onTestLatency) {
                     Image(systemName: "gauge.with.dots.needle.50percent")
@@ -633,10 +623,11 @@ private struct ProxyGroupInlineRow: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.undimmedPlain)
+                .focusEffectDisabled()
                 .disabled(!canTestLatency)
                 .opacity(dimTestButton ? 0.35 : 1)
-                .help(en ? "Test Latency" : "测速")
+                .help(L10n.tr(language, "测速", "Test Latency"))
                 .onHover { isTestHovered = $0 }
             }
         }
@@ -648,8 +639,6 @@ private struct ProxyGroupInlineRow: View {
                     (isMainHovered || isTestHovered || isHighlighted)
                         ? Color.primary.opacity(0.06) : .clear)
         )
-        .onChange(of: isTesting) { _, _ in
-            isTestHovered = false
-        }
+        .onChange(of: isTesting) { _, _ in isTestHovered = false }
     }
 }

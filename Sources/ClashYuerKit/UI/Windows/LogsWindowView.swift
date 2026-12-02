@@ -3,10 +3,10 @@ import SwiftUI
 
 // MARK: - Logs Window with AppKit NSTableView Row Recycling & Scrollbar/PageUp Follow Pause (`[3.1]`, `[2.15c]`)
 
-public struct LogsWindowView: View {
+struct LogsWindowView: View {
     private static let rowCellID = NSUserInterfaceItemIdentifier("LogRowCell")
 
-    public let state: AppState
+    let state: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.featureWindowActions) private var windowActions
     @State private var search = ""
@@ -22,7 +22,7 @@ public struct LogsWindowView: View {
     @State private var lastFilterCriteriaSignature: String = ""
     @State private var lastProcessedTailID: UInt64?
 
-    public init(state: AppState) { self.state = state }
+    init(state: AppState) { self.state = state }
 
     private var en: Bool { state.language == .english }
 
@@ -82,9 +82,10 @@ public struct LogsWindowView: View {
             || selectedLevels.count < LogLevel.allCases.count
     }
 
-    public var body: some View {
+    var body: some View {
         let columns = WindowColumns.logs(language: state.language)
-        let baseEntries = frozenLogs ?? state.logs
+        let isWindowVisible = windowActions?.isWindowVisible ?? true
+        let baseEntries = isWindowVisible ? (frozenLogs ?? state.logs) : (frozenLogs ?? [])
         let visible = hasFilters ? filteredLogs : baseEntries
         VStack(spacing: 0) {
             FeatureHeader(
@@ -245,6 +246,18 @@ public struct LogsWindowView: View {
         .onAppear {
             state.isLogsWindowOpen = true
             state.isLogsWindowVisible = true
+            MemoryReclamation.shared.register(id: "LogCellHeightCache") { trigger in
+                switch trigger {
+                case .coreStopped, .shutdown:
+                    LogCellView.purgeHeightCache()
+                case .windowClosed(let allWindowsClosed):
+                    if allWindowsClosed {
+                        LogCellView.purgeHeightCache()
+                    }
+                case .popoverClosed:
+                    break
+                }
+            }
         }
         .onDisappear {
             if windowActions == nil {
@@ -336,6 +349,7 @@ public struct LogsWindowView: View {
             isPresented: $confirmingClear
         ) {
             Button(en ? "Clear" : "清空", role: .destructive) {
+                followsLatest = true
                 frozenLogs = nil
                 filteredLogs = []
                 lastProcessedTailID = nil

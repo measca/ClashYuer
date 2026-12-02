@@ -4,14 +4,14 @@ import Darwin
 import Foundation
 import Synchronization
 
-public struct LoadedState: Sendable {
-    public let data: PersistedData
-    public let recoveryNotice: String?
+struct LoadedState: Sendable {
+    let data: PersistedData
+    let recoveryNotice: String?
 }
 
 /// Atomic file-based storage with `.bak` recovery, `saveQueue`-serialized reads/writes,
 /// race-free `flushPendingSavesSync` (`[2.16]`), chunked log persistence (`[4.4]`), and `0o700`/`0o600` permissions.
-public final class AppStorage: @unchecked Sendable {
+final class AppStorage: @unchecked Sendable {
     private struct PendingSaveState: @unchecked Sendable {
         var state: PersistedData?
         var errorHandlers: [@Sendable (Error) -> Void] = []
@@ -24,9 +24,10 @@ public final class AppStorage: @unchecked Sendable {
         var flushScheduled = false
     }
 
-    public let rootURL: URL
+    let rootURL: URL
     private let dirInitMutex = Mutex(false)
     private let pendingSaveMutex = Mutex(PendingSaveState())
+    private let suppressStateWrites = Mutex(false)
     private let saveQueue = DispatchQueue(label: "com.clashyuer.storage.save", qos: .userInitiated)
     private let cachedInlineOverrideDigests = Mutex<[UUID: String]>([:])
 
@@ -42,21 +43,21 @@ public final class AppStorage: @unchecked Sendable {
         try? logFileHandle?.close()
     }
 
-    public var stateFileURL: URL { rootURL.appendingPathComponent("state.json") }
-    public var backupFileURL: URL { rootURL.appendingPathComponent("state.json.bak") }
-    public var subscriptionsDir: URL { rootURL.appendingPathComponent("subscriptions", isDirectory: true) }
-    public var overridesDir: URL { rootURL.appendingPathComponent("overrides", isDirectory: true) }
-    public var coresDir: URL { rootURL.appendingPathComponent("cores", isDirectory: true) }
-    public var runtimeDir: URL { rootURL.appendingPathComponent("runtime", isDirectory: true) }
-    public var pacFileURL: URL { rootURL.appendingPathComponent("proxy.pac") }
-    public var logsDir: URL { rootURL.appendingPathComponent("logs", isDirectory: true) }
+    var stateFileURL: URL { rootURL.appendingPathComponent("state.json") }
+    var backupFileURL: URL { rootURL.appendingPathComponent("state.json.bak") }
+    var subscriptionsDir: URL { rootURL.appendingPathComponent("subscriptions", isDirectory: true) }
+    var overridesDir: URL { rootURL.appendingPathComponent("overrides", isDirectory: true) }
+    var coresDir: URL { rootURL.appendingPathComponent("cores", isDirectory: true) }
+    var runtimeDir: URL { rootURL.appendingPathComponent("runtime", isDirectory: true) }
+    var pacFileURL: URL { rootURL.appendingPathComponent("proxy.pac") }
+    var logsDir: URL { rootURL.appendingPathComponent("logs", isDirectory: true) }
 
-    public var runtimeConfigURL: URL { runtimeDir.appendingPathComponent("config.yaml") }
-    public var corePIDURL: URL { runtimeDir.appendingPathComponent("core.pid") }
-    public var coreStderrURL: URL { logsDir.appendingPathComponent("core-stderr.log") }
-    public var appLogURL: URL { logsDir.appendingPathComponent("app.log") }
+    var runtimeConfigURL: URL { runtimeDir.appendingPathComponent("config.yaml") }
+    var corePIDURL: URL { runtimeDir.appendingPathComponent("core.pid") }
+    var coreStderrURL: URL { logsDir.appendingPathComponent("core-stderr.log") }
+    var appLogURL: URL { logsDir.appendingPathComponent("app.log") }
 
-    public init(rootURL: URL? = nil) {
+    init(rootURL: URL? = nil) {
         if let rootURL {
             self.rootURL = rootURL
         } else {
@@ -68,7 +69,7 @@ public final class AppStorage: @unchecked Sendable {
         }
     }
 
-    public func ensureDirectories() throws {
+    func ensureDirectories() throws {
         try dirInitMutex.withLock { directoriesReady in
             if directoriesReady, Darwin.access(rootURL.path, F_OK) == 0,
                 Darwin.access(pacFileURL.path, F_OK) == 0
@@ -103,7 +104,7 @@ public final class AppStorage: @unchecked Sendable {
 
     // MARK: - Persisted State
 
-    public func inlineOverrideFileURL(subscriptionID: UUID) -> URL {
+    func inlineOverrideFileURL(subscriptionID: UUID) -> URL {
         overridesDir.appendingPathComponent("inline-\(subscriptionID.uuidString).yaml")
     }
 
@@ -126,10 +127,11 @@ public final class AppStorage: @unchecked Sendable {
         return migratedLegacyInline
     }
 
-    public func loadStateWithNotice() -> LoadedState {
+    func loadStateWithNotice() -> LoadedState {
         flushPendingSavesSync()
         return saveQueue.sync {
             try? ensureDirectories()
+            suppressStateWrites.withLock { $0 = false }
             let fm = FileManager.default
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
@@ -155,17 +157,23 @@ public final class AppStorage: @unchecked Sendable {
                 do {
                     primaryData = try Data(contentsOf: stateFileURL)
                 } catch {
-                    // Transient POSIX/Cocoa I/O error (`EMFILE`, `EIO`, etc.) — NEVER delete `state.json` (`[1.8]`)!
+                    // Transient POSIX/Cocoa I/O error (`EMFILE`, `EIO`, etc.) — NEVER delete or overwrite `state.json` (`[1.8]`)!
                     if let bakData = try? Data(contentsOf: backupFileURL),
                         let recovered = try? decoder.decode(PersistedData.self, from: bakData)
                     {
-                        return finalizeLoaded(
-                            recovered,
-                            baseNotice:
+                        var working = recovered
+                        working.droppedEntriesDuringDecode = 0
+                        _ = hydrateInlineOverrides(&working)
+                        let (normalized, _) = ensureControllerSecret(working)
+                        suppressStateWrites.withLock { $0 = true }
+                        return LoadedState(
+                            data: normalized,
+                            recoveryNotice:
                                 "state.json could not be read (\(error.localizedDescription)); loaded in-memory state from state.json.bak without overwriting state.json."
                         )
                     }
                     let (fallback, _) = ensureControllerSecret(PersistedData())
+                    suppressStateWrites.withLock { $0 = true }
                     return LoadedState(
                         data: fallback,
                         recoveryNotice:
@@ -222,11 +230,7 @@ public final class AppStorage: @unchecked Sendable {
         }
     }
 
-    public func loadState() -> PersistedData {
-        loadStateWithNotice().data
-    }
-
-    public func saveState(_ state: PersistedData) throws {
+    func saveState(_ state: PersistedData) throws {
         pendingSaveMutex.withLock { s in
             s.workItem?.cancel()
             s.workItem = nil
@@ -239,7 +243,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Coalesces rapid state mutations (e.g. proxy selection / usage metadata) over a 150ms window.
-    public func saveStateAsync(_ state: PersistedData, onError: (@Sendable (Error) -> Void)? = nil) {
+    func saveStateAsync(_ state: PersistedData, onError: (@Sendable (Error) -> Void)? = nil) {
         pendingSaveMutex.withLock { s in
             s.state = state
             if let onError { s.errorHandlers.append(onError) }
@@ -253,7 +257,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Synchronously flushes any pending OR currently in-flight debounced `saveStateAsync` snapshot (`[2.16]`).
-    public func flushPendingSavesSync() {
+    func flushPendingSavesSync() {
         let shouldWaitOnQueue: Bool = pendingSaveMutex.withLock { s in
             guard s.state != nil || s.isWriting else { return false }
             s.workItem?.cancel()
@@ -305,6 +309,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     private func writeStateSynchronously(_ state: PersistedData) throws {
+        guard !suppressStateWrites.withLock({ $0 }) else { return }
         try ensureDirectories()
         var toSave = state
         toSave.schemaVersion = PersistedData.currentSchemaVersion
@@ -367,7 +372,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Writes private `0o600` UTF-8 text atomically without allocating an intermediate `Data` copy.
-    public static func writePrivateStringAtomically(
+    static func writePrivateStringAtomically(
         _ text: String, to url: URL, durable: Bool = true
     ) throws {
         var utf8 = text
@@ -377,7 +382,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Writes private `0o600` data atomically; set `durable: false` for ephemeral runtime/candidate configs.
-    public static func writePrivateAtomically(_ data: Data, to url: URL, durable: Bool = true) throws {
+    static func writePrivateAtomically(_ data: Data, to url: URL, durable: Bool = true) throws {
         try data.withUnsafeBytes { raw in
             try writePrivateBufferAtomically(raw, to: url, durable: durable)
         }
@@ -472,7 +477,7 @@ public final class AppStorage: @unchecked Sendable {
         return (updated, true)
     }
 
-    public static func generateSecret(byteCount: Int = 24) -> String {
+    static func generateSecret(byteCount: Int = 24) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         if SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) != errSecSuccess {
             var rng = SystemRandomNumberGenerator()
@@ -485,11 +490,11 @@ public final class AppStorage: @unchecked Sendable {
 
     // MARK: - Subscription & Override Bodies
 
-    public func subscriptionFileURL(id: UUID) -> URL {
+    func subscriptionFileURL(id: UUID) -> URL {
         subscriptionsDir.appendingPathComponent("\(id.uuidString).yaml")
     }
 
-    public func readSubscriptionBody(id: UUID) throws -> String {
+    func readSubscriptionBody(id: UUID) throws -> String {
         let url = subscriptionFileURL(id: id)
         switch SafeFileIO.readRegularFile(
             atPath: url.path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true)
@@ -508,19 +513,19 @@ public final class AppStorage: @unchecked Sendable {
         }
     }
 
-    public func writeSubscriptionBody(_ body: String, id: UUID) throws {
+    func writeSubscriptionBody(_ body: String, id: UUID) throws {
         try ensureDirectories()
         let url = subscriptionFileURL(id: id)
         try Self.writePrivateStringAtomically(body, to: url)
     }
 
-    public func writeSubscriptionBodyAsync(_ body: String, id: UUID) async throws {
+    func writeSubscriptionBodyAsync(_ body: String, id: UUID) async throws {
         try await Task.detached(priority: .userInitiated) { [self] in
             try self.writeSubscriptionBody(body, id: id)
         }.value
     }
 
-    public func deleteSubscriptionBody(id: UUID) {
+    func deleteSubscriptionBody(id: UUID) {
         pendingSaveMutex.withLock { s in
             s.state?.subscriptions.removeAll { $0.id == id }
         }
@@ -537,7 +542,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Creates a zero-copy APFS clone backup of an existing subscription file for transactional rollback (`[3.2]`).
-    public func cloneSubscriptionBackup(id: UUID) -> URL? {
+    func cloneSubscriptionBackup(id: UUID) -> URL? {
         let src = subscriptionFileURL(id: id)
         guard Darwin.access(src.path, F_OK) == 0 else { return nil }
         let backupURL = subscriptionsDir.appendingPathComponent(
@@ -555,23 +560,23 @@ public final class AppStorage: @unchecked Sendable {
         return nil
     }
 
-    public func restoreSubscriptionBackup(_ backupURL: URL, id: UUID) {
+    func restoreSubscriptionBackup(_ backupURL: URL, id: UUID) {
         let dst = subscriptionFileURL(id: id)
         if Darwin.rename(backupURL.path, dst.path) != 0 {
             _ = Darwin.unlink(backupURL.path)
         }
     }
 
-    public func removeSubscriptionBackup(_ backupURL: URL?) {
+    func removeSubscriptionBackup(_ backupURL: URL?) {
         guard let backupURL else { return }
         _ = Darwin.unlink(backupURL.path)
     }
 
-    public func overrideFileURL(id: UUID) -> URL {
+    func overrideFileURL(id: UUID) -> URL {
         overridesDir.appendingPathComponent("\(id.uuidString).yaml")
     }
 
-    public func readOverrideBody(id: UUID) -> String {
+    func readOverrideBody(id: UUID) -> String {
         guard
             case .success(let bytes) = SafeFileIO.readRegularFile(
                 atPath: overrideFileURL(id: id).path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true),
@@ -580,19 +585,13 @@ public final class AppStorage: @unchecked Sendable {
         return text
     }
 
-    public func writeOverrideBody(_ body: String, id: UUID) throws {
+    func writeOverrideBody(_ body: String, id: UUID) throws {
         try ensureDirectories()
         let url = overrideFileURL(id: id)
         try Self.writePrivateStringAtomically(body, to: url)
     }
 
-    public func writeOverrideBodyAsync(_ body: String, id: UUID) async throws {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            try self.writeOverrideBody(body, id: id)
-        }.value
-    }
-
-    public func deleteOverrideBody(id: UUID) {
+    func deleteOverrideBody(id: UUID) {
         pendingSaveMutex.withLock { s in
             s.state?.overrides.removeAll { $0.id == id }
             s.state?.globalOverrideIDs?.removeAll { $0 == id }
@@ -604,18 +603,18 @@ public final class AppStorage: @unchecked Sendable {
         }
     }
 
-    public func restoreOverrideBody(_ body: String, id: UUID) throws {
+    func restoreOverrideBody(_ body: String, id: UUID) throws {
         saveQueue.sync {}
         try writeOverrideBody(body, id: id)
     }
 
     // MARK: - Core Binaries & PAC
 
-    public func coreBinaryURL(engineID: String, id: UUID) -> URL {
+    func coreBinaryURL(engineID: String, id: UUID) -> URL {
         coresDir.appendingPathComponent("\(engineID)-\(id.uuidString)")
     }
 
-    public func readPACScript() -> String {
+    func readPACScript() -> String {
         guard
             case .success(let bytes) = SafeFileIO.readRegularFile(
                 atPath: pacFileURL.path, maxBytes: 1_048_576, allowEmpty: true),
@@ -626,12 +625,12 @@ public final class AppStorage: @unchecked Sendable {
         return text
     }
 
-    public func writePACScript(_ text: String) throws {
+    func writePACScript(_ text: String) throws {
         try ensureDirectories()
         try Self.writePrivateStringAtomically(text, to: pacFileURL)
     }
 
-    public func writePACScriptAsync(_ text: String) async throws {
+    func writePACScriptAsync(_ text: String) async throws {
         try await Task.detached(priority: .userInitiated) { [self] in
             try self.writePACScript(text)
         }.value
@@ -639,7 +638,7 @@ public final class AppStorage: @unchecked Sendable {
 
     // MARK: - Rotating Persistent Logs (`logs/app.log` & `logs/core-stderr.log`)
 
-    public func appendLogLine(_ line: String) {
+    func appendLogLine(_ line: String) {
         let boundedLine = UTF8Truncator.truncate(line, maxBytes: Self.maxSingleLogLineBytes)
         let shouldSchedule: Bool = logBufferMutex.withLock { s in
             if s.pendingLines.count >= Self.maxPendingLogLines {
@@ -656,7 +655,7 @@ public final class AppStorage: @unchecked Sendable {
         }
     }
 
-    public func flushLogsSync() {
+    func flushLogsSync() {
         logQueue.sync {
             flushBufferedLogsOnQueue()
         }
@@ -721,7 +720,7 @@ public final class AppStorage: @unchecked Sendable {
     }
 
     /// Appends a bounded crash stdout/stderr tail captured from `CoreOutputRingCapture` (`[2.6]`).
-    public func appendCoreStderrCrashTail(_ tail: String) {
+    func appendCoreStderrCrashTail(_ tail: String) {
         let trimmed = tail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         logQueue.async { [self] in
@@ -800,15 +799,15 @@ public final class AppStorage: @unchecked Sendable {
             """
     }()
 
-    public static func defaultPACScript() -> String {
+    static func defaultPACScript() -> String {
         cachedDefaultPACScript
     }
 
-    public static func sha256Hex(_ data: Data) -> String {
+    static func sha256Hex(_ data: Data) -> String {
         HexEncoding.lowercaseHex(SHA256.hash(data: data), count: 32)
     }
 
-    public static func sha256Hex(_ text: String) -> String {
+    static func sha256Hex(_ text: String) -> String {
         var str = text
         return str.withUTF8 { buf in
             var hasher = SHA256()

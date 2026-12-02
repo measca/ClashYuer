@@ -2,17 +2,17 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-public enum FloatingToastMetrics {
-    public static let topMarginBelowMenuBar: CGFloat = 12
-    public static let screenHorizontalMargin: CGFloat = 16
-    public static let maxPillWidth: CGFloat = 560
-    public static let minPillWidth: CGFloat = 132
-    public static let pillHeight: CGFloat = 36
-    public static let horizontalShadowPad: CGFloat = 22
-    public static let topShadowPad: CGFloat = 14
-    public static let bottomShadowPad: CGFloat = 24
-    public static let entranceOffsetY: CGFloat = 6
-    public static let exitOffsetY: CGFloat = 4
+enum FloatingToastMetrics {
+    static let topMarginBelowMenuBar: CGFloat = 12
+    static let screenHorizontalMargin: CGFloat = 16
+    static let maxPillWidth: CGFloat = 560
+    static let minPillWidth: CGFloat = 132
+    static let pillHeight: CGFloat = 36
+    static let horizontalShadowPad: CGFloat = 22
+    static let topShadowPad: CGFloat = 14
+    static let bottomShadowPad: CGFloat = 24
+    static let entranceOffsetY: CGFloat = 6
+    static let exitOffsetY: CGFloat = 4
 }
 
 /// Global window-independent non-activating HUD toast controller.
@@ -20,7 +20,7 @@ public enum FloatingToastMetrics {
 /// any open `FeatureWindow` or `NSPopover`, without stealing key focus, and without changing
 /// `NSApp.activationPolicy()`.
 @MainActor
-public final class FloatingToastController: NSObject {
+final class FloatingToastController: NSObject {
     private struct ObservedToastState: Equatable {
         let id: UUID
         let message: String?
@@ -43,7 +43,7 @@ public final class FloatingToastController: NSObject {
     private var isPresentingToast = false
 
     /// Returns the underlying `NSWindow` while a toast is actively shown on screen.
-    public var panelWindow: NSWindow? {
+    var panelWindow: NSWindow? {
         guard isPresentingToast, let panel, panel.isVisible else { return nil }
         return panel
     }
@@ -52,26 +52,19 @@ public final class FloatingToastController: NSObject {
         panel != nil || hostingController != nil || containerView != nil
     }
 
-    /// Screen-space hit rect of the visible pill itself (excluding transparent shadow padding).
-    public var hitFrameInScreen: NSRect? {
-        guard let panel = panelWindow, let containerView else { return nil }
-        let localRect = containerView.pillHitRect
-        return panel.convertToScreen(localRect)
-    }
-
-    public init(state: AppState) {
+    init(state: AppState) {
         self.state = state
         super.init()
     }
 
-    public func install() {
+    func install() {
         guard !active else { return }
         active = true
         observeGeneration &+= 1
         observeToastState(generation: observeGeneration)
     }
 
-    public func shutdown() {
+    func shutdown() {
         active = false
         observeGeneration &+= 1
         transitionGeneration &+= 1
@@ -84,6 +77,10 @@ public final class FloatingToastController: NSObject {
 
     private func tearDownPanelHierarchy() {
         lastAppliedAppearance = nil
+        containerView?.onInteractionStateChange = nil
+        if let hostingController {
+            hostingController.view.removeFromSuperview()
+        }
         if let panel {
             panel.animationBehavior = .none
             panel.orderOut(nil)
@@ -96,7 +93,7 @@ public final class FloatingToastController: NSObject {
 
     /// Computes the panel frame on a given display so the visible top edge of the pill sits
     /// `topMarginBelowMenuBar` below both the menu bar and any hardware Notch safe-area cutout.
-    public static func targetPanelFrame(
+    static func targetPanelFrame(
         panelSize: NSSize,
         screenFrame: NSRect,
         visibleFrame: NSRect,
@@ -131,7 +128,7 @@ public final class FloatingToastController: NSObject {
 
     /// Selects the screen currently containing the mouse pointer (using inclusive edges so clicks
     /// on the top pixel of the menu bar stay on that display), falling back to key/main screen.
-    public static func preferredTargetScreen(
+    static func preferredTargetScreen(
         mouseLocation: NSPoint = NSEvent.mouseLocation,
         screens: [NSScreen] = NSScreen.screens
     ) -> NSScreen? {
@@ -428,7 +425,7 @@ private final class FloatingToastContainerView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    var pillHitRect: NSRect {
+    private var pillHitRect: NSRect {
         let width = max(0, bounds.width - FloatingToastMetrics.horizontalShadowPad * 2)
         let height = max(
             0,
@@ -523,15 +520,15 @@ private final class FloatingToastContainerView: NSView {
 // MARK: - SwiftUI Floating Toast Pill View
 
 @MainActor
-public struct FloatingToastBanner: View {
-    public let message: String
-    public let style: ToastStyle
-    public var isHovered: Bool = false
-    public var isPressed: Bool = false
+struct FloatingToastBanner: View {
+    let message: String
+    let style: ToastStyle
+    var isHovered: Bool = false
+    var isPressed: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(
+    init(
         message: String,
         style: ToastStyle,
         isHovered: Bool = false,
@@ -543,7 +540,7 @@ public struct FloatingToastBanner: View {
         self.isPressed = isPressed
     }
 
-    public static func singleLineMessage(_ raw: String) -> String {
+    static func singleLineMessage(_ raw: String) -> String {
         raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -600,7 +597,7 @@ public struct FloatingToastBanner: View {
         }
     }
 
-    public var body: some View {
+    var body: some View {
         let icon = iconSpec
         let outerShape = Capsule(style: .continuous)
         let innerShape = Capsule(style: .continuous)

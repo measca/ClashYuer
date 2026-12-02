@@ -1,7 +1,7 @@
 import ClashYuerHelperProtocol
 import Foundation
 
-public enum AppError: Error, LocalizedError, Sendable, Equatable {
+enum AppError: Error, LocalizedError, Sendable, Equatable {
     case invalidInput(String)
     case notFound(String)
     case notConfigured(String)
@@ -17,28 +17,21 @@ public enum AppError: Error, LocalizedError, Sendable, Equatable {
     case unsupported(String)
     case cancelled
 
-    public var httpStatusCode: Int? {
+    var httpStatusCode: Int? {
         if case .coreAPIError(let statusCode, _) = self {
             return statusCode
         }
         return nil
     }
 
-    public var helperFaultCode: HelperFaultCode? {
-        if case .helperFault(let fault) = self {
-            return fault.code
-        }
-        return nil
-    }
-
-    public var isHelperProtocolMismatch: Bool {
+    var isHelperProtocolMismatch: Bool {
         if case .helperProtocolMismatch = self {
             return true
         }
         return false
     }
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .invalidInput(let msg): msg
         case .notFound(let msg): msg

@@ -4,7 +4,7 @@ public enum HelperProductIdentity {
     public static let name = "ClashYuerHelper"
     public static let serviceIdentifier = "com.clashyuer.helper"
     public static let clientIdentifier = "com.clashyuer"
-    public static let protocolVersion = 10
+    public static let protocolVersion = 11
 }
 
 // MARK: - Faults
@@ -101,6 +101,7 @@ public enum HelperTunPlanAddress: Codable, Equatable, Sendable {
 public enum HelperTunPlanRoute: Codable, Equatable, Sendable {
     case ipv4(destination: TunIPv4Prefix, gateway: UInt32)
     case ipv6(destination: TunIPv6Prefix, gateway: TunIPv6Address)
+    case ipv6Reject(destination: TunIPv6Prefix, gateway: TunIPv6Address)
 }
 
 public struct HelperTunNetworkPlan: Codable, Equatable, Sendable {
@@ -113,7 +114,12 @@ public struct HelperTunNetworkPlan: Codable, Equatable, Sendable {
 
     public var requiresIPv6: Bool {
         addresses.contains { if case .ipv6 = $0 { true } else { false } }
-            || routes.contains { if case .ipv6 = $0 { true } else { false } }
+            || routes.contains {
+                switch $0 {
+                case .ipv6, .ipv6Reject: true
+                case .ipv4: false
+                }
+            }
     }
 
     public init(

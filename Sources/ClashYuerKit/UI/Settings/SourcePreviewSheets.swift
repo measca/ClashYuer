@@ -45,13 +45,19 @@ struct SavedTextSheet: View {
             withUnsafeBytes(of: UInt8(0)) { hasher.update(bufferPointer: $0) }
         }
         feed(subscription.id.uuidString)
-        feed("\(subscription.updatedAt.timeIntervalSince1970)")
+        let liveSub = state.subscriptions.first(where: { $0.id == subscription.id }) ?? subscription
+        feed("\(liveSub.updatedAt.timeIntervalSince1970)")
+        feed(liveSub.inlineOverrideYAML)
+        feed(liveSub.enabledOverrideIDs.map(\.uuidString).joined(separator: ","))
         feed(state.language.rawValue)
         for ov in state.overrides {
             feed("\(ov.id.uuidString):\(ov.updatedAt.timeIntervalSince1970)")
         }
         for gid in state.resolvedGlobalOverrideIDs {
             feed(gid.uuidString)
+        }
+        if previewContext?.settings == nil {
+            feed("liveSettings:\(String(describing: state.settings))")
         }
         if let ctx = previewContext {
             if let repData = ctx.replacementData {

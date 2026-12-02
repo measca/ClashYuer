@@ -6,7 +6,7 @@ import Security
 import ServiceManagement
 import Synchronization
 
-public enum HelperAuthorizationStatus: Equatable, Sendable {
+enum HelperAuthorizationStatus: Equatable, Sendable {
     case notConfigured
     case notInstalled
     case needsApproval
@@ -14,7 +14,7 @@ public enum HelperAuthorizationStatus: Equatable, Sendable {
     case error(String)
 }
 
-public enum SystemServices {
+enum SystemServices {
     private static let developerIDLeafOID = "field.1.2.840.113635.100.6.1.13"
     private static let appleDevelopmentLeafOID = "field.1.2.840.113635.100.6.1.2"
     private static let localHelperBinaryPath =
@@ -47,12 +47,12 @@ public enum SystemServices {
     // MARK: - Launch at Login (`SMAppService.mainApp`)
 
     @MainActor
-    public static func isLoginItemEnabled() -> Bool {
+    static func isLoginItemEnabled() -> Bool {
         SMAppService.mainApp.status == .enabled
     }
 
     @MainActor
-    public static func setLoginItemEnabled(_ enabled: Bool) throws {
+    static func setLoginItemEnabled(_ enabled: Bool) throws {
         let service = SMAppService.mainApp
         if enabled {
             if service.status == .notRegistered || service.status == .notFound {
@@ -120,7 +120,7 @@ public enum SystemServices {
     }
 
     /// Returns the Track 1 team-anchored code-signing requirement for the privileged Helper XPC peer (cached per process).
-    public static func helperServerSigningRequirement() -> String? {
+    static func helperServerSigningRequirement() -> String? {
         cachedSelfSignature.signedHelperRequirement
     }
 
@@ -135,7 +135,7 @@ public enum SystemServices {
 
     /// Returns the Track 2 local-install code-signing requirement pinning the exact verified CDHash
     /// of the root-owned Helper binary at `/Library/PrivilegedHelperTools/com.clashyuer.helper`.
-    public static func helperLocalServerSigningRequirement() -> String? {
+    static func helperLocalServerSigningRequirement() -> String? {
         guard isLocalHelperInstalledAndMatching(),
             let helperCDHash = inspectInstalledHelperBinary()?.cdHash
         else { return nil }
@@ -149,27 +149,27 @@ public enum SystemServices {
     }()
 
     /// Returns the kernel-verified CDHash hex string of the running `com.clashyuer` app binary.
-    public static func currentAppCDHash() -> String? {
+    static func currentAppCDHash() -> String? {
         cachedSelfSignature.appCDHash
     }
 
-    public static func bundledHelperBinaryURL() -> URL? {
+    static func bundledHelperBinaryURL() -> URL? {
         let candidate = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Library/HelperTools/ClashYuerHelper")
         guard FileManager.default.isExecutableFile(atPath: candidate.path) else { return nil }
         return candidate
     }
 
-    public static func canInstallLocalHelper() -> Bool {
+    static func canInstallLocalHelper() -> Bool {
         bundledHelperBinaryURL() != nil && currentAppCDHash() != nil
     }
 
-    public static func hasInstalledLocalHelperFiles() -> Bool {
+    static func hasInstalledLocalHelperFiles() -> Bool {
         var st = stat()
         return lstat(localLaunchDaemonPlistPath, &st) == 0 || lstat(localHelperBinaryPath, &st) == 0
     }
 
-    public static func hasLegacyLocalHelperDaemonForSignedBuild() -> Bool {
+    static func hasLegacyLocalHelperDaemonForSignedBuild() -> Bool {
         helperServerSigningRequirement() != nil && hasInstalledLocalHelperFiles()
     }
 
@@ -213,7 +213,7 @@ public enum SystemServices {
 
     /// True when a local admin-installed `com.clashyuer.helper` LaunchDaemon is present,
     /// root-owned, and authorized for this exact app build's CDHash and bundled helper SHA-256.
-    public static func isLocalHelperInstalledAndMatching() -> Bool {
+    static func isLocalHelperInstalledAndMatching() -> Bool {
         guard let expectedCDHash = currentAppCDHash(),
             let expectedHelperSHA = cachedBundledHelperSHA256
                 ?? bundledHelperBinaryURL().flatMap({ sha256Hex(ofFileAt: $0) }),
@@ -231,7 +231,7 @@ public enum SystemServices {
 
     // MARK: - Helper Registration (Dual-Track: SMAppService + Local Admin Prompt)
 
-    public static func helperStatusSnapshotAsync() async -> (
+    static func helperStatusSnapshotAsync() async -> (
         status: HelperAuthorizationStatus,
         hasLegacyLocal: Bool,
         hasInstalledLocal: Bool
@@ -259,7 +259,7 @@ public enum SystemServices {
     }
 
     @MainActor
-    public static func helperDaemonStatus() -> HelperAuthorizationStatus {
+    static func helperDaemonStatus() -> HelperAuthorizationStatus {
         if helperServerSigningRequirement() != nil {
             let plist = HelperProductIdentity.serviceIdentifier + ".plist"
             switch SMAppService.daemon(plistName: plist).status {
@@ -276,7 +276,7 @@ public enum SystemServices {
     }
 
     @MainActor
-    public static func registerHelperDaemon(forceReinstall: Bool = false) async -> HelperAuthorizationStatus {
+    static func registerHelperDaemon(forceReinstall: Bool = false) async -> HelperAuthorizationStatus {
         guard helperServerSigningRequirement() != nil else {
             return helperDaemonStatus()
         }
@@ -284,7 +284,7 @@ public enum SystemServices {
         let service = SMAppService.daemon(plistName: plist)
         do {
             if forceReinstall && (service.status == .enabled || service.status == .requiresApproval) {
-                try? await service.unregister()
+                try await service.unregister()
             }
             if service.status == .notRegistered || service.status == .notFound {
                 try service.register()
@@ -296,7 +296,7 @@ public enum SystemServices {
     }
 
     @MainActor
-    public static func authorizeHelperInteractive(
+    static func authorizeHelperInteractive(
         english en: Bool,
         forceReinstall: Bool = false
     ) async -> (status: HelperAuthorizationStatus, cancelled: Bool) {
@@ -337,7 +337,7 @@ public enum SystemServices {
     }
 
     @MainActor
-    public static func uninstallHelperInteractive(english en: Bool) async -> (
+    static func uninstallHelperInteractive(english en: Bool) async -> (
         status: HelperAuthorizationStatus, cancelled: Bool, error: String?
     ) {
         var errMsg: String?
@@ -367,7 +367,7 @@ public enum SystemServices {
     }
 
     @MainActor
-    public static func openLoginItemsSettings() {
+    static func openLoginItemsSettings() {
         SMAppService.openSystemSettingsLoginItems()
     }
 

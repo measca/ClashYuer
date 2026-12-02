@@ -1,0 +1,241 @@
+import AppKit
+import Observation
+import SwiftUI
+
+extension SettingsTab {
+    var symbol: String {
+        switch self {
+        case .general: "slider.horizontal.3"
+        case .tun: "network"
+        case .systemProxy: "arrow.left.arrow.right"
+        case .overrides: "square.stack.3d.up"
+        case .resources: "externaldrive"
+        case .controller: "server.rack"
+        }
+    }
+
+    @MainActor
+    func title(state: AppState) -> String {
+        switch self {
+        case .general: state.t("settings.general", fallback: state.tr("通用", "General"))
+        case .tun: state.t("settings.tun", fallback: state.tr("虚拟网卡", "TUN"))
+        case .systemProxy: state.t("settings.systemProxy", fallback: state.tr("系统代理", "System Proxy"))
+        case .overrides: state.t("settings.overrides", fallback: state.tr("覆写", "Overrides"))
+        case .resources:
+            state.t("settings.resources", fallback: state.tr("外部资源", "External Resources"))
+        case .controller: state.t("settings.controller", fallback: state.tr("管理接口", "Controller"))
+        }
+    }
+
+    var hasHeaderSaveButton: Bool { true }
+}
+
+/// Isolates Overrides tab draft mutations and lazy YAML loading from `SettingsWindowView`.
+@Observable
+@MainActor
+final class OverridesDraftModel {
+    private(set) var isLoaded = false
+    private(set) var isDirty = false
+    private(set) var library: [OverrideDraftItem] = []
+    private(set) var globalIDs: [UUID] = []
+
+    @ObservationIgnored private var savedLibrary: [OverrideDraftItem] = []
+    @ObservationIgnored private var savedGlobalIDs: [UUID] = []
+    @ObservationIgnored private var initialSavedYAMLByID: [UUID: String] = [:]
+    @ObservationIgnored private(set) var editedYAMLByID: [UUID: String] = [:]
+
+    func loadIfNeeded(from state: AppState) {
+        if !isLoaded { applySnapshot(from: state) }
+    }
+
+    func syncIfClean(from state: AppState) {
+        if isLoaded && !isDirty { applySnapshot(from: state) }
+    }
+
+    func markSaved(from state: AppState) {
+        applySnapshot(from: state)
+    }
+
+    private func applySnapshot(from state: AppState) {
+        let items = state.overrides.map { OverrideDraftItem(id: $0.id, name: $0.name) }
+        let globals = state.resolvedGlobalOverrideIDs
+        savedLibrary = items
+        savedGlobalIDs = globals
+        initialSavedYAMLByID.removeAll()
+        editedYAMLByID.removeAll()
+        if library != items { library = items }
+        if globalIDs != globals { globalIDs = globals }
+        if !isLoaded { isLoaded = true }
+        if isDirty { isDirty = false }
+    }
+
+    func yamlForEditing(id: UUID, storage: AppStorage) -> String {
+        if let edited = editedYAMLByID[id] { return edited }
+        if let cached = initialSavedYAMLByID[id] { return cached }
+        let loaded = storage.readOverrideBody(id: id)
+        initialSavedYAMLByID[id] = loaded
+        return loaded
+    }
+
+    func setGlobalIDs(_ newIDs: [UUID]) {
+        let validIDs = Set(library.map(\.id))
+        var seen: Set<UUID> = []
+        let cleaned = newIDs.filter { validIDs.contains($0) && seen.insert($0).inserted }
+        if globalIDs != cleaned { globalIDs = cleaned }
+        recomputeDirty()
+    }
+
+    func removeFromGlobal(_ id: UUID) {
+        setGlobalIDs(globalIDs.filter { $0 != id })
+    }
+
+    func reorderLibrary(_ orderedIDs: [UUID]) {
+        let byID = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0) })
+        var reordered = orderedIDs.compactMap { byID[$0] }
+        let included = Set(reordered.map(\.id))
+        reordered.append(contentsOf: library.filter { !included.contains($0.id) })
+        if library != reordered { library = reordered }
+        recomputeDirty()
+    }
+
+    func upsertOverride(id: UUID?, name: String, yaml: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmed.isEmpty ? "Override" : trimmed
+        if let existingID = id, let idx = library.firstIndex(where: { $0.id == existingID }) {
+            if library[idx].name != resolvedName { library[idx].name = resolvedName }
+            if savedLibrary.contains(where: { $0.id == existingID }),
+                initialSavedYAMLByID[existingID] == yaml
+            {
+                editedYAMLByID.removeValue(forKey: existingID)
+            } else {
+                editedYAMLByID[existingID] = yaml
+            }
+        } else {
+            let newID = id ?? UUID()
+            library.append(OverrideDraftItem(id: newID, name: resolvedName))
+            editedYAMLByID[newID] = yaml
+        }
+        recomputeDirty()
+    }
+
+    func deleteFromLibrary(_ id: UUID) {
+        library.removeAll { $0.id == id }
+        globalIDs.removeAll { $0 == id }
+        editedYAMLByID.removeValue(forKey: id)
+        if !savedLibrary.contains(where: { $0.id == id }) {
+            initialSavedYAMLByID.removeValue(forKey: id)
+        }
+        recomputeDirty()
+    }
+
+    private func recomputeDirty() {
+        let nextDirty =
+            isLoaded
+            && (library != savedLibrary || globalIDs != savedGlobalIDs || !editedYAMLByID.isEmpty)
+        if isDirty != nextDirty { isDirty = nextDirty }
+    }
+}
+
+/// Isolates PAC script keystrokes from `SettingsWindowView` root state.
+@Observable
+@MainActor
+final class PACScriptDraftModel {
+    private(set) var isLoaded = false
+    private(set) var isDirty = false
+    private(set) var isDefault = true
+    private(set) var externalRevision = 0
+
+    @ObservationIgnored private(set) var currentScript: String = ""
+    @ObservationIgnored private var savedSnapshot: String = ""
+    @ObservationIgnored private let defaultScript: String = AppStorage.defaultPACScript()
+
+    func loadIfNeeded(from storage: AppStorage) {
+        guard !isLoaded else { return }
+        let loaded = storage.readPACScript()
+        savedSnapshot = loaded
+        currentScript = loaded
+        isLoaded = true
+        isDirty = false
+        isDefault = (loaded == defaultScript)
+        externalRevision &+= 1
+    }
+
+    func updateFromEditor(_ newValue: String) {
+        currentScript = newValue
+        syncFlags()
+    }
+
+    func resetToDefault() {
+        currentScript = defaultScript
+        syncFlags()
+        externalRevision &+= 1
+    }
+
+    var previousSavedScript: String { savedSnapshot }
+
+    func markSaved() {
+        savedSnapshot = currentScript
+        if isDirty { isDirty = false }
+    }
+
+    func restoreSavedSnapshot(_ previous: String) {
+        savedSnapshot = previous
+        syncFlags()
+    }
+
+    private func syncFlags() {
+        let nextDirty = isLoaded && (currentScript != savedSnapshot)
+        if isDirty != nextDirty { isDirty = nextDirty }
+        let nextDefault = (currentScript == defaultScript)
+        if isDefault != nextDefault { isDefault = nextDefault }
+    }
+}
+
+enum SettingsValidationField: String, Hashable, CaseIterable {
+    case mixedPort, httpPort, socksPort, latencyTestURL, latencyConcurrency, latencyTimeout
+    case tunDevice, tunMTU, tunRouteExclude
+    case systemProxyBypass
+    case geoIPURL, geoSiteURL, mmdbURL, asnURL, geoInterval
+    case controllerPort
+
+    var tab: SettingsTab {
+        switch self {
+        case .mixedPort, .httpPort, .socksPort, .latencyTestURL, .latencyConcurrency, .latencyTimeout:
+            .general
+        case .tunDevice, .tunMTU, .tunRouteExclude: .tun
+        case .systemProxyBypass: .systemProxy
+        case .geoIPURL, .geoSiteURL, .mmdbURL, .asnURL, .geoInterval: .resources
+        case .controllerPort: .controller
+        }
+    }
+
+    var sortOrder: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+
+    func label(language: AppLanguage) -> String {
+        switch self {
+        case .mixedPort: L10n.tr(language, "混合端口", "Mixed Port")
+        case .httpPort: "HTTP"
+        case .socksPort: "SOCKS"
+        case .latencyTestURL: L10n.tr(language, "测速地址", "Latency Test URL")
+        case .latencyConcurrency: L10n.tr(language, "延迟测试并发数", "Latency Concurrency")
+        case .latencyTimeout: L10n.tr(language, "测速超时", "Latency Timeout")
+        case .tunDevice: L10n.tr(language, "网卡设备名", "Device Name")
+        case .tunMTU: "MTU"
+        case .tunRouteExclude: L10n.tr(language, "排除网段", "Excluded Routes")
+        case .systemProxyBypass: L10n.tr(language, "绕过系统代理", "Bypass System Proxy")
+        case .geoIPURL: "GeoIP"
+        case .geoSiteURL: "GeoSite"
+        case .mmdbURL: "MMDB"
+        case .asnURL: "ASN"
+        case .geoInterval: L10n.tr(language, "更新间隔", "Update Interval")
+        case .controllerPort: L10n.tr(language, "管理接口端口", "Controller Port")
+        }
+    }
+}
+
+struct SettingsValidationIssue: Identifiable, Equatable {
+    let id: String
+    let tab: SettingsTab
+    let field: String
+    let message: String
+}

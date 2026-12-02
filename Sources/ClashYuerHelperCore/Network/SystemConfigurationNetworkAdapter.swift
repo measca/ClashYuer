@@ -174,7 +174,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     let allIDs = candidateServiceIDs(
                         active: activeIDs,
                         previouslyTracked: originalBaseline.proxiesByService?.keys)
-                    let activeSet = Set(activeIDs)
                     var snap = originalBaseline.proxiesByService ?? [:]
                     var appliedSnap = originalBaseline.appliedProxiesByService ?? [:]
                     var anyDiff = false
@@ -184,15 +183,15 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                             let entry = try? protocolEntry(
                                 serviceID: id, type: kSCNetworkProtocolTypeProxies, in: unlockedPrefs)
                         else { continue }
-                        if !activeSet.contains(id),
-                            let orig = snap[id],
-                            !Self.shouldRestoreProxy(
-                                current: Self.decodeProxyState(entry.values),
-                                original: orig,
-                                applied: appliedSnap[id],
-                                force: false)
-                        {
-                            continue
+                        let currentDecoded = Self.decodeProxyState(entry.values)
+                        if let orig = snap[id] {
+                            let stillOwnedOrReset =
+                                currentDecoded == orig
+                                || (appliedSnap[id].map { Self.hasSameProxyRouting(currentDecoded, $0) }
+                                    ?? true)
+                            if !stillOwnedOrReset {
+                                continue
+                            }
                         }
                         let updated = Self.encodeProxy(
                             fields,
@@ -228,7 +227,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             do {
                 try withLockedPreferences { prefs in
                     let activeIDs = try activeServiceIDs(in: prefs)
-                    let activeSet = Set(activeIDs)
                     let serviceIDs = candidateServiceIDs(
                         active: activeIDs,
                         previouslyTracked: originalBaseline.proxiesByService?.keys)
@@ -247,15 +245,16 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                         else {
                             continue
                         }
-                        if !activeSet.contains(id),
-                            let orig = originalBaseline.proxiesByService?[id],
-                            !Self.shouldRestoreProxy(
-                                current: Self.decodeProxyState(entry.values),
-                                original: orig,
-                                applied: originalBaseline.appliedProxiesByService?[id],
-                                force: false)
-                        {
-                            continue
+                        let currentDecoded = Self.decodeProxyState(entry.values)
+                        if let orig = originalBaseline.proxiesByService?[id] {
+                            let stillOwnedOrReset =
+                                currentDecoded == orig
+                                || (originalBaseline.appliedProxiesByService?[id].map {
+                                    Self.hasSameProxyRouting(currentDecoded, $0)
+                                } ?? true)
+                            if !stillOwnedOrReset {
+                                continue
+                            }
                         }
                         let updated = Self.encodeProxy(
                             fields,
@@ -353,10 +352,79 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         return current == applied
     }
 
+    private static func isLoopbackProxyHost(_ raw: String) -> Bool {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    private static func hasResidualLoopbackProxy(_ state: SavedProxyState) -> Bool {
+        let eps = [state.fields.http, state.fields.https, state.fields.socks]
+        if eps.contains(where: { $0.enabled && isLoopbackProxyHost($0.host) }) {
+            return true
+        }
+        if state.fields.pacEnabled {
+            let pacText = state.rawPACURLString ?? state.fields.pacURL?.absoluteString ?? ""
+            if let url = URL(string: pacText), let host = url.host, isLoopbackProxyHost(host) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isResidualTunAutoDNS(_ servers: [String]) -> Bool {
+        guard !servers.isEmpty else { return false }
+        return servers.allSatisfy { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let v4 = TunIPv4.parse(trimmed) {
+                return (v4 & 0xfffe_0000) == 0xc612_0000  // 198.18.0.0/15 FakeIP
+            }
+            if let v6 = TunIPv6Address(trimmed) {
+                return v6.isUniqueLocal  // fc00::/7 ULA TUN DNS
+            }
+            return false
+        }
+    }
+
     func clearSystemProxy(force: Bool = false) throws {
         try withBaselineLock { cachedBaseline in
             var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
-            guard let saved = baseline.proxiesByService else { return }
+            guard let saved = baseline.proxiesByService else {
+                guard force else { return }
+                // Baseline missing/corrupt during explicit System Network Recovery: sweep residual loopback proxies.
+                try withLockedPreferences { prefs in
+                    let activeIDs = try activeServiceIDs(in: prefs)
+                    var anyModified = false
+                    var firstSweepError: Error?
+                    for id in activeIDs {
+                        guard
+                            let entry = try? protocolEntry(
+                                serviceID: id, type: kSCNetworkProtocolTypeProxies, in: prefs)
+                        else { continue }
+                        let currentDecoded = Self.decodeProxyState(entry.values)
+                        guard Self.hasResidualLoopbackProxy(currentDecoded) else { continue }
+                        let cleaned = Self.encodeProxy(
+                            HelperProxyFields(),
+                            rawPACURLOverride: nil,
+                            autoDiscoveryOverride: currentDecoded.autoDiscoveryEnabled,
+                            preserving: entry.values,
+                            preserveDisabledEndpoints: false)
+                        if !(entry.values as NSDictionary).isEqual(to: cleaned) {
+                            if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
+                                anyModified = true
+                            } else if firstSweepError == nil {
+                                firstSweepError = fault(
+                                    .io, "Failed to clear residual proxy configuration for service \(id).")
+                            }
+                        }
+                    }
+                    if anyModified {
+                        var committed = false
+                        try commitAndApply(prefs, committed: &committed)
+                    }
+                    if let firstSweepError { throw firstSweepError }
+                }
+                return
+            }
 
             var remaining = saved
             var remainingApplied = baseline.appliedProxiesByService ?? [:]
@@ -438,7 +506,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     let allIDs = candidateServiceIDs(
                         active: activeIDs,
                         previouslyTracked: originalBaseline.dnsByService?.keys)
-                    let activeSet = Set(activeIDs)
                     var snap = originalBaseline.dnsByService ?? [:]
                     var appliedSnap = originalBaseline.appliedDNSByService ?? [:]
                     var anyDiff = false
@@ -450,15 +517,13 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                         else { continue }
                         let currentServers =
                             entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        if !activeSet.contains(id),
-                            let orig = snap[id],
-                            !Self.shouldRestoreDNS(
-                                current: currentServers,
-                                original: orig,
-                                applied: appliedSnap[id],
-                                force: false)
-                        {
-                            continue
+                        if let orig = snap[id] {
+                            let stillOwnedOrReset =
+                                currentServers == orig
+                                || (appliedSnap[id].map { currentServers == $0 } ?? true)
+                            if !stillOwnedOrReset {
+                                continue
+                            }
                         }
                         if currentServers != servers {
                             anyDiff = true
@@ -487,7 +552,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             do {
                 try withLockedPreferences { prefs in
                     let activeIDs = try activeServiceIDs(in: prefs)
-                    let activeSet = Set(activeIDs)
                     let serviceIDs = candidateServiceIDs(
                         active: activeIDs,
                         previouslyTracked: originalBaseline.dnsByService?.keys)
@@ -508,15 +572,14 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                         }
                         let currentServers =
                             entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        if !activeSet.contains(id),
-                            let orig = originalBaseline.dnsByService?[id],
-                            !Self.shouldRestoreDNS(
-                                current: currentServers,
-                                original: orig,
-                                applied: originalBaseline.appliedDNSByService?[id],
-                                force: false)
-                        {
-                            continue
+                        if let orig = originalBaseline.dnsByService?[id] {
+                            let stillOwnedOrReset =
+                                currentServers == orig
+                                || (originalBaseline.appliedDNSByService?[id].map { currentServers == $0 }
+                                    ?? true)
+                            if !stillOwnedOrReset {
+                                continue
+                            }
                         }
                         var updated = entry.values
                         updated[kSCPropNetDNSServerAddresses as String] = servers.isEmpty ? nil : servers
@@ -581,7 +644,38 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
     func clearDNS(force: Bool = false) throws {
         try withBaselineLock { cachedBaseline in
             var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
-            guard let saved = baseline.dnsByService else { return }
+            guard let saved = baseline.dnsByService else {
+                guard force else { return }
+                // Baseline missing/corrupt during explicit System Network Recovery: sweep residual FakeIP/ULA DNS.
+                try withLockedPreferences { prefs in
+                    let activeIDs = try activeServiceIDs(in: prefs)
+                    var anyModified = false
+                    var firstSweepError: Error?
+                    for id in activeIDs {
+                        guard
+                            let entry = try? protocolEntry(
+                                serviceID: id, type: kSCNetworkProtocolTypeDNS, in: prefs)
+                        else { continue }
+                        let currentServers =
+                            entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
+                        guard Self.isResidualTunAutoDNS(currentServers) else { continue }
+                        var cleaned = entry.values
+                        cleaned[kSCPropNetDNSServerAddresses as String] = nil
+                        if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
+                            anyModified = true
+                        } else if firstSweepError == nil {
+                            firstSweepError = fault(
+                                .io, "Failed to clear residual DNS configuration for service \(id).")
+                        }
+                    }
+                    if anyModified {
+                        var committed = false
+                        try commitAndApply(prefs, committed: &committed)
+                    }
+                    if let firstSweepError { throw firstSweepError }
+                }
+                return
+            }
 
             var remaining = saved
             var remainingApplied = baseline.appliedDNSByService ?? [:]

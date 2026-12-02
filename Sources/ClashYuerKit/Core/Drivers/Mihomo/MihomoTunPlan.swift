@@ -19,6 +19,15 @@ enum MihomoTunPlanBuilder {
         .init(address: UInt128(0x2000) << 112, length: 3)
     ]
 
+    private static let strictIPv6CaptureBase: [IPv6Prefix] = [
+        .init(address: UInt128(0x2000) << 112, length: 3),
+        .init(address: UInt128(0xfc00) << 112, length: 7),
+    ]
+
+    private static let strictIPv6GuardPrefix = IPv6Prefix(
+        address: (UInt128(0xfdfe_dcba_9876_0000) << 64) | 1,
+        length: 126)
+
     private static let defaultIPv6SystemExcludes: [IPv6Prefix] = [
         .init(address: 0, length: 128),  // ::/128 (unspecified)
         .init(address: 1, length: 128),  // ::1/128 (loopback)
@@ -50,6 +59,7 @@ enum MihomoTunPlanBuilder {
 
         guard let device = parseDeviceName(tun["device"]) else { return nil }
         let autoRoute = bool(tun["auto-route"]) ?? true
+        let strictRoute = bool(tun["strict-route"]) ?? true
         let stackName = (str(tun["stack"]) ?? "mixed").lowercased()
         let stack = TunStack(rawValue: stackName) ?? .mixed
         guard let mtu = parseMTU(tun["mtu"]) else { return nil }
@@ -95,7 +105,7 @@ enum MihomoTunPlanBuilder {
 
         let ipv6Base: [IPv6Prefix] =
             includes.ipv6.isEmpty
-            ? defaultIPv6GlobalBase
+            ? (strictRoute ? strictIPv6CaptureBase : defaultIPv6GlobalBase)
             : includes.ipv6
         let ipv6Excludes: [IPv6Prefix] = defaultIPv6SystemExcludes + excludes.ipv6
 
@@ -111,7 +121,10 @@ enum MihomoTunPlanBuilder {
             pinnedV6.append(fakeIP6.network)
         }
 
-        let limit = HelperTunNetworkPlan.maximumOperations - 1 - addresses6.count
+        let strictRejectIPv6 =
+            !ipv6Enabled && strictRoute && autoRoute && ipv6Available && mtu >= 1280
+        let addressSlotCount = 1 + addresses6.count + (strictRejectIPv6 ? 1 : 0)
+        let limit = HelperTunNetworkPlan.maximumOperations - addressSlotCount
         guard limit >= 0,
             let routes4 = IPv4Prefix.darwinRoutes(
                 enabled: autoRoute,
@@ -121,7 +134,7 @@ enum MihomoTunPlanBuilder {
                 systemProtectedExcludes: defaultIPv4SystemExcludes,
                 limit: limit),
             let routes6 = IPv6Prefix.darwinRoutes(
-                enabled: autoRoute && !addresses6.isEmpty,
+                enabled: autoRoute && (!addresses6.isEmpty || strictRejectIPv6),
                 base: ipv6Base,
                 excludes: ipv6Excludes,
                 pinnedConnected: pinnedV6,
@@ -146,6 +159,11 @@ enum MihomoTunPlanBuilder {
             addresses.append(.ipv6(local: local6, peer: peer6, prefixLength: prefix.length))
             inet6CIDRs.append("\(local6.text)/\(prefix.length)")
         }
+        if strictRejectIPv6, !routes6.isEmpty {
+            let guardLocal6 = TunIPv6Address(strictIPv6GuardPrefix.address)
+            addresses.append(
+                .ipv6(local: guardLocal6, peer: nil, prefixLength: strictIPv6GuardPrefix.length))
+        }
 
         var routes: [HelperTunPlanRoute] = []
         routes.reserveCapacity(routes4.count + routes6.count)
@@ -164,6 +182,18 @@ enum MihomoTunPlanBuilder {
                 guard let dest = TunIPv6Prefix(rawAddress: TunIPv6Address(r6.address), length: r6.length)
                 else { return nil }
                 routes.append(.ipv6(destination: dest, gateway: gw6))
+            }
+        } else if strictRejectIPv6, !routes6.isEmpty {
+            let guardGW6 = TunIPv6Address(strictIPv6GuardPrefix.address)
+            for r6 in routes6 {
+                if r6.length >= strictIPv6GuardPrefix.length
+                    && strictIPv6GuardPrefix.network.contains(r6.address)
+                {
+                    continue
+                }
+                guard let dest = TunIPv6Prefix(rawAddress: TunIPv6Address(r6.address), length: r6.length)
+                else { return nil }
+                routes.append(.ipv6Reject(destination: dest, gateway: guardGW6))
             }
         }
 
@@ -262,14 +292,10 @@ enum MihomoTunPlanBuilder {
             explicitFakeIP = parsed
         }
 
-        let resolvedPrefix: IPv4Prefix
+        var parsedTunInet4: IPv4Prefix?
         if let tunInet4, tunInet4 != .scalar(.null) {
             if case .sequence(let items) = tunInet4 {
-                if items.isEmpty {
-                    resolvedPrefix =
-                        explicitFakeIP
-                        ?? IPv4Prefix(address: TunIPv4.parse("198.18.0.1")!, length: 16)
-                } else {
+                if !items.isEmpty {
                     guard let first = items.first, let raw = str(first),
                         let p = IPv4Prefix(raw, address: TunIPv4.parse),
                         TunIPv4.isUnicast(p.address)
@@ -280,24 +306,33 @@ enum MihomoTunPlanBuilder {
                             TunIPv4.isUnicast(ep.address)
                         else { return nil }
                     }
-                    resolvedPrefix = p
+                    parsedTunInet4 = p
                 }
             } else if let raw = str(tunInet4) {
-                if raw.isEmpty {
-                    resolvedPrefix =
-                        explicitFakeIP
-                        ?? IPv4Prefix(address: TunIPv4.parse("198.18.0.1")!, length: 16)
-                } else {
+                if !raw.isEmpty {
                     guard let p = IPv4Prefix(raw, address: TunIPv4.parse),
                         TunIPv4.isUnicast(p.address)
                     else { return nil }
-                    resolvedPrefix = p
+                    parsedTunInet4 = p
                 }
             } else {
                 return nil
             }
-        } else if let explicitFakeIP {
-            resolvedPrefix = explicitFakeIP
+        }
+
+        // Upstream Mihomo derives its TUN IPv4 stack address exclusively from `dns.fake-ip-range`
+        // (`netip.PrefixFrom(dns.FakeIPRange.Addr(), 30)`), so an explicit `fake-ip-range` must take priority
+        // when both are present, while standalone `tun.inet4-address` is back-filled into `dns.fake-ip-range`
+        // by `MihomoDriver` so `utun` and Mihomo always bind the exact same subnet.
+        let resolvedPrefix: IPv4Prefix
+        if let explicitFakeIP {
+            if let parsedTunInet4, explicitFakeIP.contains(parsedTunInet4.address) {
+                resolvedPrefix = parsedTunInet4
+            } else {
+                resolvedPrefix = explicitFakeIP
+            }
+        } else if let parsedTunInet4 {
+            resolvedPrefix = parsedTunInet4
         } else {
             guard let def = TunIPv4.parse("198.18.0.1") else { return nil }
             resolvedPrefix = IPv4Prefix(address: def, length: 16)

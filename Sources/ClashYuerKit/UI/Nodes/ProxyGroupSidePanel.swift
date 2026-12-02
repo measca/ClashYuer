@@ -112,32 +112,32 @@ struct LatencyBarBadge: View {
 
 @Observable
 @MainActor
-public final class ProxyGroupSidePanelController {
-    public private(set) var activeGroupName: String?
+final class ProxyGroupSidePanelController {
+    private(set) var activeGroupName: String?
     private let subscriptionMenu = SubscriptionMenuController()
 
-    public var isSubscriptionMenuOpen: Bool {
+    var isSubscriptionMenuOpen: Bool {
         subscriptionMenu.isOpen
     }
 
-    public var isPresented: Bool {
+    var isPresented: Bool {
         activeGroupName != nil
     }
 
-    public var isTrackingNativeMenu: Bool {
+    var isTrackingNativeMenu: Bool {
         subscriptionMenu.isTracking
+    }
+
+    internal var hasLiveSubscriptionAnchorForTesting: Bool {
+        subscriptionMenu.hasLiveAnchorForTesting
     }
 
     @ObservationIgnored var onDismissOutsidePopover: (@MainActor () -> Void)?
 
-    public init() {}
+    init() {}
 
     func registerSubscriptionAnchor(_ view: NSView) {
         subscriptionMenu.registerAnchor(view)
-    }
-
-    func buildSubscriptionMenu(state: AppState) -> NSMenu {
-        subscriptionMenu.buildMenu(state: state)
     }
 
     func presentSubscriptionMenu(state: AppState) {
@@ -155,7 +155,7 @@ public final class ProxyGroupSidePanelController {
         }
     }
 
-    public func close() {
+    func close() {
         subscriptionMenu.cancelTracking()
         activeGroupName = nil
     }
@@ -168,6 +168,7 @@ struct ProxyGroupSidePanelContent: View {
     let state: AppState
     let groupName: String
     var maxListHeight: CGFloat = 520
+    var showLifecycleBusyDimming = false
     let onDismiss: @MainActor () -> Void
 
     private let rowHeight: CGFloat = 26
@@ -201,13 +202,18 @@ struct ProxyGroupSidePanelContent: View {
                         rowHeight * CGFloat(group.nodes.count)
                         + CGFloat(max(0, group.nodes.count - 1)) * rowSpacing
                     let listHeight = min(maxListHeight, totalHeight)
+                    let groupSelected = group.selected
+                    let groupSelectable = group.isSelectable
+                    let groupTestURL = group.testURL
+                    let groupTimeoutMs = group.timeoutMs
                     ScrollView(.vertical) {
                         LazyVStack(spacing: rowSpacing) {
                             ForEach(Array(group.nodes.enumerated()), id: \.offset) { _, node in
+                                let nodeName = node.name
                                 let status: ProxyLatencyStatus = {
                                     let direct = ProxyLatencyStatus.resolve(for: node)
                                     if case .measured = direct { return direct }
-                                    if let nested = groupsByName[node.name] {
+                                    if let nested = groupsByName[nodeName] {
                                         let resolved = ProxyLatencyStatus.resolve(
                                             for: nested, groupsByName: groupsByName)
                                         if resolved != .untested { return resolved }
@@ -215,38 +221,41 @@ struct ProxyGroupSidePanelContent: View {
                                     return direct
                                 }()
                                 let isBuiltIn = ProxyLatencyStatus.isBuiltIn(node)
-                                let isNestedGroup = groupsByName[node.name] != nil
+                                let isNestedGroup = groupsByName[nodeName] != nil
                                 let nodeTesting =
                                     !isBuiltIn
-                                    && (state.testingProxies.contains(node.name)
+                                    && (state.testingProxies.contains(nodeName)
                                         || (isNestedGroup
                                             && (state.isTestingAllGroups
-                                                || state.testingProxies.contains(group.name))))
+                                                || state.testingProxies.contains(groupName))))
                                 ProxySidePanelNodeRow(
                                     node: node,
-                                    selected: group.selected == node.name,
-                                    selectable: group.isSelectable && !state.isCoreLifecycleBusy
+                                    selected: groupSelected == nodeName,
+                                    selectable: groupSelectable && !state.isCoreLifecycleBusy
                                         && state.coreState.isRunning,
                                     canTestLatency: state.coreState.isRunning
                                         && !state.isCoreLifecycleBusy
                                         && !state.isTestingAllGroups
                                         && !nodeTesting
                                         && !isBuiltIn,
+                                    dimTestButton: !state.isCoreVisuallyActive
+                                        || showLifecycleBusyDimming
+                                        || state.isTestingAllGroups
+                                        || nodeTesting
+                                        || isBuiltIn,
                                     latencyStatus: status,
                                     isTesting: nodeTesting,
                                     language: state.language,
                                     onSelect: {
-                                        let targetGroup = group.name
-                                        let targetNode = node.name
-                                        state.triggerSelectProxy(group: targetGroup, proxy: targetNode)
+                                        state.triggerSelectProxy(group: groupName, proxy: nodeName)
                                         onDismiss()
                                     },
                                     onTestLatency: {
                                         Task {
                                             await state.testLatency(
-                                                proxy: node.name,
-                                                testURL: group.testURL,
-                                                timeoutMs: group.timeoutMs)
+                                                proxy: nodeName,
+                                                testURL: groupTestURL,
+                                                timeoutMs: groupTimeoutMs)
                                         }
                                     }
                                 )
@@ -264,9 +273,14 @@ struct ProxyGroupSidePanelContent: View {
     }
 
     private func header(_ group: ProxyGroup) -> some View {
-        let testing = state.isTestingAllGroups || state.testingProxies.contains(group.name)
+        let groupName = group.name
+        let hasTestableNodes = group.nodes.contains { !$0.isBuiltInPolicy }
+        let testing = state.isTestingAllGroups || state.testingProxies.contains(groupName)
         let accent = AppTheme.accent(for: colorScheme)
-        let canTestGroup = !state.isCoreLifecycleBusy && state.coreState.isRunning && !testing
+        let canTestGroup =
+            hasTestableNodes && !state.isCoreLifecycleBusy && state.coreState.isRunning && !testing
+        let dimGroupTest =
+            !hasTestableNodes || !state.isCoreVisuallyActive || showLifecycleBusyDimming || testing
         return HStack(spacing: 5) {
             Button(action: onDismiss) {
                 HStack(spacing: 4) {
@@ -290,7 +304,8 @@ struct ProxyGroupSidePanelContent: View {
                 )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.undimmedPlain)
+            .focusEffectDisabled()
             .onHover { isBackHovered = $0 }
             .help(en ? "Back to Proxy Groups" : "返回代理组列表")
             .accessibilityLabel(en ? "Back to Proxy Groups" : "返回代理组列表")
@@ -308,7 +323,12 @@ struct ProxyGroupSidePanelContent: View {
                     .frame(width: 20, height: 20)
             } else {
                 Button {
-                    Task { await state.testGroupLatency(group: group) }
+                    Task {
+                        guard let latest = state.proxyGroups.first(where: { $0.name == groupName }) else {
+                            return
+                        }
+                        await state.testGroupLatency(group: latest)
+                    }
                 } label: {
                     Image(systemName: "gauge.with.dots.needle.50percent")
                         .font(.system(size: 12.5, weight: .medium))
@@ -318,9 +338,10 @@ struct ProxyGroupSidePanelContent: View {
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.undimmedPlain)
+                .focusEffectDisabled()
                 .disabled(!canTestGroup)
-                .opacity(canTestGroup ? 1 : 0.35)
+                .opacity(dimGroupTest ? 0.35 : 1)
                 .help(en ? "Test Group Latency" : "测速该代理组")
                 .accessibilityLabel(en ? "Test Group Latency" : "测速该代理组")
                 .onHover { isHeaderTestHovered = $0 }
@@ -341,6 +362,7 @@ private struct ProxySidePanelNodeRow: View {
     let selected: Bool
     let selectable: Bool
     let canTestLatency: Bool
+    let dimTestButton: Bool
     let latencyStatus: ProxyLatencyStatus
     let isTesting: Bool
     let language: AppLanguage
@@ -420,7 +442,8 @@ private struct ProxySidePanelNodeRow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.undimmedPlain)
+            .focusEffectDisabled()
             .help(selectable ? "" : (en ? "Auto-managed proxy group" : "自动测速 / 故障转移组，不可手动切换"))
             .accessibilityLabel(node.name)
             .accessibilityAddTraits(selected ? .isSelected : [])
@@ -441,9 +464,10 @@ private struct ProxySidePanelNodeRow: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.undimmedPlain)
+                .focusEffectDisabled()
                 .disabled(!canTestLatency)
-                .opacity(canTestLatency ? 1 : 0.35)
+                .opacity(dimTestButton ? 0.35 : 1)
                 .help(en ? "Test Latency" : "测速")
                 .onHover { isTestHovered = $0 }
             }

@@ -4,27 +4,27 @@ import Observation
 import Synchronization
 
 /// Fixed-capacity `O(1)` circular ring buffer backed by non-optional contiguous storage (`[4.4]`).
-public struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable {
+struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable {
     private var storage: [Element]
     private var head: Int = 0
-    public let capacity: Int
+    let capacity: Int
 
-    public init(capacity: Int) {
+    init(capacity: Int) {
         self.capacity = Swift.max(1, capacity)
         self.storage = []
     }
 
-    public var count: Int { storage.count }
-    public var startIndex: Int { 0 }
-    public var endIndex: Int { storage.count }
+    var count: Int { storage.count }
+    var startIndex: Int { 0 }
+    var endIndex: Int { storage.count }
 
-    public subscript(position: Int) -> Element {
+    subscript(position: Int) -> Element {
         precondition(position >= 0 && position < storage.count, "Index out of bounds")
         let physical = (head + position) % storage.count
         return storage[physical]
     }
 
-    public mutating func append(_ element: Element) {
+    mutating func append(_ element: Element) {
         if storage.count < capacity {
             if head != 0 {
                 storage = toArray()
@@ -37,13 +37,13 @@ public struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable
         }
     }
 
-    public mutating func append<S: Sequence>(contentsOf elements: S) where S.Element == Element {
+    mutating func append<S: Sequence>(contentsOf elements: S) where S.Element == Element {
         for item in elements {
             append(item)
         }
     }
 
-    public mutating func replaceAll(_ elements: [Element]) {
+    mutating func replaceAll(_ elements: [Element]) {
         if elements.count <= capacity {
             storage = elements
         } else {
@@ -52,7 +52,7 @@ public struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable
         head = 0
     }
 
-    public mutating func trimToLatest(_ maxCount: Int) {
+    mutating func trimToLatest(_ maxCount: Int) {
         let limit = Swift.max(0, Swift.min(maxCount, capacity))
         guard storage.count > limit else { return }
         if limit == 0 {
@@ -63,12 +63,12 @@ public struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable
         head = 0
     }
 
-    public mutating func removeAll() {
+    mutating func removeAll() {
         storage.removeAll(keepingCapacity: storage.capacity <= 128)
         head = 0
     }
 
-    public func toArray() -> [Element] {
+    func toArray() -> [Element] {
         guard !storage.isEmpty else { return [] }
         if head == 0 {
             return storage
@@ -85,22 +85,22 @@ public struct LogRingBuffer<Element: Sendable>: RandomAccessCollection, Sendable
 /// featuring lazy waveform materialization (`[5.4]`) and a single generation-guarded 200ms log batcher (`[2.15]`, `[6.5]`).
 @Observable
 @MainActor
-public final class TelemetryStore {
-    public static let maxBufferedLogs = 1000
-    public static let pausedTrafficStaleThreshold: Duration = .milliseconds(2500)
+final class TelemetryStore {
+    static let maxBufferedLogs = 1000
+    static let pausedTrafficStaleThreshold: Duration = .milliseconds(2500)
     private static let maxTrafficHistoryCount = 32
     private static let memoryUpdateThresholdBytes: UInt64 = 64 * 1024
 
-    public var traffic: TrafficSample = .zero
-    public private(set) var trafficHistory: [TrafficSample] = []
-    public var memory: MemorySample = .zero
+    var traffic: TrafficSample = .zero
+    private(set) var trafficHistory: [TrafficSample] = []
+    var memory: MemorySample = .zero
 
     @ObservationIgnored private var logRing = LogRingBuffer<LogEntry>(
         capacity: TelemetryStore.maxBufferedLogs)
     @ObservationIgnored private var cachedLogsSnapshot: [LogEntry]? = []
     private var logsMutationCounter: UInt64 = 0
 
-    public var logs: [LogEntry] {
+    var logs: [LogEntry] {
         get {
             _ = logsMutationCounter
             if let cached = cachedLogsSnapshot {
@@ -120,7 +120,7 @@ public final class TelemetryStore {
         }
     }
 
-    @ObservationIgnored public var isPopoverVisible: Bool = false {
+    @ObservationIgnored var isPopoverVisible: Bool = false {
         didSet {
             if isPopoverVisible && !oldValue {
                 expireStalePausedTrafficIfNeeded()
@@ -131,9 +131,9 @@ public final class TelemetryStore {
             }
         }
     }
-    @ObservationIgnored public var isLogsWindowOpen: Bool = false
-    @ObservationIgnored public var isLogsWindowVisible: Bool = false
-    @ObservationIgnored public var onTrafficChanged: (@MainActor (TrafficSample) -> Void)?
+    @ObservationIgnored var isLogsWindowOpen: Bool = false
+    @ObservationIgnored var isLogsWindowVisible: Bool = false
+    @ObservationIgnored var onTrafficChanged: (@MainActor (TrafficSample) -> Void)?
 
     @ObservationIgnored private var trafficHistoryRing = LogRingBuffer<TrafficSample>(capacity: 32)
     @ObservationIgnored private var trafficStreamPausedAt: ContinuousClock.Instant?
@@ -154,9 +154,9 @@ public final class TelemetryStore {
         trafficStreamPausedAt = instant
     }
 
-    public init() {}
+    init() {}
 
-    public func expireStalePausedTrafficIfNeeded(now: ContinuousClock.Instant = .now) {
+    func expireStalePausedTrafficIfNeeded(now: ContinuousClock.Instant = .now) {
         guard let pausedAt = trafficStreamPausedAt else { return }
         trafficStreamPausedAt = nil
         if pausedAt.duration(to: now) >= Self.pausedTrafficStaleThreshold {
@@ -171,17 +171,17 @@ public final class TelemetryStore {
         }
     }
 
-    public func setTrafficHistory(_ samples: [TrafficSample]) {
+    func setTrafficHistory(_ samples: [TrafficSample]) {
         trafficStreamPausedAt = nil
         trafficHistoryRing.replaceAll(samples)
         trafficHistory = trafficHistoryRing.toArray()
     }
 
-    public func releaseLogsSnapshotCache() {
+    func releaseLogsSnapshotCache() {
         cachedLogsSnapshot = nil
     }
 
-    public func trimLogsWhenWindowClosed(keepCount: Int = 200) {
+    func trimLogsWhenWindowClosed(keepCount: Int = 200) {
         let before = logRing.count
         logRing.trimToLatest(keepCount)
         cachedLogsSnapshot = nil
@@ -190,7 +190,7 @@ public final class TelemetryStore {
         }
     }
 
-    public func resetLiveMetrics() {
+    func resetLiveMetrics() {
         trafficStreamPausedAt = nil
         memoryWarmupAttempted = false
         if traffic != .zero {
@@ -204,7 +204,7 @@ public final class TelemetryStore {
         if memory != .zero { memory = .zero }
     }
 
-    public func ingestTrafficSample(_ sample: TrafficSample) {
+    func ingestTrafficSample(_ sample: TrafficSample) {
         trafficStreamPausedAt = nil
         if traffic != sample {
             traffic = sample
@@ -223,7 +223,7 @@ public final class TelemetryStore {
         }
     }
 
-    public func ingestMemorySample(_ sample: MemorySample, forcePublish: Bool = false) {
+    func ingestMemorySample(_ sample: MemorySample, forcePublish: Bool = false) {
         // Mihomo's `/memory` WebSocket hardcodes `inuse: 0` on the first frame of every new connection
         // (`hub/route/server.go`). Ignore zero-byte frames so reopening the popover never flashes `0 B`.
         guard sample.inUseBytes > 0 else { return }
@@ -238,14 +238,14 @@ public final class TelemetryStore {
         }
     }
 
-    public func clearDisplayedLogs() {
+    func clearDisplayedLogs() {
         logBatcher.clearAndAdvanceGeneration()
         logRing.removeAll()
         cachedLogsSnapshot = []
         logsMutationCounter &+= 1
     }
 
-    public func appendLog(_ level: LogLevel, _ message: String, source: String = "app", storage: AppStorage) {
+    func appendLog(_ level: LogLevel, _ message: String, source: String = "app", storage: AppStorage) {
         let entry = LogEntry(level: level, source: source, message: message)
         if source != "core" || level == .warning || level == .error {
             let formattedLine =
@@ -303,7 +303,7 @@ public final class TelemetryStore {
         }
     }
 
-    public func stopAllStreams() {
+    func stopAllStreams() {
         activeTrafficTaskToken = nil
         activeMemoryTaskToken = nil
         activeLogTaskToken = nil
@@ -317,7 +317,7 @@ public final class TelemetryStore {
         logBatcher.clearAndAdvanceGeneration()
     }
 
-    public func effectiveLogStreamLevel(configuredLevel: LogLevel, isRunning: Bool) -> LogLevel? {
+    func effectiveLogStreamLevel(configuredLevel: LogLevel, isRunning: Bool) -> LogLevel? {
         guard isRunning, configuredLevel != .silent else { return nil }
         if !isLogsWindowOpen && (configuredLevel == .info || configuredLevel == .debug) {
             return .warning
@@ -329,7 +329,7 @@ public final class TelemetryStore {
         (error as? AppError)?.httpStatusCode == 401
     }
 
-    public func updateStreams(
+    func updateStreams(
         coreManager: CoreManager,
         storage: AppStorage,
         isRunning: Bool,
@@ -477,7 +477,7 @@ public final class TelemetryStore {
             forceRestart: forceRestart)
     }
 
-    public func syncLogStream(
+    func syncLogStream(
         coreManager: CoreManager,
         storage: AppStorage,
         isRunning: Bool,

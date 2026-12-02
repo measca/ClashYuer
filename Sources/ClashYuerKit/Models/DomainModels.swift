@@ -4,69 +4,64 @@ import Synchronization
 
 // MARK: - Subscriptions & Overrides
 
-public enum SubscriptionKind: String, Codable, Sendable {
-    case remote
-    case local
+enum SubscriptionKind: String, Codable, Sendable {
+    case remote, local
 }
 
-public enum SubscriptionProxyRoute: String, Codable, CaseIterable, Sendable {
-    case direct
-    case currentCore
+enum SubscriptionProxyRoute: String, Codable, CaseIterable, Sendable {
+    case direct, currentCore
 }
 
-public struct SubscriptionUsage: Codable, Equatable, Sendable {
-    public var uploadBytes: Int64
-    public var downloadBytes: Int64
-    public var totalBytes: Int64
-    public var expireAt: Date?
+struct SubscriptionUsage: Equatable, Sendable {
+    var uploadBytes: Int64 = 0
+    var downloadBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    var expireAt: Date? = nil
+}
 
-    public init(
-        uploadBytes: Int64 = 0, downloadBytes: Int64 = 0, totalBytes: Int64 = 0, expireAt: Date? = nil
-    ) {
-        self.uploadBytes = uploadBytes
-        self.downloadBytes = downloadBytes
-        self.totalBytes = totalBytes
-        self.expireAt = expireAt
+extension SubscriptionUsage: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case uploadBytes, downloadBytes, totalBytes, expireAt
     }
-
-    public init(from decoder: any Decoder) throws {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        uploadBytes = c.decodeOrDefault(.uploadBytes, default: 0)
-        downloadBytes = c.decodeOrDefault(.downloadBytes, default: 0)
-        totalBytes = c.decodeOrDefault(.totalBytes, default: 0)
-        expireAt = c.decodeOrDefault(.expireAt, default: nil)
+        self.init(
+            uploadBytes: c.decodeOrDefault(.uploadBytes, default: 0),
+            downloadBytes: c.decodeOrDefault(.downloadBytes, default: 0),
+            totalBytes: c.decodeOrDefault(.totalBytes, default: 0),
+            expireAt: c.decodeOrDefault(.expireAt, default: nil))
     }
 }
 
-public struct Subscription: Identifiable, Codable, Equatable, Sendable {
-    public let id: UUID
-    public var name: String
-    public var kind: SubscriptionKind
-    public var url: URL?
-    public var userAgent: String
-    public var authorization: String?
-    public var proxyRoute: SubscriptionProxyRoute
-    public var autoUpdateEnabled: Bool
-    public var autoUpdateIntervalMinutes: Int
-    public var recommendedIntervalMinutes: Int?
-    public var timeoutSeconds: Int?
-    public var ageIdentityKey: String?
-    public var inlineOverrideYAML: String
-    public var enabledOverrideIDs: [UUID]
-    public var selectedNodes: [String: String]
-    public var updatedAt: Date
-    public var lastError: String?
-    public var usage: SubscriptionUsage?
-    public var websiteURL: URL?
+struct Subscription: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var name: String
+    var kind: SubscriptionKind
+    var url: URL?
+    var userAgent: String
+    var authorization: String?
+    var proxyRoute: SubscriptionProxyRoute
+    var autoUpdateEnabled: Bool
+    var autoUpdateIntervalMinutes: Int
+    var recommendedIntervalMinutes: Int?
+    var timeoutSeconds: Int?
+    var ageIdentityKey: String?
+    var inlineOverrideYAML: String
+    var enabledOverrideIDs: [UUID]
+    var selectedNodes: [String: String]
+    var updatedAt: Date
+    var lastError: String?
+    var usage: SubscriptionUsage?
+    var websiteURL: URL?
 
-    public var effectiveAutoUpdateIntervalMinutes: Int? {
+    var effectiveAutoUpdateIntervalMinutes: Int? {
         guard kind == .remote, autoUpdateEnabled else { return nil }
         if autoUpdateIntervalMinutes > 0 { return autoUpdateIntervalMinutes }
         if let rec = recommendedIntervalMinutes, rec > 0 { return rec }
         return 24 * 60
     }
 
-    public init(
+    init(
         id: UUID = UUID(),
         name: String,
         kind: SubscriptionKind,
@@ -108,7 +103,7 @@ public struct Subscription: Identifiable, Codable, Equatable, Sendable {
         self.websiteURL = websiteURL
     }
 
-    public init(from decoder: any Decoder) throws {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = c.decodeOrDefault(.name, default: "Subscription")
@@ -133,32 +128,28 @@ public struct Subscription: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-public struct OverrideItem: Identifiable, Codable, Equatable, Sendable {
-    public let id: UUID
-    public var name: String
-    public var enabledGlobally: Bool
-    public var updatedAt: Date
+struct OverrideItem: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var name: String
+    var enabledGlobally: Bool = false
+    var updatedAt: Date = Date()
+}
 
+extension OverrideItem: Codable {
     private enum CodingKeys: String, CodingKey {
         case id, name, enabledGlobally, updatedAt
     }
 
-    public init(id: UUID = UUID(), name: String, enabledGlobally: Bool = false, updatedAt: Date = Date()) {
-        self.id = id
-        self.name = name
-        self.enabledGlobally = enabledGlobally
-        self.updatedAt = updatedAt
-    }
-
-    public init(from decoder: any Decoder) throws {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        name = c.decodeOrDefault(.name, default: "Override")
-        enabledGlobally = c.decodeOrDefault(.enabledGlobally, default: false)
-        updatedAt = c.decodeOrDefault(.updatedAt, default: Date())
+        self.init(
+            id: try c.decode(UUID.self, forKey: .id),
+            name: c.decodeOrDefault(.name, default: "Override"),
+            enabledGlobally: c.decodeOrDefault(.enabledGlobally, default: false),
+            updatedAt: c.decodeOrDefault(.updatedAt, default: Date()))
     }
 
-    public func encode(to encoder: any Encoder) throws {
+    func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
@@ -166,68 +157,54 @@ public struct OverrideItem: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-public struct OverrideDraftItem: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public var name: String
-
-    public init(id: UUID = UUID(), name: String) {
-        self.id = id
-        self.name = name
-    }
+struct OverrideDraftItem: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var name: String
 }
 
 // MARK: - Core Installations
 
-public struct CoreInstallation: Identifiable, Codable, Equatable, Sendable {
-    public let id: UUID
-    public var engineID: String
-    public var version: String
-    public var binaryPath: String
-    public var sha256: String
-    public var installedAt: Date
+struct CoreInstallation: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var engineID: String = ProductInfo.defaultEngineID
+    var version: String
+    var binaryPath: String
+    var sha256: String
+    var installedAt: Date = Date()
+}
 
-    public init(
-        id: UUID = UUID(),
-        engineID: String,
-        version: String,
-        binaryPath: String,
-        sha256: String,
-        installedAt: Date = Date()
-    ) {
-        self.id = id
-        self.engineID = engineID
-        self.version = version
-        self.binaryPath = binaryPath
-        self.sha256 = sha256
-        self.installedAt = installedAt
+extension CoreInstallation: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case id, engineID, version, binaryPath, sha256, installedAt
     }
-
-    public init(from decoder: any Decoder) throws {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        engineID = c.decodeOrDefault(.engineID, default: ProductInfo.defaultEngineID)
-        version = c.decodeOrDefault(.version, default: "unknown")
-        binaryPath = try c.decode(String.self, forKey: .binaryPath)
-        sha256 = c.decodeOrDefault(.sha256, default: "")
-        installedAt = c.decodeOrDefault(.installedAt, default: Date())
+        self.init(
+            id: try c.decode(UUID.self, forKey: .id),
+            engineID: c.decodeOrDefault(.engineID, default: ProductInfo.defaultEngineID),
+            version: c.decodeOrDefault(.version, default: "unknown"),
+            binaryPath: try c.decode(String.self, forKey: .binaryPath),
+            sha256: c.decodeOrDefault(.sha256, default: ""),
+            installedAt: c.decodeOrDefault(.installedAt, default: Date()))
     }
 }
 
 // MARK: - Persisted App State Document
 
-public struct PersistedData: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 1
+struct PersistedData: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
 
-    public var schemaVersion: Int = PersistedData.currentSchemaVersion
-    public var settings: AppSettings = .init()
-    public var subscriptions: [Subscription] = []
-    public var selectedSubscriptionID: UUID?
-    public var overrides: [OverrideItem] = []
-    public var globalOverrideIDs: [UUID]?
-    public var installations: [CoreInstallation] = []
-    public var selectedInstallationID: UUID?
+    var schemaVersion: Int = PersistedData.currentSchemaVersion
+    var settings: AppSettings = .init()
+    var subscriptions: [Subscription] = []
+    var selectedSubscriptionID: UUID?
+    var overrides: [OverrideItem] = []
+    var globalOverrideIDs: [UUID]?
+    var installations: [CoreInstallation] = []
+    var selectedInstallationID: UUID?
+    var droppedEntriesDuringDecode: Int = 0
 
-    public static func resolveGlobalOverrideIDs(overrides: [OverrideItem], explicit: [UUID]?) -> [UUID] {
+    static func resolveGlobalOverrideIDs(overrides: [OverrideItem], explicit: [UUID]?) -> [UUID] {
         let validIDs = Set(overrides.map(\.id))
         if let explicit {
             var seen: Set<UUID> = []
@@ -236,20 +213,18 @@ public struct PersistedData: Codable, Equatable, Sendable {
         return overrides.filter(\.enabledGlobally).map(\.id)
     }
 
-    public var resolvedGlobalOverrideIDs: [UUID] {
+    var resolvedGlobalOverrideIDs: [UUID] {
         Self.resolveGlobalOverrideIDs(overrides: overrides, explicit: globalOverrideIDs)
     }
-
-    public var droppedEntriesDuringDecode: Int = 0
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, settings, subscriptions, selectedSubscriptionID
         case overrides, globalOverrideIDs, installations, selectedInstallationID
     }
 
-    public init() {}
+    init() {}
 
-    public init(from decoder: any Decoder) throws {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         guard !c.allKeys.isEmpty else {
             throw DecodingError.dataCorrupted(
@@ -295,7 +270,7 @@ public struct PersistedData: Codable, Equatable, Sendable {
         droppedEntriesDuringDecode = subRes.droppedCount + ovrRes.droppedCount + instRes.droppedCount
     }
 
-    public func encode(to encoder: any Encoder) throws {
+    func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(schemaVersion, forKey: .schemaVersion)
         try c.encode(settings, forKey: .settings)
@@ -310,7 +285,7 @@ public struct PersistedData: Codable, Equatable, Sendable {
 
 // MARK: - Runtime Observation Models
 
-public struct ProxyNode: Identifiable, Equatable, Sendable {
+struct ProxyNode: Identifiable, Equatable, Sendable {
     private static let builtInPolicyNames: Set<String> = [
         "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE",
     ]
@@ -318,108 +293,70 @@ public struct ProxyNode: Identifiable, Equatable, Sendable {
         "direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible",
     ]
 
-    public var id: String { name }
-    public let name: String
-    public let type: String
-    public let alive: Bool
-    public let delayMs: Int?
-    public let timedOut: Bool
+    var id: String { name }
+    let name: String
+    let type: String
+    var alive: Bool = true
+    var delayMs: Int? = nil
+    var timedOut: Bool = false
 
-    public init(name: String, type: String, alive: Bool = true, delayMs: Int? = nil, timedOut: Bool = false) {
-        self.name = name
-        self.type = type
-        self.alive = alive
-        self.delayMs = delayMs
-        self.timedOut = timedOut
-    }
-
-    public var isBuiltInPolicy: Bool {
+    var isBuiltInPolicy: Bool {
         Self.isBuiltInPolicy(name: name, type: type)
     }
 
-    public static func isBuiltInPolicy(name: String, type: String = "") -> Bool {
+    static func isBuiltInPolicy(name: String, type: String = "") -> Bool {
         builtInPolicyNames.contains(name.uppercased())
             || (!type.isEmpty && builtInPolicyTypes.contains(type.lowercased()))
     }
 
-    public static func placingBuiltInPoliciesAtBottom(_ nodes: [ProxyNode]) -> [ProxyNode] {
+    static func placingBuiltInPoliciesAtBottom(_ nodes: [ProxyNode]) -> [ProxyNode] {
         var regular: [ProxyNode] = []
         var builtIn: [ProxyNode] = []
         regular.reserveCapacity(nodes.count)
         for node in nodes {
-            if node.isBuiltInPolicy {
-                builtIn.append(node)
-            } else {
-                regular.append(node)
-            }
+            if node.isBuiltInPolicy { builtIn.append(node) } else { regular.append(node) }
         }
         return builtIn.isEmpty ? regular : regular + builtIn
     }
 }
 
-public struct ProxyGroup: Identifiable, Equatable, Sendable {
-    public var id: String { name }
-    public let name: String
-    public let type: String
-    public var selected: String?
-    public let hidden: Bool
-    public let icon: String?
-    public let testURL: String?
-    public let timeoutMs: Int?
-    public let nodes: [ProxyNode]
+struct ProxyGroup: Identifiable, Equatable, Sendable {
+    var id: String { name }
+    let name: String
+    let type: String
+    var selected: String?
+    var hidden: Bool = false
+    var icon: String? = nil
+    var testURL: String? = nil
+    var timeoutMs: Int? = nil
+    var nodes: [ProxyNode]
 
-    public var isSelectable: Bool {
-        type == "Selector"
-    }
-
-    public init(
-        name: String, type: String, selected: String?, hidden: Bool = false,
-        icon: String? = nil, testURL: String? = nil, timeoutMs: Int? = nil, nodes: [ProxyNode]
-    ) {
-        self.name = name
-        self.type = type
-        self.selected = selected
-        self.hidden = hidden
-        self.icon = icon
-        self.testURL = testURL
-        self.timeoutMs = timeoutMs
-        self.nodes = nodes
-    }
+    var isSelectable: Bool { type == "Selector" }
 }
 
-public enum RoutingRuleCategory: String, CaseIterable, Sendable {
-    case domain
-    case ip
-    case geo
-    case process
-    case other
+enum RoutingRuleCategory: String, CaseIterable, Sendable {
+    case domain, ip, geo, process, other
 
-    public static func classify(_ ruleType: String) -> Self {
+    static func classify(_ ruleType: String) -> Self {
         let u = ruleType.uppercased()
-        if u.contains("GEOIP") || u.contains("GEOSITE") {
-            return .geo
-        }
-        if u.contains("DOMAIN") {
-            return .domain
-        }
+        if u.contains("GEOIP") || u.contains("GEOSITE") { return .geo }
+        if u.contains("DOMAIN") { return .domain }
         if u.contains("IP-CIDR") || u.contains("IP-ASN") || u.contains("SRC-IP") || u.contains("IP-SUFFIX") {
             return .ip
         }
-        if u.contains("PROCESS") {
-            return .process
-        }
+        if u.contains("PROCESS") { return .process }
         return .other
     }
 }
 
-public struct RoutingRule: Identifiable, Equatable, Sendable {
-    public let id: Int
-    public let type: String
-    public let payload: String
-    public let proxy: String
-    public let category: RoutingRuleCategory
+struct RoutingRule: Identifiable, Equatable, Sendable {
+    let id: Int
+    let type: String
+    let payload: String
+    let proxy: String
+    let category: RoutingRuleCategory
 
-    public init(id: Int, type: String, payload: String, proxy: String) {
+    init(id: Int, type: String, payload: String, proxy: String) {
         self.id = id
         self.type = type
         self.payload = payload
@@ -427,70 +364,53 @@ public struct RoutingRule: Identifiable, Equatable, Sendable {
         self.category = RoutingRuleCategory.classify(type)
     }
 
-    public func matchesQuery(_ query: String) -> Bool {
+    func matchesQuery(_ query: String) -> Bool {
         payload.localizedStandardContains(query)
             || proxy.localizedStandardContains(query)
             || type.localizedStandardContains(query)
     }
 }
 
-public enum ProviderKind: String, Sendable {
-    case proxy
-    case rule
+enum ProviderKind: String, Sendable {
+    case proxy, rule
 }
 
-public struct ProviderInfo: Identifiable, Equatable, Sendable {
-    public var id: String { "\(kind.rawValue):\(name)" }
-    public let name: String
-    public let kind: ProviderKind
-    public let vehicleType: String
-    public let format: String?
-    public let count: Int
-    public let updatedAt: Date?
-
-    public init(
-        name: String,
-        kind: ProviderKind,
-        vehicleType: String,
-        format: String? = nil,
-        count: Int,
-        updatedAt: Date?
-    ) {
-        self.name = name
-        self.kind = kind
-        self.vehicleType = vehicleType
-        self.format = format
-        self.count = count
-        self.updatedAt = updatedAt
-    }
+struct ProviderInfo: Identifiable, Equatable, Sendable {
+    var id: String { "\(kind.rawValue):\(name)" }
+    let name: String
+    let kind: ProviderKind
+    let vehicleType: String
+    var format: String? = nil
+    let count: Int
+    let updatedAt: Date?
 }
 
-public struct ConnectionItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let host: String
-    public let destinationIP: String
-    public let destinationPort: String
-    public let sourceIP: String
-    public let sourcePort: String
-    public let network: String
-    public let type: String
-    public let process: String
-    public let processPath: String
-    public let rule: String
-    public let rulePayload: String
-    public let chainsText: String
-    public let displayDestination: String
-    public let uploadBytes: Int64
-    public let downloadBytes: Int64
-    public let startTime: Date
+struct ConnectionItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let host: String
+    let destinationIP: String
+    let destinationPort: String
+    let sourceIP: String
+    let sourcePort: String
+    let network: String
+    let type: String
+    let process: String
+    let processPath: String
+    let rule: String
+    let rulePayload: String
+    let chainsText: String
+    let displayDestination: String
+    let uploadBytes: Int64
+    let downloadBytes: Int64
+    let startTime: Date
 
-    public var displayProcess: String {
+    var displayProcess: String {
         if !process.isEmpty { return process }
         guard !processPath.isEmpty else { return "" }
         return processPath.split(separator: "/").last.map(String.init) ?? ""
     }
 
-    public init(
+    init(
         id: String,
         host: String,
         destinationIP: String,
@@ -528,7 +448,7 @@ public struct ConnectionItem: Identifiable, Equatable, Sendable {
         self.startTime = startTime
     }
 
-    public func matchesQuery(_ query: String) -> Bool {
+    func matchesQuery(_ query: String) -> Bool {
         displayDestination.localizedStandardContains(query)
             || process.localizedStandardContains(query)
             || processPath.localizedStandardContains(query)
@@ -538,29 +458,26 @@ public struct ConnectionItem: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct ConnectionSnapshot: Equatable, Sendable {
-    public let downloadTotal: Int64
-    public let uploadTotal: Int64
-    public let connections: [ConnectionItem]
-
-    public static let empty = ConnectionSnapshot(downloadTotal: 0, uploadTotal: 0, connections: [])
+struct ConnectionSnapshot: Equatable, Sendable {
+    let downloadTotal: Int64
+    let uploadTotal: Int64
+    let connections: [ConnectionItem]
+    static let empty = ConnectionSnapshot(downloadTotal: 0, uploadTotal: 0, connections: [])
 }
 
-public struct TrafficSample: Equatable, Sendable {
-    public let uploadBytesPerSec: Int64
-    public let downloadBytesPerSec: Int64
-
-    public static let zero = TrafficSample(uploadBytesPerSec: 0, downloadBytesPerSec: 0)
+struct TrafficSample: Equatable, Sendable {
+    let uploadBytesPerSec: Int64
+    let downloadBytesPerSec: Int64
+    static let zero = TrafficSample(uploadBytesPerSec: 0, downloadBytesPerSec: 0)
 }
 
-public struct MemorySample: Equatable, Sendable {
-    public let inUseBytes: UInt64
-    public let limitBytes: UInt64?
-
-    public static let zero = MemorySample(inUseBytes: 0, limitBytes: nil)
+struct MemorySample: Equatable, Sendable {
+    let inUseBytes: UInt64
+    let limitBytes: UInt64?
+    static let zero = MemorySample(inUseBytes: 0, limitBytes: nil)
 }
 
-public struct LogEntry: Identifiable, Equatable, Sendable {
+struct LogEntry: Identifiable, Equatable, Sendable {
     private static let idCounter = Mutex<UInt64>(0)
 
     private static func nextSequenceID() -> UInt64 {
@@ -570,14 +487,14 @@ public struct LogEntry: Identifiable, Equatable, Sendable {
         }
     }
 
-    public let id: UInt64
-    public let timestamp: Date
-    public let timeText: String
-    public let level: LogLevel
-    public let source: String
-    public let message: String
+    let id: UInt64
+    let timestamp: Date
+    let timeText: String
+    let level: LogLevel
+    let source: String
+    let message: String
 
-    public init(
+    init(
         id: UInt64? = nil, timestamp: Date = Date(), level: LogLevel, source: String = "core", message: String
     ) {
         self.id = id ?? Self.nextSequenceID()
@@ -595,15 +512,11 @@ public struct LogEntry: Identifiable, Equatable, Sendable {
 
     private static let offsetCache = Mutex(LocalOffsetCache())
 
-    /// Lock-free-per-second 8-byte ASCII `HH:MM:SS` formatter (`[4.2]`): queries `localtime_r` at most once per minute
-    /// instead of contending on libc's timezone mutex for every debug log line.
     private static func formatHHMMSS(_ date: Date) -> String {
         let epoch = Int64(floor(date.timeIntervalSince1970))
         let minuteBucket = epoch >= 0 ? (epoch / 60) : ((epoch - 59) / 60)
         let offsetSeconds: Int64 = offsetCache.withLock { cache in
-            if cache.minuteBucket == minuteBucket {
-                return cache.offsetSeconds
-            }
+            if cache.minuteBucket == minuteBucket { return cache.offsetSeconds }
             var raw = time_t(epoch)
             var local = tm()
             localtime_r(&raw, &local)
@@ -612,8 +525,7 @@ public struct LogEntry: Identifiable, Equatable, Sendable {
             cache.offsetSeconds = offset
             return offset
         }
-        let localTotal = epoch + offsetSeconds
-        var daySec = Int(localTotal % 86_400)
+        var daySec = Int((epoch + offsetSeconds) % 86_400)
         if daySec < 0 { daySec += 86_400 }
         let h = UInt8(daySec / 3600)
         let m = UInt8((daySec % 3600) / 60)

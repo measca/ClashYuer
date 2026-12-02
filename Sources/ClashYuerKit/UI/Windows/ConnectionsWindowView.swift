@@ -1,31 +1,29 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Connections Window with AppKit NSTableView Row Recycling (`[3.1]`, `[4.3]`)
+// MARK: - Connections Window with AppKit NSTableView Row Recycling
 
-private enum ConnectionStatusFilter: String, CaseIterable {
-    case active, ended
-}
+private enum ConnectionStatusFilter: String, CaseIterable { case active, ended }
 
 private enum ConnectionProtocolFilter: String, CaseIterable, Hashable {
     case all, tcp, udp, other
 
     func matches(_ network: String) -> Bool {
         let n = network.lowercased()
-        switch self {
-        case .all: return true
-        case .tcp: return n == "tcp"
-        case .udp: return n == "udp"
-        case .other: return n != "tcp" && n != "udp"
+        return switch self {
+        case .all: true
+        case .tcp: n == "tcp"
+        case .udp: n == "udp"
+        case .other: n != "tcp" && n != "udp"
         }
     }
 
-    func title(en: Bool) -> String {
+    func title(language: AppLanguage) -> String {
         switch self {
-        case .all: en ? "All Protocols" : "全部协议"
+        case .all: L10n.tr(language, "全部协议", "All Protocols")
         case .tcp: "TCP"
         case .udp: "UDP"
-        case .other: en ? "Other" : "其他"
+        case .other: L10n.tr(language, "其他", "Other")
         }
     }
 }
@@ -33,32 +31,27 @@ private enum ConnectionProtocolFilter: String, CaseIterable, Hashable {
 private enum ConnectionSortOrder: String, CaseIterable, Hashable {
     case original, startTime, duration, totalBytes
 
-    func title(en: Bool) -> String {
+    func title(language: AppLanguage) -> String {
         switch self {
-        case .original: en ? "Default" : "默认排序"
-        case .startTime: en ? "Start Time" : "开始时间"
-        case .duration: en ? "Duration" : "持续时长"
-        case .totalBytes: en ? "Total Traffic" : "总流量"
+        case .original: L10n.tr(language, "默认排序", "Default")
+        case .startTime: L10n.tr(language, "开始时间", "Start Time")
+        case .duration: L10n.tr(language, "持续时长", "Duration")
+        case .totalBytes: L10n.tr(language, "总流量", "Total Traffic")
         }
     }
 }
 
-private struct TrackedConnection: Identifiable, Equatable, Sendable {
+struct TrackedConnection: Identifiable, Equatable, Sendable {
     let item: ConnectionItem
     var endedAt: Date?
     var chainText: String { item.chainsText }
     var id: String { item.id }
-
-    init(item: ConnectionItem, endedAt: Date?) {
-        self.item = item
-        self.endedAt = endedAt
-    }
 }
 
-public struct ConnectionsWindowView: View {
+struct ConnectionsWindowView: View {
     private static let rowCellID = NSUserInterfaceItemIdentifier("ConnectionRowCell")
 
-    public let state: AppState
+    let state: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.featureWindowActions) private var windowActions
     @State private var uploadTotal: Int64 = 0
@@ -88,45 +81,25 @@ public struct ConnectionsWindowView: View {
     }
 
     private func liveRecord(for record: TrackedConnection) -> TrackedConnection {
-        if let active = activeByID[record.id] {
-            return TrackedConnection(item: active, endedAt: nil)
-        }
-        if let ended = closedHistory.first(where: { $0.id == record.id }) {
-            return ended
-        }
-        if record.endedAt == nil {
-            return TrackedConnection(item: record.item, endedAt: Date())
-        }
-        return record
+        if let active = activeByID[record.id] { return TrackedConnection(item: active, endedAt: nil) }
+        if let ended = closedHistory.first(where: { $0.id == record.id }) { return ended }
+        return record.endedAt == nil ? TrackedConnection(item: record.item, endedAt: Date()) : record
     }
 
-    public init(state: AppState) { self.state = state }
-
-    private var en: Bool { state.language == .english }
-
     private nonisolated static func filterAndSortRecords(
-        base: [TrackedConnection],
-        protocolFilter: ConnectionProtocolFilter,
-        rawQuery: String,
-        sortOrder: ConnectionSortOrder,
-        descending: Bool,
-        now: Date
+        base: [TrackedConnection], protocolFilter: ConnectionProtocolFilter, rawQuery: String,
+        sortOrder: ConnectionSortOrder, descending: Bool, now: Date
     ) -> [TrackedConnection] {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        var filtered: [TrackedConnection]
-        if protocolFilter == .all && q.isEmpty {
-            filtered = base
-        } else {
-            filtered = base.filter { rec in
-                guard protocolFilter.matches(rec.item.network) else { return false }
-                guard !q.isEmpty else { return true }
-                return rec.item.matchesQuery(q)
+        var filtered =
+            (protocolFilter == .all && q.isEmpty)
+            ? base
+            : base.filter {
+                protocolFilter.matches($0.item.network) && (q.isEmpty || $0.item.matchesQuery(q))
             }
-        }
 
         switch sortOrder {
-        case .original:
-            break
+        case .original: break
         case .startTime:
             filtered.sort {
                 descending ? $0.item.startTime > $1.item.startTime : $0.item.startTime < $1.item.startTime
@@ -139,8 +112,12 @@ public struct ConnectionsWindowView: View {
             }
         case .totalBytes:
             filtered.sort { lhs, rhs in
-                let lt = lhs.item.uploadBytes + lhs.item.downloadBytes
-                let rt = rhs.item.uploadBytes + rhs.item.downloadBytes
+                let (lsum, lov) = max(0, lhs.item.uploadBytes).addingReportingOverflow(
+                    max(0, lhs.item.downloadBytes))
+                let (rsum, rov) = max(0, rhs.item.uploadBytes).addingReportingOverflow(
+                    max(0, rhs.item.downloadBytes))
+                let lt = lov ? Int64.max : lsum
+                let rt = rov ? Int64.max : rsum
                 return descending ? lt > rt : lt < rt
             }
         }
@@ -148,18 +125,13 @@ public struct ConnectionsWindowView: View {
     }
 
     private nonisolated static func hasSameRowStructure(
-        _ lhs: [TrackedConnection],
-        _ rhs: [TrackedConnection]
+        _ lhs: [TrackedConnection], _ rhs: [TrackedConnection]
     ) -> Bool {
         guard lhs.count == rhs.count else { return false }
         for idx in lhs.indices {
-            let a = lhs[idx]
-            let b = rhs[idx]
-            if a.id != b.id
-                || (a.endedAt == nil) != (b.endedAt == nil)
-                || a.chainText != b.chainText
-                || a.item.process != b.item.process
-                || a.item.processPath != b.item.processPath
+            let (a, b) = (lhs[idx], rhs[idx])
+            if a.id != b.id || (a.endedAt == nil) != (b.endedAt == nil) || a.chainText != b.chainText
+                || a.item.process != b.item.process || a.item.processPath != b.item.processPath
             {
                 return false
             }
@@ -167,82 +139,66 @@ public struct ConnectionsWindowView: View {
         return true
     }
 
-    /// Offloads large connection filtering/sorting off `@MainActor` (`[4.3]`), updating live byte/duration
-    /// cells in place via `durationTick` without `NSTableView.reloadData()` when row order is unchanged.
+    private func applyUpdatedRecords(_ updated: [TrackedConnection]) {
+        let structuralMatch = Self.hasSameRowStructure(visibleRecords, updated)
+        visibleRecords = updated
+        if structuralMatch { durationTick &+= 1 } else { listRevision &+= 1 }
+    }
+
     private func refreshVisibleRecords(now: Date = Date()) {
         filterGeneration &+= 1
         let gen = filterGeneration
         referenceNow = now
         let base: [TrackedConnection] =
-            switch statusFilter {
-            case .active:
-                activeOrdered.map { TrackedConnection(item: $0, endedAt: nil) }
-            case .ended:
-                closedHistory
-            }
-        let pFilter = protocolFilter
-        let query = debouncedSearch
-        let sOrder = sortOrder
-        let desc = descending
-
+            statusFilter == .active
+            ? activeOrdered.map { TrackedConnection(item: $0, endedAt: nil) }
+            : closedHistory
+        let (pFilter, query, sOrder, desc) = (protocolFilter, debouncedSearch, sortOrder, descending)
         if query.isEmpty && sOrder == .original && pFilter == .all {
-            let structuralMatch = Self.hasSameRowStructure(visibleRecords, base)
-            visibleRecords = base
-            if structuralMatch {
-                durationTick &+= 1
-            } else {
-                listRevision &+= 1
-            }
+            applyUpdatedRecords(base)
             return
         }
-
         Task.detached(priority: .userInitiated) {
             let computed = Self.filterAndSortRecords(
-                base: base,
-                protocolFilter: pFilter,
-                rawQuery: query,
-                sortOrder: sOrder,
-                descending: desc,
-                now: now)
+                base: base, protocolFilter: pFilter, rawQuery: query,
+                sortOrder: sOrder, descending: desc, now: now)
             await MainActor.run {
-                guard filterGeneration == gen else { return }
-                let structuralMatch = Self.hasSameRowStructure(visibleRecords, computed)
-                visibleRecords = computed
-                if structuralMatch {
-                    durationTick &+= 1
-                } else {
-                    listRevision &+= 1
-                }
+                if filterGeneration == gen { applyUpdatedRecords(computed) }
             }
         }
     }
 
-    public var body: some View {
-        let columns = WindowColumns.connections(language: state.language)
+    private func resetStoppedSessionState() {
+        uploadTotal = 0
+        downloadTotal = 0
+        activeOrdered = []
+        activeByID = [:]
+        if inspectedConnection?.endedAt == nil { inspectedConnection?.endedAt = Date() }
+        refreshVisibleRecords()
+    }
+
+    var body: some View {
+        let lang = state.language
         let records = visibleRecords
         VStack(spacing: 0) {
             FeatureHeader(
-                title: state.t("window.connections", fallback: en ? "Connections" : "连接"),
-                language: state.language,
-                spacing: 18
+                title: state.t("window.connections", fallback: state.tr("连接", "Connections")),
+                language: lang, spacing: 18
             ) {
                 HStack(spacing: 14) {
                     Label(L10n.formatBytes(uploadTotal), systemImage: "arrow.up")
-                        .help(en ? "Total Upload" : "总上传")
+                        .help(state.tr("总上传", "Total Upload"))
                     Label(L10n.formatBytes(downloadTotal), systemImage: "arrow.down")
-                        .help(en ? "Total Download" : "总下载")
+                        .help(state.tr("总下载", "Total Download"))
                 }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).monospacedDigit()
 
                 Button {
                     confirmingBulk = true
                 } label: {
                     Label(
                         statusFilter == .active
-                            ? (en ? "Close All" : "全部关闭")
-                            : (en ? "Clear History" : "清空历史"),
+                            ? state.tr("全部关闭", "Close All") : state.tr("清空历史", "Clear History"),
                         systemImage: statusFilter == .active ? "xmark.circle" : "trash")
                 }
                 .buttonStyle(WindowActionStyle(destructive: true))
@@ -254,58 +210,50 @@ public struct ConnectionsWindowView: View {
                     statusPill(.active, count: activeOrdered.count)
                     statusPill(.ended, count: closedHistory.count)
                 }
-                .padding(3)
-                .frame(height: 32)
+                .padding(3).frame(height: 32)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
 
                 WindowSelectionMenu(
                     selection: $protocolFilter,
-                    options: ConnectionProtocolFilter.allCases.map { ($0, $0.title(en: en)) },
-                    title: en ? "All Protocols" : "全部协议",
-                    width: 96,
-                    language: state.language)
+                    options: ConnectionProtocolFilter.allCases.map { ($0, $0.title(language: lang)) },
+                    title: state.tr("全部协议", "All Protocols"), width: 96, language: lang)
 
                 WindowSearchField(
                     search: $search,
-                    prompt: en ? "Search host, process, rule, or chain" : "搜索目标、进程、规则或链路",
-                    clearLabel: en ? "Clear" : "清除")
+                    prompt: state.tr("搜索目标、进程、规则或链路", "Search host, process, rule, or chain"),
+                    clearLabel: state.tr("清除", "Clear"))
 
                 WindowSelectionMenu(
                     selection: $sortOrder,
-                    options: ConnectionSortOrder.allCases.map { ($0, $0.title(en: en)) },
-                    title: en ? "Default" : "默认排序",
-                    width: 105,
-                    language: state.language)
+                    options: ConnectionSortOrder.allCases.map { ($0, $0.title(language: lang)) },
+                    title: state.tr("默认排序", "Default"), width: 105, language: lang)
 
                 WindowIconButton(
                     symbol: descending ? "arrow.down" : "arrow.up",
-                    title: en ? "Toggle Sort Direction" : "切换排序方向",
-                    size: 32,
-                    restingFill: 0.045
-                ) {
-                    descending.toggle()
-                }
+                    title: state.tr("切换排序方向", "Toggle Sort Direction"), size: 32, restingFill: 0.045
+                ) { descending.toggle() }
                 .disabled(sortOrder == .original)
             }
 
-            WindowColumnsHeader(layout: columns, background: Color.primary.opacity(0.015))
+            WindowColumnsHeader(
+                layout: WindowColumns.connections(language: lang),
+                background: Color.primary.opacity(0.015))
             Divider().opacity(0.6)
 
             if records.isEmpty {
                 WindowListEmpty(
                     title: statusFilter == .active
                         ? (state.coreState.isRunning
-                            ? (en ? "No Active Connections" : "暂无活动连接")
-                            : (en ? "Core Not Running" : "内核未运行"))
-                        : (en ? "No Ended Connections" : "暂无已结束连接"),
-                    detail: !search.isEmpty || protocolFilter != .all
-                        ? (en ? "Try clearing the search or protocol filter." : "尝试清除搜索或协议筛选条件。")
+                            ? state.tr("暂无活动连接", "No Active Connections")
+                            : state.tr("内核未运行", "Core Not Running"))
+                        : state.tr("暂无已结束连接", "No Ended Connections"),
+                    detail: hasActiveFilter
+                        ? state.tr("尝试清除搜索或协议筛选条件。", "Try clearing the search or protocol filter.")
                         : nil)
             } else {
-                let isEN = en
-                let isDark = colorScheme == .dark
-                let nowSnap = referenceNow
-                let cache = iconCache
+                let (isEN, isDark, nowSnap, cache) = (
+                    lang == .english, colorScheme == .dark, referenceNow, iconCache
+                )
                 RecycledTableView(
                     items: records,
                     reloadToken: listRevision &+ (isEN ? 1_000_000 : 0) &+ (isDark ? 2_000_000 : 0),
@@ -314,37 +262,30 @@ public struct ConnectionsWindowView: View {
                     makeCell: { _ in ConnectionCellView() },
                     configureCell: { view, rec, _ in
                         (view as? ConnectionCellView)?.configure(
-                            record: rec,
-                            iconCache: cache,
-                            now: nowSnap,
-                            en: isEN,
+                            record: rec, iconCache: cache, now: nowSnap, language: lang,
                             onAction: { handleRowAction(rec) })
                     },
                     contextMenu: { rec, _ in
                         let menu = NSMenu()
                         menu.addItem(
-                            ContextMenuBuilder.item(isEN ? "Inspect Details" : "查看详情") {
+                            ContextMenuBuilder.item(L10n.tr(lang, "查看详情", "Inspect Details")) {
                                 inspectedConnection = rec
                             })
                         let dest = rec.item.displayDestination
                         menu.addItem(
-                            ContextMenuBuilder.item(isEN ? "Copy Target" : "复制目标") {
+                            ContextMenuBuilder.item(L10n.tr(lang, "复制目标", "Copy Target")) {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(dest, forType: .string)
                             })
                         menu.addItem(
                             ContextMenuBuilder.item(
                                 rec.endedAt == nil
-                                    ? (isEN ? "Close Connection" : "关闭连接")
-                                    : (isEN ? "Remove Record" : "移除记录")
-                            ) {
-                                handleRowAction(rec)
-                            })
+                                    ? L10n.tr(lang, "关闭连接", "Close Connection")
+                                    : L10n.tr(lang, "移除记录", "Remove Record")
+                            ) { handleRowAction(rec) })
                         return menu
                     },
-                    onRowClick: { rec, _ in
-                        inspectedConnection = rec
-                    },
+                    onRowClick: { rec, _ in inspectedConnection = rec },
                     visibleTickToken: durationTick,
                     updateVisibleCellOnTick: { view, rec, _ in
                         (view as? ConnectionCellView)?.updateLiveMetrics(record: rec, now: nowSnap)
@@ -358,56 +299,27 @@ public struct ConnectionsWindowView: View {
                 if records.count == total {
                     Text(
                         statusFilter == .active
-                            ? (en ? "\(total) active connections" : "共 \(total) 个活动连接")
-                            : (en ? "\(total) ended connections" : "共 \(total) 条历史连接"))
+                            ? state.tr("共 \(total) 个活动连接", "\(total) active connections")
+                            : state.tr("共 \(total) 条历史连接", "\(total) ended connections"))
                 } else {
                     Text(
-                        en
-                            ? "Showing \(records.count) of \(total) connections"
-                            : "显示 \(records.count) / \(total) 条连接")
+                        state.tr(
+                            "显示 \(records.count) / \(total) 条连接",
+                            "Showing \(records.count) of \(total) connections"))
                 }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .confirmationDialog(
-            statusFilter == .active
-                ? (hasActiveFilter
-                    ? (en
-                        ? "Close all \(activeOrdered.count) active connections (including filtered-out ones)?"
-                        : "确认关闭全部 \(activeOrdered.count) 个活动连接（包括未筛选显示的连接）？")
-                    : (en ? "Close all active connections?" : "确认关闭全部活动连接？"))
-                : (en ? "Clear ended connection history?" : "确认清空已结束连接记录？"),
-            isPresented: $confirmingBulk
-        ) {
+        .confirmationDialog(bulkConfirmationTitle, isPresented: $confirmingBulk) {
             Button(
-                statusFilter == .active ? (en ? "Close All" : "全部关闭") : (en ? "Clear" : "清空"),
-                role: .destructive
-            ) {
-                if statusFilter == .active {
-                    Task {
-                        if let session = await state.currentSession() {
-                            do {
-                                try await session.closeAllConnections()
-                            } catch {
-                                state.reportError(error)
-                            }
-                        }
-                    }
-                } else {
-                    closedHistory.removeAll()
-                    refreshVisibleRecords()
-                }
-            }
-            Button(en ? "Cancel" : "取消", role: .cancel) {}
+                statusFilter == .active ? state.tr("全部关闭", "Close All") : state.tr("清空", "Clear"),
+                role: .destructive, action: performBulkAction)
+            Button(state.tr("取消", "Cancel"), role: .cancel) {}
         }
         .sheet(item: $inspectedConnection) { record in
-            ConnectionDetailSheet(
-                record: liveRecord(for: record),
-                iconCache: iconCache,
-                language: state.language
-            ) { text in
+            ConnectionDetailSheet(record: liveRecord(for: record), iconCache: iconCache, language: lang) {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
+                NSPasteboard.general.setString($0, forType: .string)
             }
         }
         .onDisappear {
@@ -436,86 +348,95 @@ public struct ConnectionsWindowView: View {
                 refreshVisibleRecords()
             }
         }
-        .task(id: state.coreState.sessionIdentity) {
-            let runningSubID = state.coreState.runningInfo?.subscriptionID
-            if let runningSubID, let prevSubID = lastSubscriptionID, prevSubID != runningSubID {
-                closedHistory.removeAll()
-                refreshVisibleRecords()
-            }
-            if let runningSubID {
-                lastSubscriptionID = runningSubID
-            }
-            guard await state.currentSession() != nil else {
-                uploadTotal = 0
-                downloadTotal = 0
-                activeOrdered = []
-                activeByID = [:]
-                if inspectedConnection?.endedAt == nil {
-                    inspectedConnection?.endedAt = Date()
+        .task(id: state.coreState.sessionIdentity) { await runConnectionsStreamLoop() }
+    }
+
+    private var bulkConfirmationTitle: String {
+        guard statusFilter == .active else {
+            return state.tr("确认清空已结束连接记录？", "Clear ended connection history?")
+        }
+        return hasActiveFilter
+            ? state.tr(
+                "确认关闭全部 \(activeOrdered.count) 个活动连接（包括未筛选显示的连接）？",
+                "Close all \(activeOrdered.count) active connections (including filtered-out ones)?")
+            : state.tr("确认关闭全部活动连接？", "Close all active connections?")
+    }
+
+    private func performBulkAction() {
+        if statusFilter == .active {
+            Task {
+                if let session = await state.currentSession() {
+                    do { try await session.closeAllConnections() } catch { state.reportError(error) }
                 }
-                refreshVisibleRecords()
+            }
+        } else {
+            closedHistory.removeAll()
+            refreshVisibleRecords()
+        }
+    }
+
+    private func runConnectionsStreamLoop() async {
+        let runningSubID = state.coreState.runningInfo?.subscriptionID
+        if let runningSubID, let prevSubID = lastSubscriptionID, prevSubID != runningSubID {
+            activeOrdered = []
+            activeByID = [:]
+            closedHistory.removeAll()
+            refreshVisibleRecords()
+        }
+        if let runningSubID { lastSubscriptionID = runningSubID }
+        guard await state.currentSession() != nil else {
+            resetStoppedSessionState()
+            return
+        }
+        var consecutiveErrors = 0
+        while !Task.isCancelled {
+            guard let session = await state.currentSession() else {
+                resetStoppedSessionState()
                 return
             }
-            var consecutiveErrors = 0
-            while !Task.isCancelled {
-                guard let session = await state.currentSession() else {
-                    uploadTotal = 0
-                    downloadTotal = 0
-                    activeOrdered = []
-                    activeByID = [:]
-                    if inspectedConnection?.endedAt == nil {
-                        inspectedConnection?.endedAt = Date()
+            do {
+                for try await snap in session.streamConnections() {
+                    if Task.isCancelled { break }
+                    consecutiveErrors = 0
+                    let now = Date()
+                    var nextActive = Dictionary(
+                        uniqueKeysWithValues: snap.connections.map { ($0.id, $0) })
+                    nextActive.reserveCapacity(snap.connections.count)
+                    let newlyClosed = activeByID.values
+                        .filter { nextActive[$0.id] == nil }
+                        .map { TrackedConnection(item: $0, endedAt: now) }
+                    if !newlyClosed.isEmpty {
+                        if let inspectedID = inspectedConnection?.id,
+                            let closedMatch = newlyClosed.first(where: { $0.id == inspectedID })
+                        {
+                            inspectedConnection = closedMatch
+                        }
+                        closedHistory.insert(contentsOf: newlyClosed, at: 0)
+                        if closedHistory.count > 300 {
+                            closedHistory.removeLast(closedHistory.count - 300)
+                        }
                     }
-                    refreshVisibleRecords()
-                    return
+                    uploadTotal = snap.uploadTotal
+                    downloadTotal = snap.downloadTotal
+                    activeOrdered = snap.connections
+                    activeByID = nextActive
+                    if statusFilter == .active || !newlyClosed.isEmpty {
+                        if windowActions?.isWindowVisible == false {
+                            pendingRefreshWhileOccluded = true
+                        } else {
+                            pendingRefreshWhileOccluded = false
+                            refreshVisibleRecords(now: now)
+                        }
+                    }
                 }
-                do {
-                    for try await snap in session.streamConnections() {
-                        if Task.isCancelled { break }
-                        consecutiveErrors = 0
-                        let now = Date()
-                        var nextActive: [String: ConnectionItem] = [:]
-                        nextActive.reserveCapacity(snap.connections.count)
-                        for conn in snap.connections {
-                            nextActive[conn.id] = conn
-                        }
-                        let newlyClosed = activeByID.values
-                            .filter { nextActive[$0.id] == nil }
-                            .map { TrackedConnection(item: $0, endedAt: now) }
-                        if !newlyClosed.isEmpty {
-                            if let inspectedID = inspectedConnection?.id,
-                                let closedMatch = newlyClosed.first(where: { $0.id == inspectedID })
-                            {
-                                inspectedConnection = closedMatch
-                            }
-                            closedHistory.insert(contentsOf: newlyClosed, at: 0)
-                            if closedHistory.count > 300 {
-                                closedHistory.removeLast(closedHistory.count - 300)
-                            }
-                        }
-                        uploadTotal = snap.uploadTotal
-                        downloadTotal = snap.downloadTotal
-                        activeOrdered = snap.connections
-                        activeByID = nextActive
-                        if statusFilter == .active || !newlyClosed.isEmpty {
-                            if windowActions?.isWindowVisible == false {
-                                pendingRefreshWhileOccluded = true
-                            } else {
-                                pendingRefreshWhileOccluded = false
-                                refreshVisibleRecords(now: now)
-                            }
-                        }
-                    }
-                } catch {
-                    if let status = (error as? AppError)?.httpStatusCode, status == 401 || status == 403 {
-                        break
-                    }
-                    consecutiveErrors += 1
+            } catch {
+                if let status = (error as? AppError)?.httpStatusCode, status == 401 || status == 403 {
+                    break
                 }
-                if Task.isCancelled || !state.coreState.isRunning { break }
-                let backoffSeconds = min(15, 1 << min(max(0, consecutiveErrors - 1), 4))
-                try? await Task.sleep(for: .seconds(backoffSeconds))
+                consecutiveErrors += 1
             }
+            if Task.isCancelled || !state.coreState.isRunning { break }
+            try? await Task.sleep(for: .seconds(min(15, 1 << min(max(0, consecutiveErrors - 1), 4))))
         }
     }
 
@@ -527,11 +448,7 @@ public struct ConnectionsWindowView: View {
             let connID = rec.item.id
             Task {
                 if let session = await state.currentSession() {
-                    do {
-                        try await session.closeConnection(id: connID)
-                    } catch {
-                        state.reportError(error)
-                    }
+                    do { try await session.closeConnection(id: connID) } catch { state.reportError(error) }
                 }
             }
         }
@@ -539,7 +456,7 @@ public struct ConnectionsWindowView: View {
 
     private func statusPill(_ status: ConnectionStatusFilter, count: Int) -> some View {
         let selected = statusFilter == status
-        let label = status == .active ? (en ? "Active" : "活动中") : (en ? "Ended" : "已结束")
+        let label = status == .active ? state.tr("活动中", "Active") : state.tr("已结束", "Ended")
         return Button {
             statusFilter = status
         } label: {
@@ -560,269 +477,11 @@ public struct ConnectionsWindowView: View {
                     }
                 }
                 .shadow(
-                    color: .black.opacity(selected ? (colorScheme == .dark ? 0.18 : 0.06) : 0), radius: 1,
-                    y: 1)
+                    color: .black.opacity(selected ? (colorScheme == .dark ? 0.18 : 0.06) : 0),
+                    radius: 1, y: 1)
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-    }
-}
-
-// MARK: - Window-Scoped Process Icon Resolver & Thumbnail Cache
-
-enum ConnectionProcessVisual {
-    case appIcon(NSImage)
-    case symbol(String)
-}
-
-/// Window-owned process icon resolver and downsampled thumbnail cache.
-/// Held exclusively by `ConnectionsWindowView` (never a global singleton) so closing the window
-/// immediately frees all cached `NSImage` bitmaps back to the system.
-@MainActor
-final class ConnectionProcessIconCache {
-    static let maxCachedEntries = 128
-    static let maxCachedBundles = 64
-
-    private nonisolated static let knownCLITools: Set<String> = [
-        "curl", "wget", "git", "git-remote-http", "git-remote-https", "ssh", "scp", "sftp", "rsync",
-        "node", "bun", "deno", "python", "python3", "pip", "pip3", "uv", "ruby", "go", "cargo",
-        "rustc", "swift", "swift-package", "xcodebuild", "xcrun", "npm", "pnpm", "yarn", "brew",
-        "docker", "kubectl", "helm", "terraform", "gh", "zsh", "bash", "fish", "sh", "tmux",
-        "nvim", "vim", "claude", "codex", "gemini", "aria2c", "ffmpeg", "ffprobe", "yt-dlp",
-    ]
-
-    private var visualByKey: [String: ConnectionProcessVisual] = [:]
-    private var bundleIconByPath: [String: NSImage] = [:]
-    private var symbolImageByKey: [String: NSImage] = [:]
-    private var runningAppBundlesByName: [String: String] = [:]
-    private var lastRunningAppsScanAt: ContinuousClock.Instant?
-
-    var cachedEntryCount: Int {
-        visualByKey.count + bundleIconByPath.count + symbolImageByKey.count + runningAppBundlesByName.count
-    }
-
-    init() {}
-
-    func removeAll() {
-        visualByKey.removeAll(keepingCapacity: false)
-        bundleIconByPath.removeAll(keepingCapacity: false)
-        symbolImageByKey.removeAll(keepingCapacity: false)
-        runningAppBundlesByName.removeAll(keepingCapacity: false)
-        lastRunningAppsScanAt = nil
-    }
-
-    func resolve(for item: ConnectionItem) -> ConnectionProcessVisual {
-        resolve(process: item.process, processPath: item.processPath)
-    }
-
-    func resolve(process: String, processPath: String) -> ConnectionProcessVisual {
-        if process.isEmpty && processPath.isEmpty {
-            return .symbol("globe")
-        }
-        let key = !processPath.isEmpty ? "p:\(processPath)" : "n:\(process)"
-        if let hit = visualByKey[key] {
-            return hit
-        }
-        if visualByKey.count >= Self.maxCachedEntries {
-            visualByKey.removeAll(keepingCapacity: true)
-        }
-
-        let candidateBundlePath =
-            Self.enclosingAppBundlePath(for: processPath)
-            ?? (processPath.isEmpty ? lookupRunningAppBundlePath(forProcessName: process) : nil)
-
-        if let bundlePath = candidateBundlePath, let icon = loadBundleThumbnail(at: bundlePath) {
-            let visual = ConnectionProcessVisual.appIcon(icon)
-            visualByKey[key] = visual
-            return visual
-        }
-
-        let visual = ConnectionProcessVisual.symbol(
-            Self.fallbackSymbol(process: process, processPath: processPath))
-        visualByKey[key] = visual
-        return visual
-    }
-
-    func symbolImage(named name: String, pointSize: CGFloat = 12) -> NSImage? {
-        let key = "\(name):\(Int(pointSize))"
-        if let cached = symbolImageByKey[key] {
-            return cached
-        }
-        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
-        guard
-            let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(config)
-        else {
-            return nil
-        }
-        img.isTemplate = true
-        symbolImageByKey[key] = img
-        return img
-    }
-
-    func loadBundleThumbnail(at bundlePath: String) -> NSImage? {
-        if let cached = bundleIconByPath[bundlePath] {
-            return cached
-        }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: bundlePath, isDirectory: &isDir), isDir.boolValue else {
-            return nil
-        }
-        let raw = NSWorkspace.shared.icon(forFile: bundlePath)
-        guard let thumb = Self.makeThumbnail(from: raw, pointSize: 32, scale: 2) else {
-            return nil
-        }
-        if bundleIconByPath.count >= Self.maxCachedBundles {
-            bundleIconByPath.removeAll(keepingCapacity: true)
-        }
-        bundleIconByPath[bundlePath] = thumb
-        return thumb
-    }
-
-    private func lookupRunningAppBundlePath(forProcessName process: String) -> String? {
-        let now = ContinuousClock.now
-        if lastRunningAppsScanAt == nil || lastRunningAppsScanAt!.duration(to: now) >= .seconds(5) {
-            lastRunningAppsScanAt = now
-            runningAppBundlesByName.removeAll(keepingCapacity: true)
-            for app in NSWorkspace.shared.runningApplications {
-                guard let bundleURL = app.bundleURL,
-                    let bundlePath = Self.enclosingAppBundlePath(for: bundleURL.path)
-                else { continue }
-                let stem = bundleURL.deletingPathExtension().lastPathComponent.lowercased()
-                if !stem.isEmpty, runningAppBundlesByName[stem] == nil {
-                    runningAppBundlesByName[stem] = bundlePath
-                }
-                if let execName = app.executableURL?.lastPathComponent.lowercased(), !execName.isEmpty,
-                    runningAppBundlesByName[execName] == nil
-                {
-                    runningAppBundlesByName[execName] = bundlePath
-                }
-                if let locName = app.localizedName?.lowercased(), !locName.isEmpty,
-                    runningAppBundlesByName[locName] == nil
-                {
-                    runningAppBundlesByName[locName] = bundlePath
-                }
-            }
-        }
-        let lowered = process.lowercased()
-        if let direct = runningAppBundlesByName[lowered] {
-            return direct
-        }
-        if let helperRange = lowered.range(of: " helper") {
-            let base = String(lowered[..<helperRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-            if !base.isEmpty, let match = runningAppBundlesByName[base] {
-                return match
-            }
-        }
-        return nil
-    }
-
-    /// Extracts the outermost `.app` bundle path from an executable path so nested Helper `.app`s
-    /// (e.g. `.../Google Chrome.app/Contents/Frameworks/.../Google Chrome Helper.app/...`) resolve
-    /// to the host application's icon.
-    nonisolated static func enclosingAppBundlePath(for processPath: String) -> String? {
-        guard processPath.hasPrefix("/"), !processPath.utf8.contains(0) else { return nil }
-        var searchStart = processPath.index(after: processPath.startIndex)
-        while searchStart < processPath.endIndex {
-            let segEnd = processPath[searchStart...].firstIndex(of: "/") ?? processPath.endIndex
-            let segment = processPath[searchStart..<segEnd]
-            if segment.count > 4,
-                segment.range(of: ".app", options: [.caseInsensitive, .anchored, .backwards]) != nil
-            {
-                return String(processPath[..<segEnd])
-            }
-            guard segEnd < processPath.endIndex else { break }
-            searchStart = processPath.index(after: segEnd)
-        }
-        return nil
-    }
-
-    nonisolated static func fallbackSymbol(process: String, processPath: String) -> String {
-        let fallbackName = processPath.split(separator: "/").last.map(String.init) ?? ""
-        let name = (!process.isEmpty ? process : fallbackName).lowercased()
-        let path = processPath.lowercased()
-        if name.isEmpty && path.isEmpty {
-            return "globe"
-        }
-        if name == "cloudd" || name == "bird" || name.contains("icloud") {
-            return "icloud"
-        }
-        if name == "mdnsresponder" || name == "mdnsresponderhelper" || name == "configd"
-            || name == "nehelper" || name == "nesessionmanager" || name == "symptomsd"
-            || name == "networkserviceproxy"
-        {
-            return "network"
-        }
-        if name == "trustd" || name == "ocspd" || name == "securityd" || name == "transparencyd" {
-            return "checkmark.shield"
-        }
-        if name == "apsd" {
-            return "bell"
-        }
-        if name.contains("webkit.networking") || name.contains("webkit.webcontent") || name.contains("safari")
-        {
-            return "globe"
-        }
-        if knownCLITools.contains(name)
-            || path.hasPrefix("/usr/bin/")
-            || path.hasPrefix("/bin/")
-            || path.hasPrefix("/opt/homebrew/")
-            || path.hasPrefix("/usr/local/")
-            || path.contains("/.cargo/")
-            || path.contains("/.nvm/")
-            || path.contains("/.pyenv/")
-            || path.contains("/cellar/")
-        {
-            return "terminal"
-        }
-        if path.hasPrefix("/system/")
-            || path.hasPrefix("/usr/libexec/")
-            || path.hasPrefix("/usr/sbin/")
-            || path.hasPrefix("/library/apple/")
-            || name.hasPrefix("com.apple.")
-        {
-            return "gearshape"
-        }
-        return "app.dashed"
-    }
-
-    static func makeThumbnail(from source: NSImage, pointSize: CGFloat = 32, scale: CGFloat = 2) -> NSImage? {
-        let pixelSize = max(16, Int((pointSize * scale).rounded()))
-        guard
-            let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: pixelSize,
-                pixelsHigh: pixelSize,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0),
-            let ctx = NSGraphicsContext(bitmapImageRep: rep)
-        else {
-            return nil
-        }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        ctx.imageInterpolation = .high
-        let canvas = NSRect(x: 0, y: 0, width: CGFloat(pixelSize), height: CGFloat(pixelSize))
-        NSColor.clear.set()
-        canvas.fill(using: .copy)
-        source.draw(
-            in: canvas,
-            from: .zero,
-            operation: .sourceOver,
-            fraction: 1.0,
-            respectFlipped: true,
-            hints: [.interpolation: NSImageInterpolation.high]
-        )
-        NSGraphicsContext.restoreGraphicsState()
-        rep.size = NSSize(width: pointSize, height: pointSize)
-        let thumbnail = NSImage(size: NSSize(width: pointSize, height: pointSize))
-        thumbnail.addRepresentation(rep)
-        return thumbnail
     }
 }
 
@@ -845,29 +504,20 @@ private final class ConnectionCellView: NSTableCellView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        setup()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func setup() {
         iconBadgeView.boxType = .custom
         iconBadgeView.borderWidth = 0
         iconBadgeView.cornerRadius = 6
         iconBadgeView.isHidden = true
-
         iconImageView.imageAlignment = .alignCenter
         iconImageView.isEditable = false
 
         targetLabel.font = .systemFont(ofSize: 12, weight: .medium)
         targetLabel.textColor = .labelColor
         targetLabel.lineBreakMode = .byTruncatingMiddle
-
-        subtitleLabel.font = .systemFont(ofSize: 10, weight: .regular)
+        subtitleLabel.font = .systemFont(ofSize: 10)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
-
-        chainLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        chainLabel.font = .systemFont(ofSize: 11)
         chainLabel.textColor = .secondaryLabelColor
         chainLabel.lineBreakMode = .byTruncatingMiddle
 
@@ -884,7 +534,6 @@ private final class ConnectionCellView: NSTableCellView {
         actionButton.contentTintColor = .secondaryLabelColor
         actionButton.target = self
         actionButton.action = #selector(handleActionClick)
-
         divider.boxType = .custom
         divider.borderWidth = 0
         updateAppearanceColors()
@@ -892,18 +541,16 @@ private final class ConnectionCellView: NSTableCellView {
         for v in [
             iconBadgeView, iconImageView, targetLabel, subtitleLabel, chainLabel, uploadLabel, downloadLabel,
             durationLabel, actionButton, divider,
-        ] {
-            addSubview(v)
-        }
+        ] { addSubview(v) }
     }
+
+    required init?(coder: NSCoder) { fatalError() }
 
     private func updateAppearanceColors() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         divider.fillColor = NSColor.labelColor.withAlphaComponent(0.06)
         iconBadgeView.fillColor =
-            isDark
-            ? NSColor.white.withAlphaComponent(0.08)
-            : NSColor.black.withAlphaComponent(0.05)
+            isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -911,9 +558,7 @@ private final class ConnectionCellView: NSTableCellView {
         updateAppearanceColors()
     }
 
-    @objc private func handleActionClick() {
-        onAction?()
-    }
+    @objc private func handleActionClick() { onAction?() }
 
     override func prepareForReuse() {
         super.prepareForReuse()
@@ -923,44 +568,24 @@ private final class ConnectionCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let h = bounds.height
-        let inset = WindowListLayout.tableInset
-        let gap: CGFloat = 16
-
-        let btnW: CGFloat = 26
-        let durW: CGFloat = 64
-        let dlW: CGFloat = 96
-        let ulW: CGFloat = 96
-        let routeW: CGFloat = 130
-
-        var rightX = bounds.width - inset - btnW
+        let (h, inset, gap) = (bounds.height, WindowListLayout.tableInset, CGFloat(16))
+        var rightX = bounds.width - inset - 26
         actionButton.frame = NSRect(x: rightX, y: floor((h - 24) * 0.5), width: 24, height: 24)
-        rightX -= gap + durW
-        durationLabel.frame = NSRect(x: rightX, y: floor((h - 16) * 0.5), width: durW, height: 16)
-        rightX -= gap + dlW
-        downloadLabel.frame = NSRect(x: rightX, y: floor((h - 16) * 0.5), width: dlW, height: 16)
-        rightX -= gap + ulW
-        uploadLabel.frame = NSRect(x: rightX, y: floor((h - 16) * 0.5), width: ulW, height: 16)
-        rightX -= gap + routeW
-        chainLabel.frame = NSRect(x: rightX, y: floor((h - 16) * 0.5), width: routeW, height: 16)
-
-        let iconSlot: CGFloat = 30
-        let badgeSize: CGFloat = 24
-        let iconGap: CGFloat = 10
-        let badgeFrame = NSRect(
-            x: inset + floor((iconSlot - badgeSize) * 0.5),
-            y: floor((h - badgeSize) * 0.5),
-            width: badgeSize,
-            height: badgeSize)
-        iconBadgeView.frame = badgeFrame
-        if isShowingSymbolFallback {
-            iconImageView.frame = badgeFrame
-        } else {
-            iconImageView.frame = NSRect(
-                x: inset, y: floor((h - iconSlot) * 0.5), width: iconSlot, height: iconSlot)
+        for (lbl, width) in [
+            (durationLabel, CGFloat(64)), (downloadLabel, CGFloat(96)),
+            (uploadLabel, CGFloat(96)), (chainLabel, CGFloat(130)),
+        ] {
+            rightX -= gap + width
+            lbl.frame = NSRect(x: rightX, y: floor((h - 16) * 0.5), width: width, height: 16)
         }
 
-        let textX = inset + iconSlot + iconGap
+        let badgeFrame = NSRect(x: inset + 3, y: floor((h - 24) * 0.5), width: 24, height: 24)
+        iconBadgeView.frame = badgeFrame
+        iconImageView.frame =
+            isShowingSymbolFallback
+            ? badgeFrame : NSRect(x: inset, y: floor((h - 30) * 0.5), width: 30, height: 30)
+
+        let textX = inset + 40
         let targetW = max(40, rightX - gap - textX)
         targetLabel.frame = NSRect(x: textX, y: h - 24, width: targetW, height: 16)
         subtitleLabel.frame = NSRect(x: textX, y: 8, width: targetW, height: 14)
@@ -974,11 +599,8 @@ private final class ConnectionCellView: NSTableCellView {
     }
 
     func configure(
-        record: TrackedConnection,
-        iconCache: ConnectionProcessIconCache,
-        now: Date,
-        en: Bool,
-        onAction: @escaping () -> Void
+        record: TrackedConnection, iconCache: ConnectionProcessIconCache, now: Date,
+        language: AppLanguage, onAction: @escaping () -> Void
     ) {
         self.onAction = onAction
         let conn = record.item
@@ -1007,8 +629,7 @@ private final class ConnectionCellView: NSTableCellView {
         targetLabel.stringValue = conn.displayDestination
         var subParts: [String] = []
         if !conn.network.isEmpty { subParts.append(conn.network.uppercased()) }
-        let procName = conn.displayProcess
-        if !procName.isEmpty { subParts.append(procName) }
+        if !conn.displayProcess.isEmpty { subParts.append(conn.displayProcess) }
         if !conn.rule.isEmpty {
             subParts.append(conn.rulePayload.isEmpty ? conn.rule : "\(conn.rule)(\(conn.rulePayload))")
         }
@@ -1017,10 +638,10 @@ private final class ConnectionCellView: NSTableCellView {
         updateLiveMetrics(record: record, now: now)
 
         let symbol = record.endedAt != nil ? "trash" : "xmark"
-        actionButton.image = NSImage(
-            systemSymbolName: symbol, accessibilityDescription: nil)?
+        actionButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
-        actionButton.toolTip = record.endedAt != nil ? (en ? "Remove" : "移除") : (en ? "Close" : "关闭")
+        actionButton.toolTip =
+            record.endedAt != nil ? L10n.tr(language, "移除", "Remove") : L10n.tr(language, "关闭", "Close")
     }
 
     func updateLiveMetrics(record: TrackedConnection, now: Date) {
@@ -1028,182 +649,5 @@ private final class ConnectionCellView: NSTableCellView {
         downloadLabel.stringValue = L10n.formatBytes(record.item.downloadBytes)
         let secs = max(0, Int((record.endedAt ?? now).timeIntervalSince(record.item.startTime)))
         durationLabel.stringValue = Self.formatDuration(secs)
-    }
-}
-
-// MARK: - Connection Detail Sheet
-
-@MainActor
-private struct ConnectionProcessIconBadge: View {
-    let item: ConnectionItem
-    let iconCache: ConnectionProcessIconCache
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Group {
-            switch iconCache.resolve(for: item) {
-            case .appIcon(let image):
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 32, height: 32)
-            case .symbol(let symbolName):
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
-                    .frame(width: 26, height: 26)
-                    .overlay {
-                        Image(systemName: symbolName)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(width: 32, height: 32)
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-@MainActor
-private struct ConnectionDetailSheet: View {
-    let record: TrackedConnection
-    let iconCache: ConnectionProcessIconCache
-    let language: AppLanguage
-    let onCopy: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var copyFeedback = TransientKeyedFeedback<String>()
-
-    private var en: Bool { language == .english }
-
-    private func triggerCopy(_ text: String, field: String) {
-        onCopy(text)
-        copyFeedback.trigger(field)
-    }
-
-    var body: some View {
-        let conn = record.item
-        let procName = conn.displayProcess
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                ConnectionProcessIconBadge(item: conn, iconCache: iconCache)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(en ? "Connection Details" : "连接详情")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(conn.displayDestination)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Button(en ? "Done" : "完成") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(20)
-
-            Divider().opacity(0.5)
-
-            Form {
-                Section(en ? "Overview" : "概览") {
-                    detailField(en ? "ID" : "连接 ID", conn.id)
-                    detailField(
-                        en ? "State" : "状态",
-                        record.endedAt == nil ? (en ? "Active" : "活动中") : (en ? "Ended" : "已结束"))
-                    detailField(en ? "Started" : "开始时间", conn.startTime.formatted())
-                    if let ended = record.endedAt {
-                        detailField(en ? "Ended" : "结束时间", ended.formatted())
-                    }
-                    detailField(
-                        en ? "Protocol" : "协议",
-                        [conn.type, conn.network.uppercased()].filter { !$0.isEmpty }.joined(separator: " · ")
-                    )
-                    detailField(en ? "Upload" : "上传", L10n.formatBytes(conn.uploadBytes))
-                    detailField(en ? "Download" : "下载", L10n.formatBytes(conn.downloadBytes))
-                }
-
-                Section(en ? "Routing" : "路由") {
-                    detailField(
-                        en ? "Rule" : "规则",
-                        conn.rule,
-                        ruleSnippet: conn.rulePayload.isEmpty ? nil : "\(conn.rule),\(conn.rulePayload),PROXY"
-                    )
-                    if !conn.rulePayload.isEmpty {
-                        detailField(en ? "Payload" : "匹配值", conn.rulePayload)
-                    }
-                    detailField(en ? "Chain" : "链路", record.chainText)
-                }
-
-                Section(en ? "Endpoints" : "端点") {
-                    detailField(
-                        en ? "Host" : "主机",
-                        conn.host,
-                        ruleSnippet: conn.host.isEmpty ? nil : "DOMAIN,\(conn.host),PROXY")
-                    let ipRule: String? = {
-                        guard !conn.destinationIP.isEmpty else { return nil }
-                        if conn.destinationIP.contains(":") {
-                            return "IP-CIDR6,\(conn.destinationIP)/128,PROXY"
-                        }
-                        return "IP-CIDR,\(conn.destinationIP)/32,PROXY"
-                    }()
-                    detailField(
-                        en ? "Dest IP" : "目标 IP",
-                        conn.destinationIP,
-                        ruleSnippet: ipRule)
-                    detailField(en ? "Dest Port" : "目标端口", conn.destinationPort)
-                    detailField(en ? "Source IP" : "来源 IP", conn.sourceIP)
-                    detailField(en ? "Source Port" : "来源端口", conn.sourcePort)
-                }
-
-                Section(en ? "Process" : "进程") {
-                    detailField(
-                        en ? "Process" : "进程名",
-                        procName,
-                        ruleSnippet: procName.isEmpty ? nil : "PROCESS-NAME,\(procName),PROXY")
-                    detailField(
-                        en ? "Path" : "进程路径",
-                        conn.processPath,
-                        ruleSnippet: conn.processPath.isEmpty ? nil : "PROCESS-PATH,\(conn.processPath),PROXY"
-                    )
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-        }
-        .frame(
-            width: NativeSheetGeometry.connectionDetail.width,
-            height: NativeSheetGeometry.connectionDetail.height
-        )
-        .background(Color(nsColor: .textBackgroundColor))
-        .onDisappear {
-            copyFeedback.cancelAll()
-        }
-    }
-
-    private func detailField(_ title: String, _ value: String, ruleSnippet: String? = nil) -> some View {
-        let isCopied = copyFeedback.isActive(title)
-        return HStack(alignment: .top, spacing: 14) {
-            Text(title).frame(width: 82, alignment: .leading)
-            Text(value.isEmpty ? "—" : value)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            AnchoredMenu {
-                var items: [NativeMenuEntry] = [
-                    .action(en ? "Copy Value" : "复制内容", enabled: !value.isEmpty) {
-                        triggerCopy(value, field: title)
-                    }
-                ]
-                if let ruleSnippet {
-                    items.append(
-                        .action(en ? "Copy as Rule" : "复制为规则") { triggerCopy(ruleSnippet, field: title) })
-                }
-                return items
-            } label: {
-                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(WindowActionStyle(confirmed: isCopied, minWidth: 26, height: 22, inset: 0))
-            .disabled(value.isEmpty)
-        }
-        .font(.system(size: 12))
     }
 }

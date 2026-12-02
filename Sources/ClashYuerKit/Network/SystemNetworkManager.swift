@@ -7,7 +7,7 @@ import Foundation
 /// Crucially keeps a lightweight XPC lease open whenever System Proxy (Manual or in-process PAC),
 /// Auto-DNS, TUN, or a registered TUN core is active so `ClashYuerHelper` immediately restores
 /// `SCPreferences` if `ClashYuer.app` crashes or is force-killed (`[1.1]`).
-public actor SystemNetworkManager {
+actor SystemNetworkManager {
     private let gate = AsyncSerialGate()
     private let helper: HelperClient
     private let pacServer: PACServer
@@ -21,7 +21,7 @@ public actor SystemNetworkManager {
     private var dnsApplied = false
     private var lastLeaseEpoch: UInt64 = 0
 
-    public init(
+    init(
         helper: HelperClient = HelperClient(),
         pacServer: PACServer = PACServer(),
         storage: AppStorage,
@@ -33,7 +33,7 @@ public actor SystemNetworkManager {
         self.onHelperLog = onHelperLog
     }
 
-    public func applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
+    func applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
         try await gate.withLock {
             try await self._applySystemProxy(settings: settings, listeners: listeners)
         }
@@ -71,7 +71,7 @@ public actor SystemNetworkManager {
             fields = HelperProxyFields(
                 pacEnabled: true,
                 pacURL: pacURL,
-                bypass: settings.bypass)
+                bypass: [])
         }
         do {
             try await helper.setSystemProxy(fields)
@@ -92,7 +92,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func clearSystemProxy(timeoutSeconds: Double = 10, force: Bool = false) async {
+    func clearSystemProxy(timeoutSeconds: Double = 10, force: Bool = false) async {
         await gate.withLockUncancellable {
             await self._clearSystemProxy(timeoutSeconds: timeoutSeconds, force: force)
         }
@@ -127,7 +127,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func reloadPAC(
+    func reloadPAC(
         listeners: ListenerSettings,
         bypass: [String] = SystemProxySettings.defaultBypass,
         skipValidation: Bool = false,
@@ -168,7 +168,7 @@ public actor SystemNetworkManager {
                 let fields = HelperProxyFields(
                     pacEnabled: true,
                     pacURL: pacURL,
-                    bypass: bypass)
+                    bypass: [])
                 try await helper.setSystemProxy(fields)
                 lastLeaseEpoch = await helper.activeConnectionEpoch()
             }
@@ -181,7 +181,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async {
+    func applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async {
         await gate.withLockUncancellable {
             await self._applyAutoDNSIfNeeded(enabled: enabled, allowed: allowed, dnsServers: dnsServers)
         }
@@ -210,7 +210,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func registerTunCoreProcess(pid: Int32, binaryPath: String) async {
+    func registerTunCoreProcess(pid: Int32, binaryPath: String) async {
         await gate.withLockUncancellable {
             var lastError: Error?
             for attempt in 0..<3 {
@@ -235,7 +235,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func unregisterTunCoreProcess(pid: Int32? = nil) async {
+    func unregisterTunCoreProcess(pid: Int32? = nil) async {
         await gate.withLockUncancellable {
             let target = pid ?? self.registeredCorePID
             guard let target else { return }
@@ -247,7 +247,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func openTun(plan: HelperTunNetworkPlan) async throws -> PreparedTunHandoff {
+    func openTun(plan: HelperTunNetworkPlan) async throws -> PreparedTunHandoff {
         try await gate.withLock {
             let (info, handle) = try await self.helper.openTun(plan: plan)
             self.lastLeaseEpoch = await self.helper.activeConnectionEpoch()
@@ -257,14 +257,14 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func activateTun(sessionID: UUID) async throws {
+    func activateTun(sessionID: UUID) async throws {
         try await gate.withLock {
             try await self.helper.activateTun(sessionID: sessionID)
             self.lastLeaseEpoch = await self.helper.activeConnectionEpoch()
         }
     }
 
-    public func reapplyActiveTunRoutesIfNeeded() async {
+    func reapplyActiveTunRoutesIfNeeded() async {
         await gate.withLockUncancellable {
             guard let id = self.activeTunSessionID else { return }
             do {
@@ -277,13 +277,13 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func closeTun(timeoutSeconds: Double = 10) async {
+    func closeTun(timeoutSeconds: Double = 10) async {
         await gate.withLockUncancellable {
             await self._closeTun(matchingSessionID: nil, timeoutSeconds: timeoutSeconds)
         }
     }
 
-    public func closeTunSession(_ sessionID: UUID, timeoutSeconds: Double = 10) async {
+    func closeTunSession(_ sessionID: UUID, timeoutSeconds: Double = 10) async {
         await gate.withLockUncancellable {
             await self._closeTun(matchingSessionID: sessionID, timeoutSeconds: timeoutSeconds)
         }
@@ -314,7 +314,7 @@ public actor SystemNetworkManager {
 
     /// Reset cached local ownership flags when XPC session drops unexpectedly before full resync (`[1.3]`).
     /// Serialized on `gate` and guarded by `lastLeaseEpoch` so stale interruptions never wipe newer leases.
-    public func handleHelperSessionInterrupted(epoch: UInt64? = nil) async {
+    func handleHelperSessionInterrupted(epoch: UInt64? = nil) async {
         await gate.withLockUncancellable {
             if let epoch, epoch < self.lastLeaseEpoch {
                 return
@@ -329,7 +329,7 @@ public actor SystemNetworkManager {
 
     /// Restores leftover proxy/DNS/TUN after an unclean crash WITHOUT `force: true` so manual changes
     /// made by the user while ClashYuer was offline are never clobbered on next launch.
-    public func restoreResidualOnLaunch(timeoutSeconds: Double = 8) async throws {
+    func restoreResidualOnLaunch(timeoutSeconds: Double = 8) async throws {
         try await gate.withLock {
             await self.pacServer.stop()
             try await self.helper.cleanupShutdown(
@@ -347,7 +347,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func restoreAll(timeoutSeconds: Double = 10) async throws {
+    func restoreAll(timeoutSeconds: Double = 10) async throws {
         try await gate.withLock {
             await self.pacServer.stop()
             try await self.helper.restoreAll(timeoutSeconds: timeoutSeconds)
@@ -360,7 +360,7 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func cleanupAll() async {
+    func cleanupAll() async {
         await gate.withLockUncancellable {
             await self.pacServer.stop()
             let pid = self.registeredCorePID
@@ -392,12 +392,16 @@ public actor SystemNetworkManager {
         }
     }
 
-    public func helperStatus() async throws -> HelperStatus {
+    func helperStatus() async throws -> HelperStatus {
         try await gate.withLock {
-            defer { Task { await self.disconnectHelperIfIdle() } }
-            let status = try await self.helper.ping(timeoutSeconds: 5)
-            await self.disconnectHelperIfIdle()
-            return status
+            do {
+                let status = try await self.helper.ping(timeoutSeconds: 5)
+                await self.disconnectHelperIfIdle()
+                return status
+            } catch {
+                await self.disconnectHelperIfIdle()
+                throw error
+            }
         }
     }
 }

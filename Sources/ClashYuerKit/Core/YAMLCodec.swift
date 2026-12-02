@@ -2,7 +2,7 @@ internal import CYaml
 import CryptoKit
 import Foundation
 
-public enum YAMLScalar: Equatable, Sendable {
+enum YAMLScalar: Equatable, Sendable {
     case null
     case boolean(Bool)
     case integer(Int64)
@@ -10,39 +10,39 @@ public enum YAMLScalar: Equatable, Sendable {
     case string(String)
 }
 
-public enum YAMLValue: Equatable, Sendable {
+enum YAMLValue: Equatable, Sendable {
     case scalar(YAMLScalar)
     case sequence([YAMLValue])
     case mapping(YAMLMapping)
 }
 
-public typealias YAMLMapping = [String: YAMLValue]
+typealias YAMLMapping = [String: YAMLValue]
 
 /// Unified `CYaml` (`libyaml`) parser/emitter with node & scalar-expansion bomb protection,
 /// zero-AST validation, bounded preview serialization, and deterministic key ordering.
-public enum YAMLCodec {
-    public static let maxBytes = 16 * 1024 * 1024
-    public static let maxExpandedScalarBytes = 16 * 1024 * 1024
-    public static let maxDepth = 48
-    public static let maxNodes = 250_000
+enum YAMLCodec {
+    static let maxBytes = 16 * 1024 * 1024
+    static let maxExpandedScalarBytes = 16 * 1024 * 1024
+    static let maxDepth = 48
+    static let maxNodes = 250_000
     private static let emptyByte: UInt8 = 0
 
-    public struct SerializedDocument: Sendable {
-        public let yaml: String
-        public let sha256: String
-        public let hotPatchBaseSHA256: String
+    struct SerializedDocument: Sendable {
+        let yaml: String
+        let sha256: String
+        let hotPatchBaseSHA256: String
     }
 
-    public static func parseOptionalMapping(_ text: String) throws -> YAMLMapping {
+    static func parseOptionalMapping(_ text: String) throws -> YAMLMapping {
         try parseOrValidate(text, allowEmpty: true, buildAST: true)
     }
 
-    public static func parseMapping(_ text: String) throws -> YAMLMapping {
+    static func parseMapping(_ text: String) throws -> YAMLMapping {
         try parseOrValidate(text, allowEmpty: false, buildAST: true)
     }
 
     /// Zero-AST streaming validation sharing the exact grammar and scalar/tag/alias rules of `parseMapping`.
-    public static func validateMapping(_ text: String) throws {
+    static func validateMapping(_ text: String) throws {
         _ = try parseOrValidate(text, allowEmpty: false, buildAST: false)
     }
 
@@ -796,13 +796,13 @@ public enum YAMLCodec {
         return true
     }
 
-    public static func serialize(_ mapping: YAMLMapping) throws -> String {
+    static func serialize(_ mapping: YAMLMapping) throws -> String {
         try serializeInternal(mapping, computeHashes: false, previewByteCap: nil).yaml
     }
 
     /// Serializes a compiled configuration and computes both full SHA-256 and structural hot-patch base SHA-256
     /// without relying on `libyaml` event-lookahead buffer offsets.
-    public static func serializeDocument(
+    static func serializeDocument(
         _ mapping: YAMLMapping,
         hotPatchExcludedTopKeys: Set<String> = ["mode", "log-level"],
         estimatedBytes: Int = 0
@@ -820,7 +820,7 @@ public enum YAMLCodec {
     }
 
     /// Bounded preview serializer that stops `libyaml` emission immediately once `maxPreviewBytes` is reached.
-    public static func serializePreview(
+    static func serializePreview(
         _ mapping: YAMLMapping,
         maxPreviewBytes: Int
     ) throws -> (yaml: String, truncated: Bool) {
@@ -1141,7 +1141,7 @@ public enum YAMLCodec {
         if rawKey.count > 1, rawKey.hasPrefix("+"), !rawKey.hasPrefix("+.") {
             return .prepend(unwrapEscapedKey(String(rawKey.dropFirst())))
         }
-        if rawKey.count > 1, rawKey.hasSuffix("+") {
+        if rawKey.count > 1, rawKey.hasSuffix("+"), !rawKey.lowercased().hasPrefix("regexp:") {
             return .append(unwrapEscapedKey(String(rawKey.dropLast())))
         }
         return .normal(rawKey)
@@ -1188,7 +1188,7 @@ public enum YAMLCodec {
         }
     }
 
-    public static func merge(_ base: YAMLMapping, overlay: YAMLMapping) -> YAMLMapping {
+    static func merge(_ base: YAMLMapping, overlay: YAMLMapping) -> YAMLMapping {
         merge(base, overlays: [overlay])
     }
 
@@ -1197,7 +1197,7 @@ public enum YAMLCodec {
     /// 2. `key!`: discards `base[key]` and all Stage-1 `key` entries, then merges all `key!` entries across overlays from a blank base using the exact same rules as Stage 1 (nested `+key`/`key+` inside `key!` mappings remain fully supported even without a base array).
     /// 3. `+key`: prepends sequence items to the top of the resolved Stage-1/2 base (`null` is a safe no-op).
     /// 4. `key+`: appends sequence items to the bottom of the resolved base (`null` is a safe no-op).
-    public static func merge(_ base: YAMLMapping, overlays: [YAMLMapping]) -> YAMLMapping {
+    static func merge(_ base: YAMLMapping, overlays: [YAMLMapping]) -> YAMLMapping {
         guard !overlays.isEmpty else { return base }
         var result = base
 
@@ -1255,7 +1255,11 @@ public enum YAMLCodec {
             } else if case .scalar(.null) = value {
                 continue
             } else if case .mapping(let right) = value {
-                result[target] = .mapping(merge([:], overlays: [right]))
+                if case .mapping(let existing) = result[target] {
+                    result[target] = .mapping(merge(existing, overlays: [right]))
+                } else {
+                    result[target] = .mapping(merge([:], overlays: [right]))
+                }
             } else {
                 result[target] = value
             }
@@ -1272,7 +1276,11 @@ public enum YAMLCodec {
             } else if case .scalar(.null) = value {
                 continue
             } else if case .mapping(let right) = value {
-                result[target] = .mapping(merge([:], overlays: [right]))
+                if case .mapping(let existing) = result[target] {
+                    result[target] = .mapping(merge(existing, overlays: [right]))
+                } else {
+                    result[target] = .mapping(merge([:], overlays: [right]))
+                }
             } else {
                 result[target] = value
             }

@@ -13,7 +13,7 @@ IDENTITY_PATH = ROOT / "ProductIdentity.json"
 SETTINGS_PATH = ROOT / "Sources/ClashYuerKit/Models/Settings.swift"
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
-SWIFT_VERSION_RE = re.compile(r'(public\s+static\s+let\s+version\s*=\s*")([^"]+)(")')
+SWIFT_VERSION_RE = re.compile(r'((?:(?:public|internal)\s+)?static\s+let\s+version\s*=\s*")([^"]+)(")')
 
 
 def read_versions() -> tuple[dict, str]:

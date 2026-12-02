@@ -1,221 +1,149 @@
 import AppKit
 import Foundation
 
-public enum SyntaxLanguage: Equatable, Sendable {
-    case plain
-    case yaml
-    case javascript
-    case ruleSet
+enum SyntaxLanguage: Equatable, Sendable {
+    case plain, yaml, javascript, ruleSet
 
-    public static func forProvider(
-        kind: ProviderKind,
-        format: String?,
-        isMonospaced: Bool,
-        sampleText: String
+    static func forProvider(
+        kind: ProviderKind, format: String?, isMonospaced: Bool, sampleText: String
     ) -> Self {
         guard isMonospaced else { return .plain }
         if kind == .proxy { return .yaml }
         if let fmt = format?.lowercased() {
             if fmt.contains("yaml") { return .yaml }
-            if fmt.contains("mrs") { return .plain }
-            if fmt.contains("text") { return .ruleSet }
+            if fmt.contains("mrs") || fmt.contains("text") { return fmt.contains("mrs") ? .plain : .ruleSet }
         }
-        var idx = sampleText.startIndex
-        var inspectedNonEmptyLines = 0
-        while idx < sampleText.endIndex && inspectedNonEmptyLines < 16 {
-            var lineEnd = idx
-            while lineEnd < sampleText.endIndex && sampleText[lineEnd] != "\n" && sampleText[lineEnd] != "\r"
-            {
-                sampleText.formIndex(after: &lineEnd)
-            }
-            let trimmed = sampleText[idx..<lineEnd].trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty {
-                inspectedNonEmptyLines += 1
-                if !trimmed.hasPrefix("#") && trimmed != "---" {
-                    if trimmed.hasPrefix("payload:") || trimmed.hasPrefix("proxies:")
-                        || trimmed.hasPrefix("rules:")
-                    {
-                        return .yaml
-                    }
-                    break
-                }
-            }
-            idx = lineEnd
-            while idx < sampleText.endIndex && (sampleText[idx] == "\n" || sampleText[idx] == "\r") {
-                sampleText.formIndex(after: &idx)
-            }
+        var detected = Self.ruleSet
+        let ns = sampleText as NSString
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: min(ns.length, 16_384)), options: .byLines) {
+            line, _, _, stop in
+            guard let t = line?.trimmingCharacters(in: .whitespaces), !t.isEmpty, !t.hasPrefix("#"),
+                t != "---"
+            else { return }
+            if ["payload:", "proxies:", "rules:"].contains(where: t.hasPrefix) { detected = .yaml }
+            stop.pointee = true
         }
-        return .ruleSet
+        return detected
     }
 }
 
-public enum SyntaxTokenKind: UInt8, Equatable, Sendable {
-    case comment
-    case key
-    case overrideModifier
-    case keyword
-    case boolean
-    case number
-    case string
-    case function
-    case policyDirect
-    case policyReject
-    case policyGroup
-    case punctuation
+enum SyntaxTokenKind: UInt8, Equatable, Sendable {
+    case comment, key, overrideModifier, keyword, boolean, number, string, function
+    case policyDirect, policyReject, policyGroup, punctuation
 }
 
-public struct SyntaxSpan: Equatable, Sendable {
-    public let range: NSRange
-    public let kind: SyntaxTokenKind
-
-    public init(range: NSRange, kind: SyntaxTokenKind) {
-        self.range = range
-        self.kind = kind
+struct SyntaxSpan: Equatable, Sendable {
+    let range: NSRange
+    let kind: SyntaxTokenKind
+    static func at(_ loc: Int, _ len: Int, _ kind: SyntaxTokenKind) -> Self {
+        Self(range: NSRange(location: loc, length: len), kind: kind)
+    }
+    static func slice(_ r: Range<String.Index>, in s: String, base: Int, _ kind: SyntaxTokenKind) -> Self {
+        let nr = NSRange(r, in: s)
+        return .at(base + nr.location, nr.length, kind)
     }
 }
 
-public enum SyntaxPalette {
-    private static func dynamicColor(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat))
-        -> NSColor
-    {
-        NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let c = isDark ? dark : light
-            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1.0)
+enum SyntaxPalette {
+    static let plain = NSColor.labelColor
+    private static func c(
+        _ dr: CGFloat, _ dg: CGFloat, _ db: CGFloat, _ lr: CGFloat, _ lg: CGFloat, _ lb: CGFloat
+    ) -> NSColor {
+        NSColor(name: nil) { a in
+            let dark = a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor(srgbRed: dark ? dr : lr, green: dark ? dg : lg, blue: dark ? db : lb, alpha: 1.0)
         }
     }
-
-    public static let plain = NSColor.labelColor
-    public static let comment = dynamicColor(dark: (0.50, 0.56, 0.63), light: (0.42, 0.48, 0.54))
-    public static let key = dynamicColor(dark: (0.44, 0.75, 1.00), light: (0.04, 0.40, 0.80))
-    public static let overrideModifier = dynamicColor(dark: (0.96, 0.56, 0.36), light: (0.78, 0.30, 0.08))
-    public static let keyword = dynamicColor(dark: (0.84, 0.56, 0.98), light: (0.61, 0.14, 0.58))
-    public static let boolean = dynamicColor(dark: (0.95, 0.52, 0.72), light: (0.68, 0.12, 0.44))
-    public static let number = dynamicColor(dark: (0.94, 0.78, 0.42), light: (0.66, 0.39, 0.02))
-    public static let string = dynamicColor(dark: (0.53, 0.85, 0.62), light: (0.11, 0.49, 0.24))
-    public static let function = dynamicColor(dark: (0.40, 0.84, 0.84), light: (0.05, 0.47, 0.52))
-    public static let policyDirect = dynamicColor(dark: (0.32, 0.84, 0.55), light: (0.11, 0.56, 0.29))
-    public static let policyReject = dynamicColor(dark: (0.98, 0.45, 0.45), light: (0.82, 0.16, 0.18))
-    public static let policyGroup = dynamicColor(dark: (0.44, 0.75, 1.00), light: (0.06, 0.44, 0.86))
-    public static let punctuation = dynamicColor(dark: (0.62, 0.66, 0.72), light: (0.45, 0.49, 0.55))
-
-    public static func color(for kind: SyntaxTokenKind) -> NSColor {
-        switch kind {
-        case .comment: comment
-        case .key: key
-        case .overrideModifier: overrideModifier
-        case .keyword: keyword
-        case .boolean: boolean
-        case .number: number
-        case .string: string
-        case .function: function
-        case .policyDirect: policyDirect
-        case .policyReject: policyReject
-        case .policyGroup: policyGroup
-        case .punctuation: punctuation
-        }
-    }
+    private static let table: [SyntaxTokenKind: NSColor] = [
+        .comment: c(0.50, 0.56, 0.63, 0.42, 0.48, 0.54), .key: c(0.44, 0.75, 1.00, 0.04, 0.40, 0.80),
+        .overrideModifier: c(0.96, 0.56, 0.36, 0.78, 0.30, 0.08),
+        .keyword: c(0.84, 0.56, 0.98, 0.61, 0.14, 0.58), .boolean: c(0.95, 0.52, 0.72, 0.68, 0.12, 0.44),
+        .number: c(0.94, 0.78, 0.42, 0.66, 0.39, 0.02), .string: c(0.53, 0.85, 0.62, 0.11, 0.49, 0.24),
+        .function: c(0.40, 0.84, 0.84, 0.05, 0.47, 0.52),
+        .policyDirect: c(0.32, 0.84, 0.55, 0.11, 0.56, 0.29),
+        .policyReject: c(0.98, 0.45, 0.45, 0.82, 0.16, 0.18),
+        .policyGroup: c(0.44, 0.75, 1.00, 0.06, 0.44, 0.86),
+        .punctuation: c(0.62, 0.66, 0.72, 0.45, 0.49, 0.55),
+    ]
+    static func color(for kind: SyntaxTokenKind) -> NSColor { table[kind] ?? plain }
 }
 
-/// Lightweight single-pass line/viewport highlighter (`[3.7]`, `[4.5]`, `[5.2]`).
-/// Uses `NSLayoutManager` temporary attributes so syntax coloring never mutates `NSTextStorage`
-/// or invalidates glyph/line-wrap layout during scrolling.
-public enum SyntaxHighlighter {
-    /// Covers all bounded 512 KB subscription & provider previews in a single upfront pass.
+/// Lightweight single-pass line/viewport highlighter using `NSLayoutManager` temporary attributes.
+enum SyntaxHighlighter {
     static let viewportHighlightThreshold = 589_824
 
-    public static func tokenize(_ text: String, language: SyntaxLanguage) -> [SyntaxSpan] {
-        guard language != .plain, !text.isEmpty else { return [] }
-        let units = Array(text.utf16)
-        guard !units.isEmpty else { return [] }
-        return tokenizeUnits(units, baseOffset: 0, language: language)
+    private static func rx(_ p: String) -> NSRegularExpression { try! NSRegularExpression(pattern: p) }
+    private static let yamlStructRegex = rx(
+        #""(?:\\.|[^"\\])*(?:"|$)|'(?:''|[^'])*(?:'|$)|(?:^|[ \t])(#)|(:)"#)
+    private static let yamlTailRegex = rx(
+        #"([{}])|"(?:\\.|[^"\\])*(?:"|$)|'(?:''|[^'])*(?:'|$)|([A-Za-z0-9_.-]+)(?=:(?:[ \t]|$))|(?<![^\s,\[\]{}:])([+-]?\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d[\d_]*|/\d+)?|true|false|True|False|DIRECT|REJECT(?:-DROP)?)(?![^\s,\[\]{}])"#
+    )
+    private static let yamlNumberRegex = rx(#"^[+-]?\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d[\d_]*|/\d+)?$"#)
+    private static let ruleSetNumberRegex = rx(#"\d[\d.:/]*"#)
+    private static let jsPlaceholderRegex = rx(#"%[A-Za-z_-]+%"#)
+    private static let jsCommentRegex = rx(#"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)"#)
+    private static let jsTokenRegex = rx(
+        #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|(?:^|([(,=:\[!&|?{};*%~^<>]|(?<!\+)\+|(?<!\-)\-)|\b(return|case|throw|typeof|void|delete|in|instanceof|new|else|do)\b)(?:\s|//[^\r\n]*|/\*[\s\S]*?\*/)*(/(?![/*])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\r\n])+/[a-zA-Z]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(true|false)\b|\b(function|return|if|else|var|let|const|for|while|do|switch|case|default|break|continue|new|typeof|in|of|try|catch|throw)\b|\b([A-Za-z_$][\w$]*)(?=\s*\()|\b(\d[\w.]*)"#
+    )
+
+    static func tokenize(_ text: String, language: SyntaxLanguage) -> [SyntaxSpan] {
+        let ns = text as NSString
+        guard language != .plain, ns.length > 0 else { return [] }
+        return tokenizeNS(ns, in: NSRange(location: 0, length: ns.length), language: language)
     }
 
     @MainActor
     @discardableResult
-    public static func apply(
-        to textView: NSTextView,
-        language: SyntaxLanguage,
-        editedParagraphOnly: NSRange? = nil
+    static func apply(
+        to textView: NSTextView, language: SyntaxLanguage, editedParagraphOnly: NSRange? = nil
     ) -> NSRange {
         guard let storage = textView.textStorage else { return NSRange(location: 0, length: 0) }
         let totalLength = storage.length
         let font = textView.font ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        let defaultTyping: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: SyntaxPalette.plain,
-        ]
-        textView.typingAttributes = defaultTyping
+        textView.typingAttributes = [.font: font, .foregroundColor: SyntaxPalette.plain]
         guard totalLength > 0 else { return NSRange(location: 0, length: 0) }
 
         let fullRange = NSRange(location: 0, length: totalLength)
-        guard let layoutManager = textView.layoutManager else {
-            return fullRange
-        }
-
+        guard let lm = textView.layoutManager else { return fullRange }
         guard language != .plain else {
-            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+            lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
             return fullRange
         }
-
-        let nsString = storage.string as NSString
-        let targetRange: NSRange
-        let clearWholeDocument: Bool
-
-        if let subRange = editedParagraphOnly,
-            subRange.location >= 0,
-            NSMaxRange(subRange) <= totalLength
-        {
-            targetRange = nsString.paragraphRange(for: subRange)
-            clearWholeDocument = false
-        } else if totalLength > viewportHighlightThreshold {
-            targetRange = visibleParagraphRange(
-                for: textView,
-                nsString: nsString,
-                totalLength: totalLength,
-                verticalPad: 1600
-            )
-            clearWholeDocument = false
-        } else {
-            targetRange = fullRange
-            clearWholeDocument = true
-        }
-
+        let ns = storage.string as NSString
+        let (targetRange, clearWhole): (NSRange, Bool) =
+            if let sub = editedParagraphOnly, sub.location >= 0, NSMaxRange(sub) <= totalLength {
+                (ns.paragraphRange(for: sub), false)
+            } else if totalLength > viewportHighlightThreshold {
+                (
+                    visibleParagraphRange(
+                        for: textView, nsString: ns, totalLength: totalLength, verticalPad: 1600), false
+                )
+            } else {
+                (fullRange, true)
+            }
         guard targetRange.length > 0 else { return targetRange }
-        let slice = nsString.substring(with: targetRange)
-        let spans = tokenizeUnits(Array(slice.utf16), baseOffset: targetRange.location, language: language)
-
-        layoutManager.removeTemporaryAttribute(
-            .foregroundColor,
-            forCharacterRange: clearWholeDocument ? fullRange : targetRange
-        )
+        let spans = tokenizeNS(ns, in: targetRange, language: language)
+        lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: clearWhole ? fullRange : targetRange)
         for span in spans where NSMaxRange(span.range) <= totalLength {
-            layoutManager.addTemporaryAttribute(
-                .foregroundColor,
-                value: SyntaxPalette.color(for: span.kind),
-                forCharacterRange: span.range
-            )
+            lm.addTemporaryAttribute(
+                .foregroundColor, value: SyntaxPalette.color(for: span.kind), forCharacterRange: span.range)
         }
-        return clearWholeDocument ? fullRange : targetRange
+        return clearWhole ? fullRange : targetRange
     }
 
     @MainActor
     static func visibleParagraphRange(
-        for textView: NSTextView,
-        nsString: NSString,
-        totalLength: Int,
-        verticalPad: CGFloat = 800
+        for textView: NSTextView, nsString: NSString, totalLength: Int, verticalPad: CGFloat = 800
     ) -> NSRange {
-        if let scrollView = textView.enclosingScrollView,
-            let layoutManager = textView.layoutManager,
-            let textContainer = textView.textContainer
+        if let sv = textView.enclosingScrollView, let lm = textView.layoutManager,
+            let tc = textView.textContainer
         {
-            var visibleRect = textView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
-            if visibleRect.height > 1 {
-                visibleRect = visibleRect.insetBy(dx: 0, dy: -verticalPad)
-                visibleRect.origin.y = max(0, visibleRect.origin.y)
-                let glyphs = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
-                let chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            var rect = textView.convert(sv.contentView.bounds, from: sv.contentView)
+            if rect.height > 1 {
+                rect = rect.insetBy(dx: 0, dy: -verticalPad)
+                rect.origin.y = max(0, rect.origin.y)
+                let chars = lm.characterRange(
+                    forGlyphRange: lm.glyphRange(forBoundingRect: rect, in: tc), actualGlyphRange: nil)
                 if chars.length > 0, NSMaxRange(chars) <= totalLength {
                     return nsString.paragraphRange(for: chars)
                 }
@@ -225,491 +153,180 @@ public enum SyntaxHighlighter {
             for: NSRange(location: 0, length: min(totalLength, viewportHighlightThreshold)))
     }
 
-    private static func tokenizeUnits(
-        _ units: [UInt16],
-        baseOffset: Int,
-        language: SyntaxLanguage
-    ) -> [SyntaxSpan] {
-        switch language {
-        case .plain: []
-        case .yaml: scanYAML(units, baseOffset: baseOffset)
-        case .javascript: scanJavaScript(units, baseOffset: baseOffset)
-        case .ruleSet: scanRuleSet(units, baseOffset: baseOffset)
-        }
-    }
-
-    // MARK: - Lightweight Scanners
-
-    private static func isSpace(_ u: UInt16) -> Bool { u == 0x20 || u == 0x09 }
-    private static func isNewline(_ u: UInt16) -> Bool { u == 0x0A || u == 0x0D }
-    private static func isDigit(_ u: UInt16) -> Bool { u >= 0x30 && u <= 0x39 }
-    private static func isIdent(_ u: UInt16) -> Bool {
-        (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)
-            || u == 0x5F || u == 0x24 || u > 0x7F
-    }
-
-    private static func scanYAML(_ u: [UInt16], baseOffset: Int) -> [SyntaxSpan] {
+    private static func tokenizeNS(_ ns: NSString, in targetRange: NSRange, language: SyntaxLanguage)
+        -> [SyntaxSpan]
+    {
         var spans: [SyntaxSpan] = []
-        let n = u.count
-        var lineStart = 0
-        while lineStart < n {
-            var lineEnd = lineStart
-            while lineEnd < n && !isNewline(u[lineEnd]) { lineEnd += 1 }
-            scanYAMLLine(u, start: lineStart, end: lineEnd, base: baseOffset, into: &spans)
-            lineStart = lineEnd
-            while lineStart < n && isNewline(u[lineStart]) { lineStart += 1 }
+        switch language {
+        case .plain:
+            break
+        case .javascript:
+            let (base, slice) = (targetRange.location, ns.substring(with: targetRange))
+            let nsSlice = slice as NSString
+            let simple: [(Int, SyntaxTokenKind)] = [
+                (5, .boolean), (6, .keyword), (7, .function), (8, .number),
+            ]
+            for m in jsTokenRegex.matches(in: slice, range: NSRange(location: 0, length: nsSlice.length)) {
+                if m.range(at: 3).location != NSNotFound {
+                    let (rx, kw) = (m.range(at: 3), m.range(at: 2))
+                    if kw.location != NSNotFound,
+                        !["void", "delete", "instanceof"].contains(nsSlice.substring(with: kw))
+                    {
+                        spans.append(.at(base + kw.location, kw.length, .keyword))
+                    }
+                    if rx.location > m.range.location {
+                        for cm in jsCommentRegex.matches(
+                            in: slice,
+                            range: NSRange(location: m.range.location, length: rx.location - m.range.location)
+                        ) {
+                            spans.append(.at(base + cm.range.location, cm.range.length, .comment))
+                        }
+                    }
+                    spans.append(.at(base + rx.location, rx.length, .string))
+                } else if m.range(at: 4).location != NSNotFound {
+                    let sr = m.range(at: 4)
+                    var cur = sr.location
+                    for pm in jsPlaceholderRegex.matches(in: slice, range: sr) {
+                        if pm.range.location > cur {
+                            spans.append(.at(base + cur, pm.range.location - cur, .string))
+                        }
+                        spans.append(.at(base + pm.range.location, pm.range.length, .overrideModifier))
+                        cur = NSMaxRange(pm.range)
+                    }
+                    if cur < NSMaxRange(sr) { spans.append(.at(base + cur, NSMaxRange(sr) - cur, .string)) }
+                } else if let hit = simple.first(where: { m.range(at: $0.0).location != NSNotFound }) {
+                    spans.append(.at(base + m.range(at: hit.0).location, m.range(at: hit.0).length, hit.1))
+                } else {
+                    spans.append(.at(base + m.range.location, m.range.length, .comment))
+                }
+            }
+        case .ruleSet, .yaml:
+            func isWS(_ c: Character) -> Bool { c == " " || c == "\t" }
+            ns.enumerateSubstrings(in: targetRange, options: .byLines) { line, lr, _, _ in
+                guard let line, !line.isEmpty else { return }
+                let base = lr.location
+                var s = line.drop(while: isWS).startIndex
+                guard s < line.endIndex else { return }
+                if line[s] == "#" {
+                    return spans.append(.slice(s..<line.endIndex, in: line, base: base, .comment))
+                }
+                if language == .ruleSet {
+                    if line[s...].hasPrefix("+.") {
+                        return spans.append(
+                            .slice(s..<line.index(s, offsetBy: 2), in: line, base: base, .overrideModifier))
+                    }
+                    if let comma = line[s...].firstIndex(of: ","), comma > s {
+                        spans.append(.slice(s..<comma, in: line, base: base, .keyword))
+                        s = line.index(after: comma)
+                    }
+                    for m in ruleSetNumberRegex.matches(in: line, range: NSRange(s..<line.endIndex, in: line))
+                    {
+                        spans.append(.at(base + m.range.location, m.range.length, .number))
+                    }
+                    return
+                }
+                scanYAMLBody(line, from: s, base: base, into: &spans)
+            }
         }
         return spans
     }
 
-    private static func scanYAMLLine(
-        _ u: [UInt16], start: Int, end: Int, base: Int, into spans: inout [SyntaxSpan]
+    private static func policyKind(_ tok: String) -> SyntaxTokenKind? {
+        tok == "DIRECT" ? .policyDirect : (tok == "REJECT" || tok == "REJECT-DROP" ? .policyReject : nil)
+    }
+
+    private static func scanYAMLBody(
+        _ line: String, from start: String.Index, base: Int, into spans: inout [SyntaxSpan]
     ) {
-        var i = start
-        while i < end && isSpace(u[i]) { i += 1 }
-        guard i < end else { return }
-        if u[i] == 0x23 {  // '#'
-            spans.append(SyntaxSpan(range: NSRange(location: base + i, length: end - i), kind: .comment))
-            return
+        func isWS(_ c: Character) -> Bool { c == " " || c == "\t" }
+        var (s, isSeq) = (start, false)
+        if line[s] == "-", line.index(after: s) == line.endIndex || isWS(line[line.index(after: s)]) {
+            (isSeq, s) = (true, line[line.index(after: s)...].drop(while: isWS).startIndex)
+            guard s < line.endIndex else { return }
         }
-
-        var isSeqItem = false
-        if u[i] == 0x2D && (i + 1 == end || isSpace(u[i + 1])) {  // '-'
-            isSeqItem = true
-            i += 1
-            while i < end && isSpace(u[i]) { i += 1 }
-            guard i < end else { return }
-        }
-
-        // Mapping key at start of line: only when the FIRST unquoted ':' is followed by space or EOL
-        // (avoids misclassifying IPv6 literals like `- 2001:db8::` as keys `[2.12]`).
-        if u[i] != 0x7B && u[i] != 0x5B && u[i] != 0x22 && u[i] != 0x27 {
-            var k = i
-            var firstColon: Int?
-            while k < end {
-                let ch = u[k]
-                if ch == 0x23 && k > i && isSpace(u[k - 1]) { break }
-                if ch == 0x3A {
-                    firstColon = k
-                    break
-                }
-                k += 1
-            }
-            if let colon = firstColon, colon > i, colon + 1 == end || isSpace(u[colon + 1]) {
-                var keyStart = i
-                var keyEnd = colon
-                while keyEnd > keyStart && isSpace(u[keyEnd - 1]) { keyEnd -= 1 }
-                if u[keyStart] == 0x2B {  // leading '+rules'
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: base + keyStart, length: 1), kind: .overrideModifier))
-                    keyStart += 1
-                }
-                var trailingMod: Int?
-                // Trailing override modifier ('proxies+' / 'dns!')
-                if keyEnd > keyStart && (u[keyEnd - 1] == 0x2B || u[keyEnd - 1] == 0x21) {
-                    trailingMod = keyEnd - 1
-                    keyEnd -= 1
-                }
-                if keyEnd > keyStart {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: base + keyStart, length: keyEnd - keyStart), kind: .key))
-                }
-                if let trailingMod {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: base + trailingMod, length: 1), kind: .overrideModifier))
-                }
-                i = colon + 1
-                isSeqItem = false
-            }
-        }
-
-        // Clash comma-delimited rule item (`- DOMAIN-SUFFIX,google.com,Policy` / `- MATCH,REJECT`)
-        if isSeqItem && u[i] != 0x7B && u[i] != 0x5B && u[i] != 0x22 && u[i] != 0x27 {
-            var contentEnd = end
-            for p in i..<end where u[p] == 0x23 && p > i && isSpace(u[p - 1]) {
-                contentEnd = p
+        var (commentIdx, firstColon): (String.Index, String.Index?) = (line.endIndex, nil)
+        for m in yamlStructRegex.matches(in: line, range: NSRange(s..<line.endIndex, in: line)) {
+            if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: line) {
+                commentIdx = r.lowerBound
                 break
             }
-            if (i..<contentEnd).contains(where: { u[$0] == 0x2C }) {
-                scanClashRuleSegments(u, start: i, end: contentEnd, base: base, into: &spans)
-                if contentEnd < end {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: base + contentEnd, length: end - contentEnd),
-                            kind: .comment))
+            if firstColon == nil, m.range(at: 2).location != NSNotFound,
+                let r = Range(m.range(at: 2), in: line)
+            {
+                firstColon = r.lowerBound
+            }
+        }
+        if !"{[\"'".contains(line[s]), let colon = firstColon, colon > s,
+            line.index(after: colon) == line.endIndex || isWS(line[line.index(after: colon)])
+        {
+            var (ks, ke) = (s, colon)
+            while ke > ks && isWS(line[line.index(before: ke)]) { ke = line.index(before: ke) }
+            if line[ks] == "+" {
+                spans.append(.slice(ks..<line.index(after: ks), in: line, base: base, .overrideModifier))
+                ks = line.index(after: ks)
+            }
+            let trail =
+                (ke > ks && "+!".contains(line[line.index(before: ke)])) ? line.index(before: ke) : nil
+            if let trail { ke = trail }
+            if ke > ks { spans.append(.slice(ks..<ke, in: line, base: base, .key)) }
+            if let trail {
+                spans.append(
+                    .slice(trail..<line.index(after: trail), in: line, base: base, .overrideModifier))
+            }
+            (s, isSeq) = (line.index(after: colon), false)
+        }
+        if isSeq, s < commentIdx, !"{[\"'".contains(line[s]), line[s..<commentIdx].contains(",") {
+            let segs = line[s..<commentIdx].split(separator: ",", omittingEmptySubsequences: false).map {
+                sub -> Range<String.Index> in
+                let a = sub.drop(while: isWS).startIndex
+                var b = sub.endIndex
+                while b > a && isWS(line[line.index(before: b)]) { b = line.index(before: b) }
+                return a..<b
+            }
+            if let first = segs.first, !first.isEmpty {
+                let rt = String(line[first])
+                if rt.unicodeScalars.allSatisfy({ "A"..."Z" ~= $0 || "0"..."9" ~= $0 || $0 == "-" }) {
+                    spans.append(.slice(first, in: line, base: base, .keyword))
                 }
-                return
-            }
-        }
-
-        scanYAMLScalarOrFlow(u, start: i, end: end, base: base, into: &spans)
-    }
-
-    private static func scanClashRuleSegments(
-        _ u: [UInt16], start: Int, end: Int, base: Int, into spans: inout [SyntaxSpan]
-    ) {
-        var segs: [(Int, Int)] = []
-        var s = start
-        for p in start...end {
-            if p == end || u[p] == 0x2C {
-                var a = s
-                var b = p
-                while a < b && isSpace(u[a]) { a += 1 }
-                while b > a && isSpace(u[b - 1]) { b -= 1 }
-                segs.append((a, b))
-                s = p + 1
-            }
-        }
-        guard let first = segs.first, first.1 > first.0 else { return }
-        let ruleType = asciiSlice(u, first.0, first.1)
-        let isUpperRule =
-            ruleType?.utf8.allSatisfy {
-                ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D
-            } == true
-        if isUpperRule {
-            spans.append(
-                SyntaxSpan(
-                    range: NSRange(location: base + first.0, length: first.1 - first.0), kind: .keyword))
-        }
-        let policyIdx = (ruleType == "MATCH" || ruleType == "FINAL") ? 1 : 2
-        for (idx, seg) in segs.enumerated() where idx > 0 && seg.1 > seg.0 {
-            let r = NSRange(location: base + seg.0, length: seg.1 - seg.0)
-            let token = asciiSlice(u, seg.0, seg.1)
-            if idx == policyIdx {
-                if token == "DIRECT" {
-                    spans.append(SyntaxSpan(range: r, kind: .policyDirect))
-                } else if token == "REJECT" || token == "REJECT-DROP" {
-                    spans.append(SyntaxSpan(range: r, kind: .policyReject))
-                } else {
-                    spans.append(SyntaxSpan(range: r, kind: .policyGroup))
+                let pIdx = (rt == "MATCH" || rt == "FINAL") ? 1 : 2
+                for (i, seg) in segs.enumerated() where i > 0 && !seg.isEmpty {
+                    let tok = String(line[seg])
+                    if i == pIdx {
+                        spans.append(.slice(seg, in: line, base: base, policyKind(tok) ?? .policyGroup))
+                    } else if yamlNumberRegex.firstMatch(
+                        in: tok, range: NSRange(location: 0, length: tok.utf16.count))
+                        != nil
+                    {
+                        spans.append(.slice(seg, in: line, base: base, .number))
+                    }
                 }
-            } else if isYAMLNumber(u, seg.0, seg.1) {
-                spans.append(SyntaxSpan(range: r, kind: .number))
             }
+            if commentIdx < line.endIndex {
+                spans.append(.slice(commentIdx..<line.endIndex, in: line, base: base, .comment))
+            }
+            return
         }
-    }
-
-    private static func scanYAMLScalarOrFlow(
-        _ u: [UInt16], start: Int, end: Int, base: Int, into spans: inout [SyntaxSpan]
-    ) {
-        var i = start
         var braceDepth = 0
-        while i < end {
-            let c = u[i]
-            if isSpace(c) {
-                i += 1
-                continue
-            }
-            if c == 0x23 && (i == start || isSpace(u[i - 1])) {
-                spans.append(SyntaxSpan(range: NSRange(location: base + i, length: end - i), kind: .comment))
-                return
-            }
-            if c == 0x22 || c == 0x27 {
-                let q = c
-                let s = i
-                i += 1
-                while i < end {
-                    if q == 0x22 && u[i] == 0x5C && i + 1 < end {
-                        i += 2
-                        continue
-                    }
-                    if u[i] == q {
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
-                spans.append(SyntaxSpan(range: NSRange(location: base + s, length: i - s), kind: .string))
-                continue
-            }
-            if c == 0x7B {
-                braceDepth += 1
-                i += 1
-                continue
-            }
-            if c == 0x7D {
-                braceDepth = max(0, braceDepth - 1)
-                i += 1
-                continue
-            }
-            if c == 0x5B || c == 0x5D || c == 0x2C || c == 0x3A {
-                i += 1
-                continue
-            }
-            let tokStart = i
-            while i < end && !isSpace(u[i]) && u[i] != 0x2C && u[i] != 0x7D && u[i] != 0x5D {
-                if braceDepth > 0 && u[i] == 0x3A && (i + 1 == end || isSpace(u[i + 1])) { break }
-                if u[i] == 0x23 && isSpace(u[i - 1]) { break }
-                i += 1
-            }
-            let tokEnd = i
-            guard tokEnd > tokStart else {
-                i += 1
-                continue
-            }
-            if braceDepth > 0 && i < end && u[i] == 0x3A && (i + 1 == end || isSpace(u[i + 1])) {
-                spans.append(
-                    SyntaxSpan(
-                        range: NSRange(location: base + tokStart, length: tokEnd - tokStart), kind: .key))
-                i += 1
-                continue
-            }
-            let r = NSRange(location: base + tokStart, length: tokEnd - tokStart)
-            if let word = asciiSlice(u, tokStart, tokEnd) {
-                if word == "true" || word == "false" || word == "True" || word == "False" {
-                    spans.append(SyntaxSpan(range: r, kind: .boolean))
-                } else if word == "DIRECT" {
-                    spans.append(SyntaxSpan(range: r, kind: .policyDirect))
-                } else if word == "REJECT" || word == "REJECT-DROP" {
-                    spans.append(SyntaxSpan(range: r, kind: .policyReject))
-                } else if isYAMLNumber(u, tokStart, tokEnd) {
-                    spans.append(SyntaxSpan(range: r, kind: .number))
-                }
-            }
-        }
-    }
-
-    private static let jsKeywords: Set<String> = [
-        "function", "return", "if", "else", "var", "let", "const", "for", "while", "do",
-        "switch", "case", "default", "break", "continue", "new", "typeof", "in", "of", "try", "catch",
-        "throw",
-    ]
-    private static let jsRegexKeywords: Set<String> = [
-        "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "else", "do",
-    ]
-    private static let jsRegexPunct: Set<UInt16> = [
-        0x28, 0x2C, 0x3D, 0x3A, 0x5B, 0x21, 0x26, 0x7C, 0x3F, 0x7B, 0x7D, 0x3B, 0x2B, 0x2D, 0x2A, 0x2F, 0x25,
-        0x7E, 0x5E, 0x3C, 0x3E,
-    ]
-
-    private static func scanJavaScript(_ u: [UInt16], baseOffset: Int) -> [SyntaxSpan] {
-        var spans: [SyntaxSpan] = []
-        let n = u.count
-        var canStartRegex = true
-        var i = 0
-        while i < n {
-            let c = u[i]
-            if isSpace(c) || isNewline(c) {
-                i += 1
-                continue
-            }
-            if c == 0x2F && i + 1 < n && u[i + 1] == 0x2F {
-                let s = i
-                while i < n && !isNewline(u[i]) { i += 1 }
-                spans.append(
-                    SyntaxSpan(range: NSRange(location: baseOffset + s, length: i - s), kind: .comment))
-                continue
-            }
-            if c == 0x2F && i + 1 < n && u[i + 1] == 0x2A {
-                let s = i
-                i += 2
-                while i < n {
-                    if u[i] == 0x2A && i + 1 < n && u[i + 1] == 0x2F {
-                        i += 2
-                        break
-                    }
-                    i += 1
-                }
-                spans.append(
-                    SyntaxSpan(range: NSRange(location: baseOffset + s, length: i - s), kind: .comment))
-                continue
-            }
-            if c == 0x2F && canStartRegex {
-                let s = i
-                i += 1
-                var inClass = false
-                while i < n && !isNewline(u[i]) {
-                    if u[i] == 0x5C && i + 1 < n {
-                        i += 2
-                        continue
-                    }
-                    if u[i] == 0x5B {
-                        inClass = true
-                    } else if u[i] == 0x5D {
-                        inClass = false
-                    } else if u[i] == 0x2F && !inClass {
-                        i += 1
-                        while i < n && isIdent(u[i]) { i += 1 }
-                        break
-                    }
-                    i += 1
-                }
-                spans.append(
-                    SyntaxSpan(range: NSRange(location: baseOffset + s, length: i - s), kind: .string))
-                canStartRegex = false
-                continue
-            }
-            if c == 0x22 || c == 0x27 || c == 0x60 {
-                let q = c
-                var segStart = i
-                i += 1
-                while i < n {
-                    if u[i] == 0x5C && i + 1 < n {
-                        i += 2
-                        continue
-                    }
-                    // Highlight `%proxy-host%` / `%proxy-chain%` placeholders inside PAC strings (`[2.20]`).
-                    if u[i] == 0x25 {
-                        var p = i + 1
-                        while p < n
-                            && ((u[p] >= 0x41 && u[p] <= 0x5A) || (u[p] >= 0x61 && u[p] <= 0x7A)
-                                || u[p] == 0x2D || u[p] == 0x5F)
-                        {
-                            p += 1
-                        }
-                        if p > i + 1 && p < n && u[p] == 0x25 {
-                            if i > segStart {
-                                spans.append(
-                                    SyntaxSpan(
-                                        range: NSRange(location: baseOffset + segStart, length: i - segStart),
-                                        kind: .string))
-                            }
-                            spans.append(
-                                SyntaxSpan(
-                                    range: NSRange(location: baseOffset + i, length: p + 1 - i),
-                                    kind: .overrideModifier))
-                            i = p + 1
-                            segStart = i
-                            continue
-                        }
-                    }
-                    if u[i] == q {
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
-                if i > segStart {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: baseOffset + segStart, length: i - segStart),
-                            kind: .string))
-                }
-                canStartRegex = false
-                continue
-            }
-            if isDigit(c) {
-                let s = i
-                while i < n && (isIdent(u[i]) || u[i] == 0x2E) { i += 1 }
-                spans.append(
-                    SyntaxSpan(range: NSRange(location: baseOffset + s, length: i - s), kind: .number))
-                canStartRegex = false
-                continue
-            }
-            if isIdent(c) {
-                let s = i
-                while i < n && isIdent(u[i]) { i += 1 }
-                let word = asciiSlice(u, s, i) ?? ""
-                var next = i
-                while next < n && isSpace(u[next]) { next += 1 }
-                let r = NSRange(location: baseOffset + s, length: i - s)
-                if jsKeywords.contains(word) {
-                    spans.append(SyntaxSpan(range: r, kind: .keyword))
-                    canStartRegex = jsRegexKeywords.contains(word)
-                } else if word == "true" || word == "false" {
-                    spans.append(SyntaxSpan(range: r, kind: .boolean))
-                    canStartRegex = false
-                } else if next < n && u[next] == 0x28 {
-                    spans.append(SyntaxSpan(range: r, kind: .function))
-                    canStartRegex = false
-                } else {
-                    canStartRegex = false
-                }
-                continue
-            }
-            canStartRegex = jsRegexPunct.contains(c)
-            i += 1
-        }
-        return spans
-    }
-
-    private static func scanRuleSet(_ u: [UInt16], baseOffset: Int) -> [SyntaxSpan] {
-        var spans: [SyntaxSpan] = []
-        let n = u.count
-        var lineStart = 0
-        while lineStart < n {
-            var lineEnd = lineStart
-            while lineEnd < n && !isNewline(u[lineEnd]) { lineEnd += 1 }
-            var i = lineStart
-            while i < lineEnd && isSpace(u[i]) { i += 1 }
-            if i < lineEnd {
-                if u[i] == 0x23 {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: baseOffset + i, length: lineEnd - i), kind: .comment))
-                } else if u[i] == 0x2B && i + 1 < lineEnd && u[i + 1] == 0x2E {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: baseOffset + i, length: 2), kind: .overrideModifier))
-                } else if let comma = (i..<lineEnd).first(where: { u[$0] == 0x2C }), comma > i {
-                    spans.append(
-                        SyntaxSpan(
-                            range: NSRange(location: baseOffset + i, length: comma - i), kind: .keyword))
-                    scanRuleSetNumbers(u, start: comma + 1, end: lineEnd, base: baseOffset, into: &spans)
-                } else {
-                    scanRuleSetNumbers(u, start: i, end: lineEnd, base: baseOffset, into: &spans)
-                }
-            }
-            lineStart = lineEnd
-            while lineStart < n && isNewline(u[lineStart]) { lineStart += 1 }
-        }
-        return spans
-    }
-
-    private static func scanRuleSetNumbers(
-        _ u: [UInt16], start: Int, end: Int, base: Int, into spans: inout [SyntaxSpan]
-    ) {
-        var i = start
-        while i < end {
-            if isDigit(u[i]) {
-                let s = i
-                while i < end && (isDigit(u[i]) || u[i] == 0x2E || u[i] == 0x2F || u[i] == 0x3A) { i += 1 }
-                spans.append(SyntaxSpan(range: NSRange(location: base + s, length: i - s), kind: .number))
+        let nsLine = line as NSString
+        for m in yamlTailRegex.matches(in: line, range: NSRange(s..<commentIdx, in: line)) {
+            let r = NSRange(location: base + m.range.location, length: m.range.length)
+            if m.range(at: 1).location != NSNotFound {
+                braceDepth =
+                    nsLine.substring(with: m.range(at: 1)) == "{" ? braceDepth + 1 : max(0, braceDepth - 1)
+            } else if m.range(at: 2).location != NSNotFound {
+                if braceDepth > 0 { spans.append(SyntaxSpan(range: r, kind: .key)) }
+            } else if m.range(at: 3).location != NSNotFound {
+                let tok = nsLine.substring(with: m.range(at: 3))
+                let kind: SyntaxTokenKind =
+                    (tok == "true" || tok == "false" || tok == "True" || tok == "False")
+                    ? .boolean : (policyKind(tok) ?? .number)
+                spans.append(SyntaxSpan(range: r, kind: kind))
             } else {
-                i += 1
+                spans.append(SyntaxSpan(range: r, kind: .string))
             }
         }
-    }
-
-    private static func asciiSlice(_ u: [UInt16], _ start: Int, _ end: Int) -> String? {
-        guard end > start, end - start <= 48 else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(end - start)
-        for idx in start..<end {
-            guard u[idx] < 0x80 else { return nil }
-            bytes.append(UInt8(u[idx]))
+        if commentIdx < line.endIndex {
+            spans.append(.slice(commentIdx..<line.endIndex, in: line, base: base, .comment))
         }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-
-    private static func isYAMLNumber(_ u: [UInt16], _ start: Int, _ end: Int) -> Bool {
-        guard end > start else { return false }
-        var i = start
-        if u[i] == 0x2B || u[i] == 0x2D { i += 1 }
-        guard i < end, isDigit(u[i]) else { return false }
-        var sawDigit = false
-        var sawDot = false
-        var sawExp = false
-        while i < end {
-            let c = u[i]
-            if isDigit(c) || c == 0x5F {
-                sawDigit = true
-            } else if c == 0x2E && !sawDot && !sawExp {
-                sawDot = true
-            } else if (c == 0x65 || c == 0x45) && sawDigit && !sawExp {
-                sawExp = true
-                sawDigit = false
-                if i + 1 < end && (u[i + 1] == 0x2B || u[i + 1] == 0x2D) { i += 1 }
-            } else if !sawDot && !sawExp && c == 0x2F {
-                // CIDR suffix digits
-            } else {
-                return false
-            }
-            i += 1
-        }
-        return sawDigit
     }
 }

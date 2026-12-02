@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 5. Overrides Settings Page (Draft-Backed + Window-Wide Save `[1.2]`, `[5.3]`)
+// MARK: - 5. Overrides Settings Page
 
 private struct OverrideEditRequest: Identifiable {
     let id = UUID()
@@ -41,8 +41,7 @@ struct OverrideCatalogRows<Content: View>: View {
         let currentOrder = controller.renderOrder(fallback: baseOrder)
         if currentOrder.isEmpty {
             Text(emptyText)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12)).foregroundStyle(.secondary)
                 .frame(
                     maxWidth: .infinity, minHeight: SettingsFormMetrics.rowContentHeight, alignment: .leading)
         } else {
@@ -53,24 +52,15 @@ struct OverrideCatalogRows<Content: View>: View {
                     let isDragging = controller.draggingID == refID
                     let slot = controller.visualSlot(forIndex: index, id: refID)
                     OverrideCatalogRowItem(
-                        refID: refID,
-                        isVisualFirst: slot == 0,
-                        isVisualLast: slot == count - 1,
-                        isDragging: isDragging,
-                        canReorder: canReorder,
-                        coordSpace: coordSpace,
-                        language: language,
-                        isDragGestureActive: $isDragGestureActive,
+                        refID: refID, isVisualFirst: slot == 0, isVisualLast: slot == count - 1,
+                        isDragging: isDragging, canReorder: canReorder, coordSpace: coordSpace,
+                        language: language, isDragGestureActive: $isDragGestureActive,
                         onDragChanged: { translationY in
                             controller.updateDrag(
-                                id: refID,
-                                translationY: translationY,
-                                rowPitch: Self.rowPitch,
+                                id: refID, translationY: translationY, rowPitch: Self.rowPitch,
                                 baseOrder: { baseOrder })
                         },
-                        onDragEnded: {
-                            controller.endDrag(rowPitch: Self.rowPitch, apply: reorder)
-                        },
+                        onDragEnded: { controller.endDrag(rowPitch: Self.rowPitch, apply: reorder) },
                         content: content
                     )
                     .offset(y: controller.offsetY(forIndex: index, id: refID, rowPitch: Self.rowPitch))
@@ -81,11 +71,7 @@ struct OverrideCatalogRows<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .coordinateSpace(name: coordSpace)
             .onChange(of: isDragGestureActive) { _, active in
-                if !active {
-                    DispatchQueue.main.async {
-                        controller.cancelIfAborted()
-                    }
-                }
+                if !active { DispatchQueue.main.async { controller.cancelIfAborted() } }
             }
         }
     }
@@ -107,14 +93,12 @@ private struct OverrideCatalogRowItem<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
 
-    private var en: Bool { language == .english }
-
     private var rowShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: isDragging ? 8 : (isVisualFirst ? 10 : 0),
-            bottomLeadingRadius: isDragging ? 8 : (isVisualLast ? 10 : 0),
-            bottomTrailingRadius: isDragging ? 8 : (isVisualLast ? 10 : 0),
-            topTrailingRadius: isDragging ? 8 : (isVisualFirst ? 10 : 0))
+        let topR: CGFloat = isDragging ? 8 : (isVisualFirst ? 10 : 0)
+        let botR: CGFloat = isDragging ? 8 : (isVisualLast ? 10 : 0)
+        return UnevenRoundedRectangle(
+            topLeadingRadius: topR, bottomLeadingRadius: botR,
+            bottomTrailingRadius: botR, topTrailingRadius: topR)
     }
 
     var body: some View {
@@ -124,7 +108,7 @@ private struct OverrideCatalogRowItem<Content: View>: View {
                 .foregroundStyle(isDragging ? AppTheme.accent(for: colorScheme) : .secondary)
                 .opacity(canReorder ? 1 : 0.35)
                 .frame(width: 16, height: SettingsFormMetrics.rowContentHeight)
-                .help(en ? "Drag to reorder" : "拖动以排序")
+                .help(L10n.tr(language, "拖动以排序", "Drag to reorder"))
             content(refID)
         }
         .padding(.horizontal, 10)
@@ -141,26 +125,14 @@ private struct OverrideCatalogRowItem<Content: View>: View {
                 rowShape.fill(Color.primary.opacity(0.035))
             }
         }
-        .overlay(alignment: .bottom) {
-            if !isDragging && !isVisualLast {
-                Divider()
-            }
-        }
+        .overlay(alignment: .bottom) { if !isDragging && !isVisualLast { Divider() } }
         .contentShape(rowShape)
         .onHover { hovered = $0 }
         .gesture(
             DragGesture(minimumDistance: canReorder ? 4 : 100_000, coordinateSpace: .named(coordSpace))
-                .updating(isDragGestureActive) { _, active, _ in
-                    if canReorder { active = true }
-                }
-                .onChanged { value in
-                    guard canReorder else { return }
-                    onDragChanged(value.translation.height)
-                }
-                .onEnded { _ in
-                    guard canReorder else { return }
-                    onDragEnded()
-                }
+                .updating(isDragGestureActive) { _, active, _ in if canReorder { active = true } }
+                .onChanged { if canReorder { onDragChanged($0.translation.height) } }
+                .onEnded { _ in if canReorder { onDragEnded() } }
         )
     }
 }
@@ -174,135 +146,111 @@ struct OverridesSettingsPage: View {
     @State private var referenceDetail: OverrideReferenceDetail?
     @State private var removalRequest: OverrideRemovalRequest?
 
-    private var en: Bool { state.language == .english }
-
     private func locations(for id: UUID) -> [String] {
         var result: [String] = []
         if draft.globalIDs.contains(id) {
-            result.append(en ? "Global Overrides" : "全局覆写")
+            result.append(state.tr("全局覆写", "Global Overrides"))
         }
         for sub in state.subscriptions where sub.enabledOverrideIDs.contains(id) {
-            result.append(en ? "Subscription · \(sub.name)" : "订阅 · \(sub.name)")
+            result.append(state.tr("订阅 · \(sub.name)", "Subscription · \(sub.name)"))
         }
         return result
-    }
-
-    private var globalRefsBinding: Binding<[UUID]> {
-        Binding(
-            get: { draft.globalIDs },
-            set: { draft.setGlobalIDs($0) })
     }
 
     var body: some View {
         let names = Dictionary(uniqueKeysWithValues: draft.library.map { ($0.id, $0.name) })
         let globalIDs = draft.globalIDs
+        let globalRefsBinding = Binding<[UUID]>(
+            get: { draft.globalIDs }, set: { draft.setGlobalIDs($0) })
+
         Form {
             Section {
                 OverrideCatalogRows(
                     order: { globalIDs },
-                    emptyText: en ? "No global overrides added." : "暂无全局覆写。",
+                    emptyText: state.tr("暂无全局覆写。", "No global overrides added."),
                     language: state.language,
                     reorder: { draft.setGlobalIDs($0) }
                 ) { refID in
-                    let name = names[refID] ?? (en ? "Unavailable" : "不可用")
                     Image(systemName: "link")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    Text(name).font(.system(size: 13)).lineLimit(1)
+                        .font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
+                    Text(names[refID] ?? state.tr("不可用", "Unavailable")).font(.system(size: 13)).lineLimit(1)
                     Spacer(minLength: 4)
                     WindowIconButton(
-                        symbol: "minus.circle",
-                        title: en ? "Remove" : "移除",
-                        size: 22,
-                        destructive: true
-                    ) {
-                        draft.removeFromGlobal(refID)
-                    }
+                        symbol: "minus.circle", title: state.tr("移除", "Remove"), size: 22, destructive: true
+                    ) { draft.removeFromGlobal(refID) }
                 }
             } header: {
                 HStack {
-                    Text(en ? "Global Overrides" : "全局覆写")
+                    Text(state.tr("全局覆写", "Global Overrides"))
                     Spacer()
                     OverrideReferenceMenu(
                         library: draft.library.map { ($0.id, $0.name) },
-                        references: globalRefsBinding,
-                        language: state.language)
+                        references: globalRefsBinding, language: state.language)
                 }
             } footer: {
                 Text(
-                    en
-                        ? "Global overrides apply in order before per-subscription overrides. Drag to reorder."
-                        : "全局覆写按顺序作用于所有订阅，优先于订阅专属覆写。拖动可调整顺序。"
+                    state.tr(
+                        "全局覆写按顺序最先作用于所有订阅，同名项可被订阅专属覆写覆盖。拖动可调整顺序。",
+                        "Global overrides apply first in order, and matching keys can be overridden by per-subscription overrides. Drag to reorder."
+                    )
                 )
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             }
 
             Section {
                 OverrideCatalogRows(
                     order: { draft.library.map(\.id) },
-                    emptyText: en ? "No overrides in library." : "覆写库为空。",
+                    emptyText: state.tr("覆写库为空。", "No overrides in library."),
                     language: state.language,
                     reorder: { draft.reorderLibrary($0) }
                 ) { refID in
                     if let entry = draft.library.first(where: { $0.id == refID }) {
                         let refs = locations(for: refID)
                         Image(systemName: "doc.text")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        Text(entry.name)
-                            .font(.system(size: 13))
-                            .lineLimit(1)
-                            .layoutPriority(1)
+                            .font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 18)
+                        Text(entry.name).font(.system(size: 13)).lineLimit(1).layoutPriority(1)
                         Spacer(minLength: 4)
                         Button {
                             referenceDetail = OverrideReferenceDetail(name: entry.name, locations: refs)
                         } label: {
-                            Text(en ? "\(refs.count) refs" : "\(refs.count) 处引用")
+                            Text(state.tr("\(refs.count) 处引用", "\(refs.count) refs"))
                         }
                         .buttonStyle(WindowActionStyle.section)
-                        .help(en ? "View override references" : "查看引用位置")
-                        WindowIconButton(symbol: "square.and.pencil", title: en ? "Edit" : "编辑", size: 22) {
-                            editRequest = OverrideEditRequest(existing: entry)
-                        }
+                        .help(state.tr("查看引用位置", "View override references"))
                         WindowIconButton(
-                            symbol: "trash", title: en ? "Delete" : "删除", size: 22, destructive: true
+                            symbol: "square.and.pencil", title: state.tr("编辑", "Edit"), size: 22
+                        ) { editRequest = OverrideEditRequest(existing: entry) }
+                        WindowIconButton(
+                            symbol: "trash", title: state.tr("删除", "Delete"), size: 22, destructive: true
                         ) {
                             removalRequest = OverrideRemovalRequest(
-                                targetID: refID,
-                                name: entry.name,
-                                referenceCount: refs.count)
+                                targetID: refID, name: entry.name, referenceCount: refs.count)
                         }
                     }
                 }
             } header: {
                 HStack {
-                    Text(en ? "Override Library" : "覆写库")
+                    Text(state.tr("覆写库", "Override Library"))
                     Spacer()
                     Button {
                         editRequest = OverrideEditRequest(existing: nil)
                     } label: {
-                        Label(en ? "New" : "新建", systemImage: "plus")
+                        Label(state.tr("新建", "New"), systemImage: "plus")
                     }
                     .buttonStyle(WindowActionStyle())
                 }
             } footer: {
                 Text(
-                    en
-                        ? "Drag to reorder. Click Save in the top-right corner to validate and apply changes."
-                        : "拖动可调整顺序。修改完成后点击右上角「保存」统一校验并生效。"
+                    state.tr(
+                        "拖动可调整顺序。修改完成后点击右上角「保存」统一校验并生效。",
+                        "Drag to reorder. Click Save in the top-right corner to validate and apply changes.")
                 )
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .onAppear {
-            draft.loadIfNeeded(from: state)
-        }
+        .onAppear { draft.loadIfNeeded(from: state) }
         .sheet(item: $editRequest) { req in
             OverrideEditorSheet(
                 existing: req.existing,
@@ -310,37 +258,31 @@ struct OverridesSettingsPage: View {
                 existingNames: Set(
                     draft.library.filter { $0.id != req.existing?.id }.map { $0.name.lowercased() }),
                 language: state.language
-            ) { committedName, committedYAML in
-                draft.upsertOverride(id: req.existing?.id, name: committedName, yaml: committedYAML)
-            }
+            ) { draft.upsertOverride(id: req.existing?.id, name: $0, yaml: $1) }
         }
-        .sheet(item: $referenceDetail) { detail in
-            OverrideReferencesSheet(detail: detail, language: state.language)
-        }
+        .sheet(item: $referenceDetail) { OverrideReferencesSheet(detail: $0, language: state.language) }
         .alert(
-            en ? "Delete Override?" : "删除覆写？",
+            state.tr("删除覆写？", "Delete Override?"),
             isPresented: Binding(get: { removalRequest != nil }, set: { if !$0 { removalRequest = nil } })
         ) {
-            Button(en ? "Delete" : "删除", role: .destructive) {
+            Button(state.tr("删除", "Delete"), role: .destructive) {
                 if let req = removalRequest {
                     removalRequest = nil
                     draft.deleteFromLibrary(req.targetID)
                 }
             }
-            Button(en ? "Cancel" : "取消", role: .cancel) { removalRequest = nil }
+            Button(state.tr("取消", "Cancel"), role: .cancel) { removalRequest = nil }
         } message: {
             if let req = removalRequest {
-                if req.referenceCount > 0 {
-                    Text(
-                        en
-                            ? "\"\(req.name)\" is referenced in \(req.referenceCount) place(s). Deleting it will also remove those references after saving."
-                            : "“\(req.name)”当前有 \(req.referenceCount) 处引用，删除后将在保存时一并移除这些引用。")
-                } else {
-                    Text(
-                        en
-                            ? "Delete \"\(req.name)\" from the library? Click Save to apply."
-                            : "将从覆写库中删除“\(req.name)”，点击右上角「保存」后生效。")
-                }
+                Text(
+                    req.referenceCount > 0
+                        ? state.tr(
+                            "“\(req.name)”当前有 \(req.referenceCount) 处引用，删除后将在保存时一并移除这些引用。",
+                            "\"\(req.name)\" is referenced in \(req.referenceCount) place(s). Deleting it will also remove those references after saving."
+                        )
+                        : state.tr(
+                            "将从覆写库中删除“\(req.name)”，点击右上角「保存」后生效。",
+                            "Delete \"\(req.name)\" from the library? Click Save to apply."))
             }
         }
     }
@@ -353,13 +295,10 @@ private struct OverrideReferencesSheet: View {
     @State private var copyFeedback = TransientFeedback()
     @Environment(\.dismiss) private var dismiss
 
-    private var en: Bool { language == .english }
-
     private var bodyText: String {
-        if detail.locations.isEmpty {
-            return en ? "Not referenced by Global Overrides or any subscription." : "当前未被全局覆写或任何订阅引用。"
-        }
-        return detail.locations.joined(separator: "\n")
+        detail.locations.isEmpty
+            ? L10n.tr(language, "当前未被全局覆写或任何订阅引用。", "Not referenced by Global Overrides or any subscription.")
+            : detail.locations.joined(separator: "\n")
     }
 
     var body: some View {
@@ -368,44 +307,38 @@ private struct OverrideReferencesSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(detail.name).font(.system(size: 16, weight: .semibold)).lineLimit(1)
                     Text(
-                        en
-                            ? "Referenced in \(detail.locations.count) place(s)"
-                            : "共 \(detail.locations.count) 处引用"
+                        L10n.tr(
+                            language, "共 \(detail.locations.count) 处引用",
+                            "Referenced in \(detail.locations.count) place(s)")
                     )
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(copyFeedback.isActive ? (en ? "Copied" : "已复制") : (en ? "Copy" : "复制")) {
+                Button(
+                    copyFeedback.isActive
+                        ? L10n.tr(language, "已复制", "Copied") : L10n.tr(language, "复制", "Copy")
+                ) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(bodyText, forType: .string)
                     copyFeedback.trigger()
                 }
-                Button(en ? "Done" : "完成") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button(L10n.tr(language, "完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if detail.locations.isEmpty {
-                        Text(bodyText)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        Text(bodyText).font(.system(size: 12)).foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(detail.locations.enumerated()), id: \.offset) { _, loc in
                             HStack(spacing: 8) {
-                                Image(systemName: "link")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Text(loc)
-                                    .font(.system(size: 12.5))
-                                    .textSelection(.enabled)
+                                Image(systemName: "link").font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text(loc).font(.system(size: 12.5)).textSelection(.enabled)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
@@ -413,16 +346,13 @@ private struct OverrideReferencesSheet: View {
             )
             .overlay {
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.primary.opacity(0.09))
-                    .allowsHitTesting(false)
+                    .strokeBorder(Color.primary.opacity(0.09)).allowsHitTesting(false)
             }
         }
         .padding(24)
         .frame(width: NativeSheetGeometry.catalogDetail.width, height: 320)
         .background(Color(nsColor: .textBackgroundColor))
-        .onDisappear {
-            copyFeedback.cancel()
-        }
+        .onDisappear { copyFeedback.cancel() }
     }
 }
 
@@ -443,27 +373,19 @@ private struct OverrideEditorSheet: View {
     @State private var errorText: String?
     @State private var confirmingDiscard = false
 
-    private var en: Bool { language == .english }
-
-    private var hasChanges: Bool {
-        name != initialName || isYAMLDirty
-    }
+    private var hasChanges: Bool { name != initialName || isYAMLDirty }
 
     private var nameIssue: String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return en ? "Name is required." : "名称不能为空。" }
+        if trimmed.isEmpty { return L10n.tr(language, "名称不能为空。", "Name is required.") }
         if existingNames.contains(trimmed.lowercased()) {
-            return en ? "An override with this name already exists." : "已存在同名覆写。"
+            return L10n.tr(language, "已存在同名覆写。", "An override with this name already exists.")
         }
         return nil
     }
 
     private func requestCancel() {
-        if hasChanges {
-            confirmingDiscard = true
-        } else {
-            dismiss()
-        }
+        if hasChanges { confirmingDiscard = true } else { dismiss() }
     }
 
     private func commit() {
@@ -483,36 +405,43 @@ private struct OverrideEditorSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(existing == nil ? (en ? "New Override" : "新建覆写") : (en ? "Edit Override" : "编辑覆写"))
-                    .font(.system(size: 16, weight: .semibold))
+                Text(
+                    existing == nil
+                        ? L10n.tr(language, "新建覆写", "New Override")
+                        : L10n.tr(language, "编辑覆写", "Edit Override")
+                )
+                .font(.system(size: 16, weight: .semibold))
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 12) {
-                        Text(en ? "Name" : "名称").font(.system(size: 12)).frame(width: 90, alignment: .leading)
-                        TextField(en ? "Required" : "必填", text: $name)
-                            .suppressSystemTextAssistants()
-                            .textFieldStyle(.roundedBorder)
+                        Text(L10n.tr(language, "名称", "Name"))
+                            .font(.system(size: 12)).frame(width: 90, alignment: .leading)
+                        TextField(L10n.tr(language, "必填", "Required"), text: $name)
+                            .suppressSystemTextAssistants().textFieldStyle(.roundedBorder)
                             .font(.system(size: 13))
                     }
                     if !name.isEmpty, let nameIssue {
                         Text(nameIssue).font(.system(size: 11)).foregroundStyle(.red)
                     }
                 }
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text(en ? "YAML Content" : "YAML 内容").font(.system(size: 12, weight: .medium))
+                        Text(L10n.tr(language, "YAML 内容", "YAML Content"))
+                            .font(.system(size: 12, weight: .medium))
                         Spacer(minLength: 4)
                         Text(
-                            en
-                                ? "Supports key!, +key, key+, <key>"
-                                : "支持 key! 整块覆盖 · +key 前插 · key+ 后插 · <key> 转义"
+                            L10n.tr(
+                                language, "支持 key! 整块覆盖 · +key 前插 · key+ 后插 · <key> 转义",
+                                "Supports key!, +key, key+, <key>")
                         )
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                         .help(
-                            en
-                                ? "Merged in 4 stages (key → key! → +key → key+): key! discards subscription and plain key values, merging multiple key! blocks across overrides using normal rules (deep-merging mappings, replacing arrays; nested +key / key+ arrays inside key! are supported). +key / key+ prepend or append array items."
-                                : "按 key → key! → +key → key+ 分段生效：出现 key! 时屏蔽订阅与普通 key，多个文件的 key! 按正常 key 规则合并（字典深度合并、数组后盖前，key! 内部子数组也可直接用 +key / key+）；+key / key+ 用于数组头尾增补。"
-                        )
+                            L10n.tr(
+                                language,
+                                "按 key → key! → +key → key+ 分段生效：出现 key! 时屏蔽订阅与普通 key，多个文件的 key! 按正常 key 规则合并（字典深度合并、数组后盖前，key! 内部子数组也可直接用 +key / key+）；+key / key+ 用于数组头尾增补。",
+                                "Merged in 4 stages (key → key! → +key → key+): key! discards subscription and plain key values, merging multiple key! blocks across overrides using normal rules (deep-merging mappings, replacing arrays; nested +key / key+ arrays inside key! are supported). +key / key+ prepend or append array items."
+                            ))
                     }
                     NativeYAMLEditor(text: $yaml, onEscape: requestCancel)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -522,52 +451,38 @@ private struct OverrideEditorSheet: View {
                         }
                 }
                 Text(
-                    en
-                        ? "Changes stay in draft until you click Save in the top-right corner."
-                        : "修改暂存于草稿，点击右上角「保存」后统一校验并生效。"
+                    L10n.tr(
+                        language,
+                        "修改暂存于草稿，点击右上角「保存」后统一校验并生效。",
+                        "Changes stay in draft until you click Save in the top-right corner.")
                 )
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
+            .padding(.horizontal, 24).padding(.top, 24)
 
             SheetActionFooter {
                 if let errorText {
                     Label(errorText, systemImage: "exclamationmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .help(errorText)
+                        .font(.system(size: 11)).foregroundStyle(.red).lineLimit(2).help(errorText)
                 }
                 Spacer()
-                SheetCancelButton(title: en ? "Cancel" : "取消") { requestCancel() }
-                Button(en ? "Done" : "完成") {
-                    commit()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(nameIssue != nil || (existing != nil && !hasChanges))
+                SheetCancelButton(title: L10n.tr(language, "取消", "Cancel"), action: requestCancel)
+                Button(L10n.tr(language, "完成", "Done"), action: commit)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(nameIssue != nil || (existing != nil && !hasChanges))
             }
         }
         .frame(
             width: NativeSheetGeometry.overrideEditor.width, height: NativeSheetGeometry.overrideEditor.height
         )
-        .background(Color(nsColor: .textBackgroundColor))
-        .background(SheetUnsavedChangesTracker(hasUnsavedChanges: hasChanges))
-        .interactiveDismissDisabled(hasChanges)
-        .onExitCommand { requestCancel() }
+        .sheetUnsavedGuard(
+            hasUnsaved: hasChanges, confirmingDiscard: $confirmingDiscard,
+            language: language, onRequestCancel: requestCancel, onDiscard: { dismiss() }
+        )
         .onChange(of: name) { _, _ in errorText = nil }
         .onChange(of: yaml) { _, newValue in
             isYAMLDirty = (newValue != initialYAML)
             errorText = nil
-        }
-        .confirmationDialog(
-            en ? "Discard unsaved changes?" : "放弃未保存的修改？",
-            isPresented: $confirmingDiscard
-        ) {
-            Button(en ? "Discard" : "放弃修改", role: .destructive) { dismiss() }
-            Button(en ? "Keep Editing" : "继续编辑", role: .cancel) {}
         }
         .onAppear {
             if let existing {
@@ -592,88 +507,51 @@ struct ResourcesSettingsPage: View {
     @Binding var rawFieldTexts: [SettingsValidationField: String]
     @Binding var rawFieldErrors: [SettingsValidationField: String]
 
-    private var en: Bool { state.language == .english }
-
-    private func rawTextBinding(for field: SettingsValidationField) -> Binding<String?> {
-        Binding(
-            get: { rawFieldTexts[field] },
-            set: { newVal in
-                if let newVal {
-                    rawFieldTexts[field] = newVal
-                } else {
-                    rawFieldTexts.removeValue(forKey: field)
-                }
-            })
-    }
-
-    private func updateFieldError(_ field: SettingsValidationField, _ message: String?) {
-        if let message {
-            rawFieldErrors[field] = message
-        } else {
-            rawFieldErrors.removeValue(forKey: field)
-        }
-    }
-
     var body: some View {
+        let lang = state.language
         Form {
-            Section(en ? "GEO Data Sources" : "GEO 数据源") {
+            Section(state.tr("GEO 数据源", "GEO Data Sources")) {
                 GEOAddressRow(
-                    title: "GeoIP",
-                    url: $draft.geoIPURL,
-                    first: true,
-                    language: state.language,
-                    rawText: rawTextBinding(for: .geoIPURL)
-                ) { updateFieldError(.geoIPURL, $0) }
+                    title: "GeoIP", url: $draft.geoIPURL, first: true, language: lang,
+                    rawText: $rawFieldTexts.optionalValue(for: .geoIPURL)
+                ) { $rawFieldErrors.setOptional($0, for: .geoIPURL) }
                 GEOAddressRow(
-                    title: "GeoSite",
-                    url: $draft.geoSiteURL,
-                    language: state.language,
-                    rawText: rawTextBinding(for: .geoSiteURL)
-                ) { updateFieldError(.geoSiteURL, $0) }
+                    title: "GeoSite", url: $draft.geoSiteURL, language: lang,
+                    rawText: $rawFieldTexts.optionalValue(for: .geoSiteURL)
+                ) { $rawFieldErrors.setOptional($0, for: .geoSiteURL) }
                 GEOAddressRow(
-                    title: "MMDB",
-                    url: $draft.mmdbURL,
-                    language: state.language,
-                    rawText: rawTextBinding(for: .mmdbURL)
-                ) { updateFieldError(.mmdbURL, $0) }
+                    title: "MMDB", url: $draft.mmdbURL, language: lang,
+                    rawText: $rawFieldTexts.optionalValue(for: .mmdbURL)
+                ) { $rawFieldErrors.setOptional($0, for: .mmdbURL) }
                 GEOAddressRow(
-                    title: "ASN",
-                    url: $draft.asnURL,
-                    last: true,
-                    language: state.language,
-                    rawText: rawTextBinding(for: .asnURL)
-                ) { updateFieldError(.asnURL, $0) }
+                    title: "ASN", url: $draft.asnURL, last: true, language: lang,
+                    rawText: $rawFieldTexts.optionalValue(for: .asnURL)
+                ) { $rawFieldErrors.setOptional($0, for: .asnURL) }
             }
 
-            Section {
-                Picker(en ? "GEO Format" : "数据格式", selection: $draft.datMode) {
+            Section(state.tr("GEO 更新设置", "GEO Update Settings")) {
+                Picker(state.tr("数据格式", "GEO Format"), selection: $draft.datMode) {
                     Text(verbatim: "DB / MMDB").tag(false)
                     Text(verbatim: "DAT").tag(true)
                 }
                 .frame(height: SettingsFormMetrics.rowContentHeight)
 
-                Toggle(en ? "Auto Update" : "自动更新", isOn: $draft.autoUpdate)
+                Toggle(state.tr("自动更新", "Auto Update"), isOn: $draft.autoUpdate)
                     .frame(height: SettingsFormMetrics.rowContentHeight)
 
                 HStack {
-                    Text(en ? "Update Interval" : "更新间隔")
+                    Text(state.tr("更新间隔", "Update Interval"))
                     Spacer()
                     ValidatedIntTextField(
-                        title: "",
-                        labelsHidden: true,
-                        value: $draft.intervalHours,
-                        range: 1...720,
-                        isEnabled: draft.autoUpdate,
-                        width: 44,
-                        rawText: rawTextBinding(for: .geoInterval),
-                        errorMessage: { _ in en ? "Interval must be 1–720 hours" : "更新间隔需为 1–720 小时" },
-                        onErrorChange: { updateFieldError(.geoInterval, $0) })
-                    Text(en ? "hours" : "小时").foregroundStyle(.secondary)
+                        title: "", labelsHidden: true, value: $draft.intervalHours,
+                        range: 1...720, isEnabled: draft.autoUpdate, width: 44,
+                        rawText: $rawFieldTexts.optionalValue(for: .geoInterval),
+                        errorMessage: { _ in state.tr("更新间隔需为 1–720 小时", "Interval must be 1–720 hours") },
+                        onErrorChange: { $rawFieldErrors.setOptional($0, for: .geoInterval) })
+                    Text(state.tr("小时", "hours")).foregroundStyle(.secondary)
                 }
                 .frame(height: SettingsFormMetrics.rowContentHeight)
                 .disabled(!draft.autoUpdate)
-            } header: {
-                Text(en ? "GEO Update Settings" : "GEO 更新设置")
             }
         }
         .formStyle(.grouped)

@@ -1,58 +1,35 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Unified Adaptive Palette (Calm, High-Legibility on Light & Dark Glass)
+// MARK: - Unified Adaptive Palette
 
 enum AppTheme {
-    /// Eye-friendly accent color with high readability on both light and dark translucent glass.
     static func accent(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.44, green: 0.73, blue: 1.0)  // Luminous soft sky blue (#70BAFF)
-            : Color(red: 0.06, green: 0.44, blue: 0.86)  // Refined Apple blue (#0F70DB)
+            ? Color(red: 0.44, green: 0.73, blue: 1.0)
+            : Color(red: 0.06, green: 0.44, blue: 0.86)
     }
 
-    /// Solid button/pill fill behind white text (high white-text contrast, calm saturation without neon glare).
     static func accentFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.17, green: 0.48, blue: 0.88)  // Calm cobalt (#2B7AE0)
-            : Color(red: 0.09, green: 0.41, blue: 0.86)  // Clean blue (#1668DC)
+            ? Color(red: 0.17, green: 0.48, blue: 0.88)
+            : Color(red: 0.09, green: 0.41, blue: 0.86)
     }
 
-    /// Solid emerald fill behind white text (e.g., active TUN pill).
     static func greenFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.14, green: 0.58, blue: 0.34)  // Calm emerald (#249457)
+            ? Color(red: 0.14, green: 0.58, blue: 0.34)
             : Color(red: 0.15, green: 0.62, blue: 0.35)
     }
 
-    /// Selection row background on glass side panels (avoids vibrating blue-on-gray in dark mode).
-    static func selectionFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.14)
-            : accent(for: .light).opacity(0.11)
-    }
-
-    /// Selected row primary text color (crisp white in dark mode, deep legible blue in light mode).
-    static func selectionText(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? .primary
-            : Color(red: 0.04, green: 0.36, blue: 0.78)
-    }
-
-    /// Elevated segmented control thumb background (frosted light-gray pill in dark mode, never pitch black).
     static func segmentThumbFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.16)
-            : Color(nsColor: .controlBackgroundColor)
+        scheme == .dark ? Color.white.opacity(0.16) : Color(nsColor: .controlBackgroundColor)
     }
 
     static func segmentThumbBorder(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.18)
-            : Color.primary.opacity(0.08)
+        scheme == .dark ? Color.white.opacity(0.18) : Color.primary.opacity(0.08)
     }
 
-    /// Neutral frosted hover highlight for Settings action rows.
     static func hoverRowFill(for scheme: ColorScheme, pressed: Bool) -> Color {
         scheme == .dark
             ? Color.white.opacity(pressed ? 0.14 : 0.08)
@@ -60,7 +37,15 @@ enum AppTheme {
     }
 }
 
-// MARK: - Window Action Button Style
+// MARK: - Window Action & Undimmed Plain Button Styles
+
+struct UndimmedPlainButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+extension ButtonStyle where Self == UndimmedPlainButtonStyle {
+    static var undimmedPlain: UndimmedPlainButtonStyle { UndimmedPlainButtonStyle() }
+}
 
 @MainActor
 struct WindowActionStyle: ButtonStyle {
@@ -85,19 +70,17 @@ struct WindowActionStyle: ButtonStyle {
         @Environment(\.isEnabled) private var enabled
         @State private var hovered = false
 
-        private var confirmedColor: Color {
-            colorScheme == .dark
+        var body: some View {
+            let confirmedColor =
+                colorScheme == .dark
                 ? Color(red: 0.25, green: 0.85, blue: 0.56)
                 : Color(red: 0.11, green: 0.65, blue: 0.33)
-        }
-
-        var body: some View {
             let isConfirmed = enabled && style.confirmed
             let emphasized = enabled && (hovered || configuration.isPressed || style.active || isConfirmed)
             let tint =
                 isConfirmed
                 ? confirmedColor
-                : style.destructive ? Color.red : AppTheme.accent(for: colorScheme)
+                : (style.destructive ? Color.red : AppTheme.accent(for: colorScheme))
             let shape = RoundedRectangle(cornerRadius: 7)
             configuration.label
                 .lineLimit(1)
@@ -134,8 +117,7 @@ struct WindowSearchField: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField(prompt, text: $search)
                 .suppressSystemTextAssistants()
                 .textFieldStyle(.plain)
@@ -216,7 +198,7 @@ struct WindowIconButton: View {
     }
 }
 
-// MARK: - Transient Confirmation Feedback (1.5s Auto-Reset)
+// MARK: - Transient Confirmation Feedback
 
 @Observable
 @MainActor
@@ -226,15 +208,11 @@ final class TransientFeedback {
 
     func trigger(duration: Duration = .milliseconds(1500)) {
         resetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.16)) {
-            isActive = true
-        }
+        withAnimation(.easeInOut(duration: 0.16)) { isActive = true }
         resetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                self.isActive = false
-            }
+            withAnimation(.easeInOut(duration: 0.2)) { self.isActive = false }
             self.resetTask = nil
         }
     }
@@ -243,9 +221,7 @@ final class TransientFeedback {
         resetTask?.cancel()
         resetTask = nil
         if isActive {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                isActive = false
-            }
+            withAnimation(.easeInOut(duration: 0.18)) { isActive = false }
         }
     }
 }
@@ -256,33 +232,23 @@ final class TransientKeyedFeedback<Key: Hashable> {
     private(set) var activeKeys: Set<Key> = []
     private var resetTasks: [Key: Task<Void, Never>] = [:]
 
-    func isActive(_ key: Key) -> Bool {
-        activeKeys.contains(key)
-    }
+    func isActive(_ key: Key) -> Bool { activeKeys.contains(key) }
 
     func trigger(_ key: Key, duration: Duration = .milliseconds(1500)) {
         resetTasks[key]?.cancel()
-        withAnimation(.easeInOut(duration: 0.16)) {
-            _ = activeKeys.insert(key)
-        }
+        withAnimation(.easeInOut(duration: 0.16)) { _ = activeKeys.insert(key) }
         resetTasks[key] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                _ = self.activeKeys.remove(key)
-            }
+            withAnimation(.easeInOut(duration: 0.2)) { _ = self.activeKeys.remove(key) }
             self.resetTasks.removeValue(forKey: key)
         }
     }
 
     func cancelAll() {
-        for task in resetTasks.values {
-            task.cancel()
-        }
+        for task in resetTasks.values { task.cancel() }
         resetTasks.removeAll()
-        if !activeKeys.isEmpty {
-            activeKeys.removeAll()
-        }
+        if !activeKeys.isEmpty { activeKeys.removeAll() }
     }
 }
 
@@ -292,7 +258,6 @@ struct CopyIconButton: View {
     var copiedTitle: String?
     var size: CGFloat = 28
     let onCopy: @MainActor () -> Void
-
     @State private var feedback = TransientFeedback()
 
     var body: some View {
@@ -305,9 +270,7 @@ struct CopyIconButton: View {
             onCopy()
             feedback.trigger()
         }
-        .onDisappear {
-            feedback.cancel()
-        }
+        .onDisappear { feedback.cancel() }
     }
 }
 
@@ -321,6 +284,28 @@ enum NativeMenuEntry {
         enabled: Bool = true,
         action: @MainActor () -> Void)
     case separator
+
+    @MainActor
+    static func buildMenu(from entries: [NativeMenuEntry], appearance: NSAppearance?) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.appearance = appearance ?? NSApp.effectiveAppearance
+        for entry in entries {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case .action(let title, let symbol, let selected, let enabled, let handler):
+                let item = ContextMenuBuilder.item(title, action: handler)
+                item.isEnabled = enabled
+                item.state = selected ? .on : .off
+                if let symbol {
+                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                }
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
 }
 
 @MainActor
@@ -341,10 +326,36 @@ struct AnchoredMenu<Label: View>: View {
 
 extension View {
     /// Attaches a leak-free AppKit right-click / Control-click `NSMenu` without instantiating
-    /// SwiftUI's `ContextMenuResponder` (`ContextMenuResponder <-> AppKitMenuDelegate` retain cycle).
+    /// SwiftUI's `ContextMenuResponder`.
     @MainActor
     func nativeContextMenu(_ entries: @escaping @MainActor () -> [NativeMenuEntry]) -> some View {
         overlay(NativeContextMenuRepresentable(entries: entries))
+    }
+
+    @MainActor
+    func localErrorAlert(state: AppState, presentedError: Binding<String?>) -> some View {
+        let dismissAction: @MainActor () -> Void = {
+            let dismissed = presentedError.wrappedValue
+            presentedError.wrappedValue = nil
+            if state.lastError == dismissed { state.lastError = nil }
+        }
+        return alert(
+            state.tr("操作失败", "Error"),
+            isPresented: Binding(
+                get: { presentedError.wrappedValue != nil },
+                set: { if !$0 { dismissAction() } })
+        ) {
+            Button(state.tr("复制错误", "Copy Error")) {
+                if let msg = presentedError.wrappedValue {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(msg, forType: .string)
+                }
+                dismissAction()
+            }
+            Button(state.tr("确认", "OK"), role: .cancel, action: dismissAction)
+        } message: {
+            Text(presentedError.wrappedValue ?? "")
+        }
     }
 }
 
@@ -369,7 +380,6 @@ private struct NativeContextMenuRepresentable: NSViewRepresentable {
 @MainActor
 private final class NativeContextMenuNSView: NSView {
     var entriesProvider: (@MainActor () -> [NativeMenuEntry])?
-
     override var isFlipped: Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -383,24 +393,7 @@ private final class NativeContextMenuNSView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let entries = entriesProvider?(), !entries.isEmpty else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
-        for entry in entries {
-            switch entry {
-            case .separator:
-                menu.addItem(.separator())
-            case .action(let title, let symbol, let selected, let enabled, let handler):
-                let item = ContextMenuBuilder.item(title, action: handler)
-                item.isEnabled = enabled
-                item.state = selected ? .on : .off
-                if let symbol {
-                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-                }
-                menu.addItem(item)
-            }
-        }
-        return menu
+        return NativeMenuEntry.buildMenu(from: entries, appearance: window?.effectiveAppearance)
     }
 }
 
@@ -415,26 +408,8 @@ private final class MenuAnchorBox {
         else { return }
         anchor.layoutSubtreeIfNeeded()
 
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.appearance = anchor.window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let menu = NativeMenuEntry.buildMenu(from: entries, appearance: anchor.window?.effectiveAppearance)
         menu.minimumWidth = anchor.bounds.width
-
-        for entry in entries {
-            switch entry {
-            case .separator:
-                menu.addItem(.separator())
-            case .action(let title, let symbol, let selected, let enabled, let handler):
-                let item = ContextMenuBuilder.item(title, action: handler)
-                item.isEnabled = enabled
-                item.state = selected ? .on : .off
-                if let symbol {
-                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-                }
-                menu.addItem(item)
-            }
-        }
-
         activeMenu = menu
         let point = NSPoint(
             x: anchor.bounds.minX,
@@ -466,9 +441,7 @@ private struct MenuAnchorRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ view: MenuAnchorNSView, coordinator: ()) {
         view.box?.cancelActiveMenu()
-        if view.box?.anchor === view {
-            view.box?.anchor = nil
-        }
+        if view.box?.anchor === view { view.box?.anchor = nil }
         view.box = nil
     }
 }
@@ -478,16 +451,12 @@ private final class MenuAnchorNSView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if window != nil, newWindow !== window {
-            box?.cancelActiveMenu()
-        }
+        if window != nil, newWindow !== window { box?.cancelActiveMenu() }
         super.viewWillMove(toWindow: newWindow)
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
-            box?.anchor = self
-        }
+        if window != nil { box?.anchor = self }
     }
 }
 
@@ -522,7 +491,6 @@ struct WindowSelectionMenu<Value: Hashable>: View {
 enum WindowListLayout {
     static let edge: CGFloat = 18
     static let tableInset: CGFloat = 18
-    static let rowDivider = Color.primary.opacity(0.06)
 }
 
 enum WindowColumnAlignment {
@@ -548,44 +516,38 @@ struct WindowColumns {
     let headerHeight: CGFloat
 
     static func routing(language: AppLanguage) -> Self {
-        let en = language == .english
-        return Self(
+        Self(
             columns: [
                 .init("#", 34, .trailing),
-                .init(en ? "Type" : "类型", 147),
-                .init(en ? "Match" : "匹配内容"),
-                .init(en ? "Policy" : "出站策略", 112),
+                .init(L10n.tr(language, "类型", "Type"), 147),
+                .init(L10n.tr(language, "匹配内容", "Match")),
+                .init(L10n.tr(language, "出站策略", "Policy"), 112),
             ],
-            gap: 14,
-            headerHeight: 28)
+            gap: 14, headerHeight: 28)
     }
 
     static func connections(language: AppLanguage) -> Self {
-        let en = language == .english
-        return Self(
+        Self(
             columns: [
-                .init(en ? "Target" : "目标"),
-                .init(en ? "Route" : "链路", 130),
-                .init(en ? "Upload" : "上传", 96, .trailing),
-                .init(en ? "Download" : "下载", 96, .trailing),
-                .init(en ? "Duration" : "时长", 64, .trailing),
+                .init(L10n.tr(language, "目标", "Target")),
+                .init(L10n.tr(language, "链路", "Route"), 130),
+                .init(L10n.tr(language, "上传", "Upload"), 96, .trailing),
+                .init(L10n.tr(language, "下载", "Download"), 96, .trailing),
+                .init(L10n.tr(language, "时长", "Duration"), 64, .trailing),
                 .init(nil, 26),
             ],
-            gap: 16,
-            headerHeight: 28)
+            gap: 16, headerHeight: 28)
     }
 
     static func logs(language: AppLanguage) -> Self {
-        let en = language == .english
-        return Self(
+        Self(
             columns: [
-                .init(en ? "Time" : "时间", 88),
-                .init(en ? "Source" : "来源", 58),
-                .init(en ? "Level" : "级别", 48),
-                .init(en ? "Message" : "消息"),
+                .init(L10n.tr(language, "时间", "Time"), 88),
+                .init(L10n.tr(language, "来源", "Source"), 58),
+                .init(L10n.tr(language, "级别", "Level"), 48),
+                .init(L10n.tr(language, "消息", "Message")),
             ],
-            gap: 14,
-            headerHeight: 26)
+            gap: 14, headerHeight: 26)
     }
 }
 
@@ -605,11 +567,9 @@ struct WindowFilterBar<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        HStack(spacing: 8) {
-            content()
-        }
-        .padding(.horizontal, WindowListLayout.edge)
-        .padding(.vertical, 8)
+        HStack(spacing: 8) { content() }
+            .padding(.horizontal, WindowListLayout.edge)
+            .padding(.vertical, 8)
     }
 }
 
@@ -664,9 +624,7 @@ struct WindowListEmpty: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
+            Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
             if let detail, !detail.isEmpty {
                 Text(detail)
                     .font(.system(size: 12))

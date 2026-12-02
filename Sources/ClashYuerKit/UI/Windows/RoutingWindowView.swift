@@ -44,11 +44,11 @@ private enum RoutingDisplayRow {
     case rule(RoutingRule)
 }
 
-public struct RoutingWindowView: View {
+struct RoutingWindowView: View {
     private static let ruleCellID = NSUserInterfaceItemIdentifier("RoutingRuleCell")
     private static let headerCellID = NSUserInterfaceItemIdentifier("RoutingHeaderCell")
 
-    public let state: AppState
+    let state: AppState
     @Environment(\.colorScheme) private var colorScheme
     @State private var allRules: [RoutingRule] = []
     @State private var filteredSubset: [RoutingRule]? = nil
@@ -68,7 +68,7 @@ public struct RoutingWindowView: View {
     @State private var loadError: String?
     @State private var loadGeneration: UInt64 = 0
 
-    public init(state: AppState) { self.state = state }
+    init(state: AppState) { self.state = state }
 
     private var en: Bool { state.language == .english }
 
@@ -76,9 +76,8 @@ public struct RoutingWindowView: View {
         filteredSubset ?? allRules
     }
 
-    public var body: some View {
+    var body: some View {
         let columns = WindowColumns.routing(language: state.language)
-        let shownRules = activeRules
         VStack(spacing: 0) {
             FeatureHeader(
                 title: state.t("window.routing", fallback: en ? "Routing" : "分流"),
@@ -134,7 +133,7 @@ public struct RoutingWindowView: View {
             Divider().opacity(0.6)
 
             ZStack {
-                if !shownRules.isEmpty {
+                if !displayRows.isEmpty {
                     let isDark = colorScheme == .dark
                     let isEN = en
                     RecycledTableView(
@@ -414,7 +413,11 @@ public struct RoutingWindowView: View {
             rulesRevision &+= 1
         } catch {
             guard loadGeneration == gen else { return }
-            loadError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            loadError = msg
+            if !allRules.isEmpty {
+                state.reportError(error, showToast: true)
+            }
         }
     }
 

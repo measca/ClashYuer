@@ -3,7 +3,7 @@ import Foundation
 
 /// Serialized XPC client talking to `ClashYuerHelper` with immediate timer cleanup,
 /// unified retry logic (`[6.5]`), cancellation safety (`[3.6]`), and structured fault propagation (`[1.11]`).
-public actor HelperClient {
+actor HelperClient {
     private let requestGate = AsyncSerialGate()
     private var connection: NSXPCConnection?
     private var connectionID: UUID?
@@ -11,7 +11,7 @@ public actor HelperClient {
     private var connectionHoldsLease = false
     private let onInterrupted: (@Sendable (UInt64) -> Void)?
 
-    public init(onInterrupted: (@Sendable () -> Void)? = nil) {
+    init(onInterrupted: (@Sendable () -> Void)? = nil) {
         if let onInterrupted {
             self.onInterrupted = { _ in onInterrupted() }
         } else {
@@ -19,15 +19,15 @@ public actor HelperClient {
         }
     }
 
-    public init(onSequencedInterrupted: @escaping @Sendable (UInt64) -> Void) {
+    init(onSequencedInterrupted: @escaping @Sendable (UInt64) -> Void) {
         self.onInterrupted = onSequencedInterrupted
     }
 
-    public func activeConnectionEpoch() -> UInt64 {
+    func activeConnectionEpoch() -> UInt64 {
         connectionEpoch
     }
 
-    public func ping(timeoutSeconds: Double = 10) async throws -> HelperStatus {
+    func ping(timeoutSeconds: Double = 10) async throws -> HelperStatus {
         let reply = try await send(
             .ping,
             establishesLease: false,
@@ -44,11 +44,11 @@ public actor HelperClient {
         return status
     }
 
-    public func setSystemProxy(_ fields: HelperProxyFields) async throws {
+    func setSystemProxy(_ fields: HelperProxyFields) async throws {
         _ = try await send(.setSystemProxy(fields), establishesLease: true)
     }
 
-    public func clearSystemProxy(force: Bool = false, timeoutSeconds: Double = 10) async throws {
+    func clearSystemProxy(force: Bool = false, timeoutSeconds: Double = 10) async throws {
         _ = try await send(
             .clearSystemProxy(force: force),
             establishesLease: false,
@@ -56,11 +56,11 @@ public actor HelperClient {
             timeoutSeconds: timeoutSeconds)
     }
 
-    public func setDNS(_ servers: [String]) async throws {
+    func setDNS(_ servers: [String]) async throws {
         _ = try await send(.setDNS(servers), establishesLease: true)
     }
 
-    public func clearDNS(force: Bool = false, timeoutSeconds: Double = 10) async throws {
+    func clearDNS(force: Bool = false, timeoutSeconds: Double = 10) async throws {
         _ = try await send(
             .clearDNS(force: force),
             establishesLease: false,
@@ -68,14 +68,14 @@ public actor HelperClient {
             timeoutSeconds: timeoutSeconds)
     }
 
-    public func registerCoreProcess(pid: Int32, binaryPath: String, timeoutSeconds: Double = 5) async throws {
+    func registerCoreProcess(pid: Int32, binaryPath: String, timeoutSeconds: Double = 5) async throws {
         _ = try await send(
             .registerCoreProcess(pid: pid, binaryPath: binaryPath),
             establishesLease: true,
             timeoutSeconds: timeoutSeconds)
     }
 
-    public func unregisterCoreProcess(pid: Int32, timeoutSeconds: Double = 5) async throws {
+    func unregisterCoreProcess(pid: Int32, timeoutSeconds: Double = 5) async throws {
         _ = try await send(
             .unregisterCoreProcess(pid: pid),
             establishesLease: false,
@@ -83,7 +83,7 @@ public actor HelperClient {
             timeoutSeconds: timeoutSeconds)
     }
 
-    public func openTun(plan: HelperTunNetworkPlan, timeoutSeconds: Double = 15) async throws -> (
+    func openTun(plan: HelperTunNetworkPlan, timeoutSeconds: Double = 15) async throws -> (
         HelperTunSessionInfo, FileHandle
     ) {
         let data = try HelperXPC.encode(plan)
@@ -129,11 +129,11 @@ public actor HelperClient {
         }
     }
 
-    public func activateTun(sessionID: UUID) async throws {
+    func activateTun(sessionID: UUID) async throws {
         _ = try await send(.activateTun(sessionID: sessionID), establishesLease: true)
     }
 
-    public func closeTun(sessionID: UUID, timeoutSeconds: Double = 10) async throws {
+    func closeTun(sessionID: UUID, timeoutSeconds: Double = 10) async throws {
         _ = try await send(
             .closeTun(sessionID: sessionID),
             establishesLease: false,
@@ -141,7 +141,7 @@ public actor HelperClient {
             timeoutSeconds: timeoutSeconds)
     }
 
-    public func cleanupShutdown(
+    func cleanupShutdown(
         corePID: Int32?,
         tunSessionID: UUID?,
         clearProxy: Bool,
@@ -160,7 +160,7 @@ public actor HelperClient {
         connectionHoldsLease = false
     }
 
-    public func restoreAll(timeoutSeconds: Double = 10) async throws {
+    func restoreAll(timeoutSeconds: Double = 10) async throws {
         _ = try await send(
             .restoreAll,
             establishesLease: false,
@@ -170,8 +170,10 @@ public actor HelperClient {
     }
 
     /// Intentional disconnect when no active System Proxy / TUN / DNS / Core lease needs to remain bound to XPC.
-    public func disconnect() {
-        resetConnection(notifyIfLeased: false)
+    func disconnect() async {
+        await requestGate.withLockUncancellable {
+            self.resetConnection(notifyIfLeased: false)
+        }
     }
 
     private func send(

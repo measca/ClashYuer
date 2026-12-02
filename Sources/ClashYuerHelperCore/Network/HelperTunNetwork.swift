@@ -71,11 +71,17 @@ struct HelperTunIPv6Route: Equatable, Sendable {
     let network: HelperTunIPv6Value
     let prefixLength: UInt8
     let nextHop: HelperTunIPv6Value
+    let reject: Bool
 
     var destination: String { network.text }
     var key: HelperTunIPv6RouteKey { .init(network: network, prefixLength: prefixLength) }
 
-    init?(destination: HelperTunIPv6Value, prefixLength: UInt8, gateway: HelperTunIPv6Value) {
+    init?(
+        destination: HelperTunIPv6Value,
+        prefixLength: UInt8,
+        gateway: HelperTunIPv6Value,
+        reject: Bool = false
+    ) {
         guard prefixLength <= 128,
             !destination.isMappedIPv4,
             !destination.isScoped || destination.embeddedScope == 0,
@@ -87,10 +93,12 @@ struct HelperTunIPv6Route: Equatable, Sendable {
         self.network = destination
         self.prefixLength = prefixLength
         self.nextHop = gateway
+        self.reject = reject
     }
 
     var flags: Int32 {
         RTF_UP | RTF_STATIC
+            | (reject ? RTF_REJECT : 0)
             | (prefixLength == 128 ? RTF_HOST : 0)
             | (network.isScoped ? RTF_IFSCOPE : 0)
     }
@@ -101,8 +109,11 @@ struct HelperTunIPv6Route: Equatable, Sendable {
         let bit = UInt128(1) << (128 - Int(childLen))
         let lowAddr = network
         let highAddr = HelperTunIPv6Value(network.value | bit)
-        guard let low = HelperTunIPv6Route(destination: lowAddr, prefixLength: childLen, gateway: nextHop),
-            let high = HelperTunIPv6Route(destination: highAddr, prefixLength: childLen, gateway: nextHop)
+        guard
+            let low = HelperTunIPv6Route(
+                destination: lowAddr, prefixLength: childLen, gateway: nextHop, reject: reject),
+            let high = HelperTunIPv6Route(
+                destination: highAddr, prefixLength: childLen, gateway: nextHop, reject: reject)
         else { return nil }
         return [low, high]
     }
@@ -171,6 +182,15 @@ struct HelperTunNetworkProfile: Sendable {
                 guard
                     let route = HelperTunIPv6Route(
                         destination: prefix.rawAddress, prefixLength: prefix.length, gateway: gateway),
+                    locals6.contains(route.nextHop),
+                    destinations6.insert(prefix).inserted
+                else { throw tunNetworkFault(.invalidInput, "Invalid, unbound or duplicate IPv6 TUN route") }
+                return .ipv6(.route(route))
+            case .ipv6Reject(let prefix, let gateway):
+                guard
+                    let route = HelperTunIPv6Route(
+                        destination: prefix.rawAddress, prefixLength: prefix.length, gateway: gateway,
+                        reject: true),
                     locals6.contains(route.nextHop),
                     destinations6.insert(prefix).inserted
                 else { throw tunNetworkFault(.invalidInput, "Invalid, unbound or duplicate IPv6 TUN route") }
@@ -308,7 +328,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             guard let entry = entries.first else { return .absent }
             let requiredFlags = route.flags
             let forbiddenFlags =
-                RTF_REJECT | RTF_BLACKHOLE | (route.prefixLength < 128 ? RTF_HOST : 0)
+                (route.reject ? 0 : RTF_REJECT) | RTF_BLACKHOLE | (route.prefixLength < 128 ? RTF_HOST : 0)
             guard entries.count == 1,
                 entry.interfaceIndex == UInt16(interface.index),
                 entry.gateway == nil || entry.gateway == route.nextHop,
