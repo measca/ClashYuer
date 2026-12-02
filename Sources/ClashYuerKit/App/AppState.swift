@@ -200,7 +200,7 @@ final class AppState {
                     if info.tunEnabled {
                         _ = await state.restartCore(showErrorToast: false)
                     } else {
-                        await state.reapplyActiveNetworkBindings(for: info)
+                        await state.networkManager.reapplyActiveBindings(for: info, settings: state.settings)
                     }
                 }
             }
@@ -590,10 +590,6 @@ final class AppState {
             dnsServers: info.tunDNSServers)
     }
 
-    func reapplyActiveNetworkBindings(for info: RunningCoreInfo) async {
-        await networkManager.reapplyActiveBindings(for: info, settings: settings)
-    }
-
     func setSystemProxyEnabled(_ enabled: Bool) async {
         guard !coreOps.isSystemProxyInFlight else { return }
         coreOps.isSystemProxyInFlight = true
@@ -710,7 +706,7 @@ final class AppState {
             self.updateTelemetryStreams(forceRestart: true)
             if self.isPopoverVisible { await self.proxySession.refresh() }
             guard let latestInfo = self.coreState.runningInfo else { return }
-            await self.reapplyActiveNetworkBindings(for: latestInfo)
+            await self.networkManager.reapplyActiveBindings(for: latestInfo, settings: self.settings)
         }
     }
 
@@ -735,7 +731,7 @@ final class AppState {
                         return
                     }
                 }
-                await self.reapplyActiveNetworkBindings(for: info)
+                await self.networkManager.reapplyActiveBindings(for: info, settings: self.settings)
             })
     }
 

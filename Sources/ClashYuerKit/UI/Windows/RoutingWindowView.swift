@@ -372,7 +372,7 @@ struct RoutingWindowView: View {
     private func reloadRules() async {
         loadGeneration &+= 1
         let gen = loadGeneration
-        guard let session = await state.currentSession() else {
+        guard let session = await state.coreManager.session() else {
             guard loadGeneration == gen else { return }
             allRules = []
             filteredSubset = nil

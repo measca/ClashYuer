@@ -411,7 +411,7 @@ extension AppState {
                         try? await session.closeAllConnections()
                     }
                     if !(await self.coreManager.currentState().isRunning) {
-                        await self.teardownResidualNetworkOnCoreExit()
+                        await net.cleanupAll()
                     }
                 } catch {
                     let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -442,10 +442,6 @@ extension AppState {
                 with: stepAborted ? CoreOperationCoordinator.abortedSyncError : stepErr)
             if !advanceToNextPending() { return }
         }
-    }
-
-    func currentSession() async -> MihomoSession? {
-        await coreManager.session()
     }
 
     // MARK: - Sequenced Core Lifecycle & Crash Recovery
@@ -529,10 +525,6 @@ extension AppState {
         guard !isShuttingDown, coreOps.lastStateSequence == expectedSequence, !coreState.isRunning else {
             return
         }
-        await teardownResidualNetworkOnCoreExit()
-    }
-
-    func teardownResidualNetworkOnCoreExit() async {
         await networkManager.cleanupAll()
     }
 

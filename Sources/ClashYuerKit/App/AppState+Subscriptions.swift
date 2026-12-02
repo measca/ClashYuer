@@ -105,20 +105,9 @@ extension AppState {
         ageIdentityKey: String? = nil,
         enabledOverrideIDs: [UUID] = []
     ) async throws {
-        try await addLocalSubscription(
-            name: name, data: Data(yaml.utf8),
-            ageIdentityKey: ageIdentityKey, enabledOverrideIDs: enabledOverrideIDs)
-    }
-
-    func addLocalSubscription(
-        name: String,
-        data: Data,
-        ageIdentityKey: String? = nil,
-        enabledOverrideIDs: [UUID] = []
-    ) async throws {
         let subID = UUID()
         try await SourceFetcher.writeValidatedLocalPayload(
-            data, ageIdentityKey: Self.normalizedNonEmpty(ageIdentityKey), to: storage, id: subID)
+            yaml, ageIdentityKey: Self.normalizedNonEmpty(ageIdentityKey), to: storage, id: subID)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let sub = Subscription(
             id: subID,
@@ -206,8 +195,7 @@ extension AppState {
 
     func updateSubscription(
         _ updated: Subscription,
-        localYAML: String? = nil,
-        localData: Data? = nil
+        localYAML: String? = nil
     ) async throws {
         guard let initialRecord = subscriptions.first(where: { $0.id == updated.id }) else {
             throw AppError.notFound("Subscription not found.")
@@ -217,16 +205,15 @@ extension AppState {
 
         let inlineYAML = updated.inlineOverrideYAML
         let inlineTrimmed = inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines)
-        let directPayload: Data? = localData ?? localYAML.map { Data($0.utf8) }
         let remoteFetchParamsChanged =
             updated.kind == .remote
-            && directPayload == nil
+            && localYAML == nil
             && (initialRecord.url != updated.url
                 || initialRecord.authorization != updated.authorization
                 || initialRecord.userAgent != updated.userAgent
                 || initialRecord.ageIdentityKey != updated.ageIdentityKey)
 
-        if directPayload != nil || remoteFetchParamsChanged {
+        if localYAML != nil || remoteFetchParamsChanged {
             subscriptionScheduler.cancelRefresh(id: targetID)
         }
 
@@ -254,7 +241,7 @@ extension AppState {
                 retainParsedMapping: needAST)
         }
 
-        let hasReplacement = directPayload != nil || remoteFetched != nil
+        let hasReplacement = localYAML != nil || remoteFetched != nil
         let fetchedSnapshot = remoteFetched
 
         let (candidateYAML, parsedCandidate, candidateOverrides): (String, YAMLMapping?, [String]) =
@@ -268,9 +255,9 @@ extension AppState {
                 if let fetchedSnapshot {
                     return (fetchedSnapshot.yaml, fetchedSnapshot.parsedMapping, loadedOverrides)
                 }
-                if let replacementBytes = directPayload {
+                if let localYAML {
                     let decoded = try SourceFetcher.decodeValidatedLocalPayload(
-                        replacementBytes, ageIdentityKey: ageKey, retainParsedMapping: needAST)
+                        localYAML, retainParsedMapping: needAST)
                     return (decoded.yaml, decoded.parsedMapping, needAST ? loadedOverrides : [])
                 }
                 let existingRaw = needAST ? ((try? storageRef.readSubscriptionBody(id: targetID)) ?? "") : ""
@@ -369,7 +356,7 @@ extension AppState {
             coreOps.clearValidatedCompileIfMatching(subscriptionID: id)
         }
 
-        return await subscriptionScheduler.runDedupedRefresh(id: id) { [weak self] in
+        return await subscriptionScheduler.runTrackedRefresh(id: id) { [weak self] in
             await self?.executeRefreshSubscription(
                 id, initialSub: sub, url: url, notifyError: notifyError,
                 showErrorToast: showErrorToast, showSuccessToast: showSuccessToast,

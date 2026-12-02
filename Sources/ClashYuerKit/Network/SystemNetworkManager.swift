@@ -134,14 +134,12 @@ actor SystemNetworkManager {
 
     func reloadPAC(
         listeners: ListenerSettings,
-        bypass: [String] = SystemProxySettings.defaultBypass,
         skipValidation: Bool = false,
         forceCacheBust: Bool = true
     ) async throws {
         try await gate.withLock {
             try await self._reloadPAC(
                 listeners: listeners,
-                bypass: bypass,
                 skipValidation: skipValidation,
                 forceCacheBust: forceCacheBust)
         }
@@ -160,11 +158,11 @@ actor SystemNetworkManager {
         if applyLive {
             do {
                 try await reloadPAC(
-                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+                    listeners: listeners, skipValidation: true, forceCacheBust: false)
             } catch {
                 try? await storage.writePACScriptAsync(previousTemplate)
                 _ = try? await reloadPAC(
-                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+                    listeners: listeners, skipValidation: true, forceCacheBust: false)
                 throw error
             }
         }
@@ -172,7 +170,6 @@ actor SystemNetworkManager {
 
     private func _reloadPAC(
         listeners: ListenerSettings,
-        bypass: [String],
         skipValidation: Bool,
         forceCacheBust: Bool
     ) async throws {

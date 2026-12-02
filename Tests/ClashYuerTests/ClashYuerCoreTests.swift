@@ -660,7 +660,7 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: validateLogURL.path))
 
         state.telemetry.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
-        state.telemetry.setTrafficHistory([TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096)])
+        state.telemetry.ingestTrafficSample(TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096))
         probe.observeRestartStability()
 
         let yamlV2 = """

@@ -11,15 +11,7 @@ actor HelperClient {
     private var connectionHoldsLease = false
     private let onInterrupted: (@Sendable (UInt64) -> Void)?
 
-    init(onInterrupted: (@Sendable () -> Void)? = nil) {
-        if let onInterrupted {
-            self.onInterrupted = { _ in onInterrupted() }
-        } else {
-            self.onInterrupted = nil
-        }
-    }
-
-    init(onSequencedInterrupted: @escaping @Sendable (UInt64) -> Void) {
+    init(onSequencedInterrupted: (@Sendable (UInt64) -> Void)? = nil) {
         self.onInterrupted = onSequencedInterrupted
     }
 

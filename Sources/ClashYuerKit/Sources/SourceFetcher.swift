@@ -34,32 +34,26 @@ enum SourceFetcher {
     static let maxArmoredWireBytes = 22 * 1024 * 1024
 
     static func decodeValidatedLocalPayload(
-        _ data: Data,
-        ageIdentityKey: String?,
+        _ yaml: String,
         retainParsedMapping: Bool
     ) throws -> (yaml: String, parsedMapping: YAMLMapping?) {
-        let isEncrypted = AgeDecryptor.isEncrypted(data)
-        let maxWire = isEncrypted ? maxArmoredWireBytes : YAMLCodec.maxBytes
-        guard data.count <= maxWire else {
-            throw AppError.invalidInput(
-                isEncrypted
-                    ? "Encrypted subscription file exceeds 22 MB limit."
-                    : "Subscription file exceeds 16 MB limit.")
+        guard yaml.utf8.count <= YAMLCodec.maxBytes else {
+            throw AppError.invalidInput("Subscription file exceeds 16 MB limit.")
         }
-        let decrypted = try AgeDecryptor.decryptIfNeeded(data, identityKey: ageIdentityKey)
         if retainParsedMapping {
-            return (decrypted, try YAMLCodec.parseMapping(decrypted))
+            return (yaml, try YAMLCodec.parseMapping(yaml))
         }
-        try YAMLCodec.validateMapping(decrypted)
-        return (decrypted, nil)
+        try YAMLCodec.validateMapping(yaml)
+        return (yaml, nil)
     }
 
     static func writeValidatedLocalPayload(
-        _ data: Data,
+        _ yaml: String,
         ageIdentityKey: String?,
         to storage: AppStorage,
         id: UUID
     ) async throws {
+        let data = Data(yaml.utf8)
         let isEncrypted = AgeDecryptor.isEncrypted(data)
         let maxWire = isEncrypted ? maxArmoredWireBytes : YAMLCodec.maxBytes
         guard data.count <= maxWire else {
@@ -71,11 +65,8 @@ enum SourceFetcher {
         try await Task.detached(priority: .userInitiated) {
             try storage.ensureDirectories()
             if !isEncrypted {
-                guard let plain = String(data: data, encoding: .utf8) else {
-                    throw AppError.decryption("Subscription payload is not valid UTF-8.")
-                }
-                try YAMLCodec.validateMapping(plain)
-                try storage.writeSubscriptionBody(plain, id: id)
+                try YAMLCodec.validateMapping(yaml)
+                try storage.writeSubscriptionBody(yaml, id: id)
             } else {
                 let destURL = storage.subscriptionFileURL(id: id)
                 try AgeDecryptor.decryptToFileIfNeeded(data, identityKey: ageIdentityKey, to: destURL)
@@ -494,10 +485,6 @@ enum SourceFetcher {
             }
         }
         return false
-    }
-
-    static func isLoopbackOrPrivateHost(_ rawHost: String) -> Bool {
-        isNonPublicHost(rawHost)
     }
 }
 

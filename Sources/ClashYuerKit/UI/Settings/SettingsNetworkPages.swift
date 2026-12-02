@@ -278,7 +278,6 @@ struct HelpToggleRow: View {
     var disabled: Bool = false
     var helpText: String? = nil
     var en: Bool = false
-    @State private var showingHelp = false
     @State private var hoveringHelp = false
 
     var body: some View {
@@ -286,28 +285,25 @@ struct HelpToggleRow: View {
             HStack(spacing: 4) {
                 Text(title).foregroundStyle(disabled ? .tertiary : .primary)
                 if let helpText {
-                    Button {
-                        showingHelp.toggle()
-                    } label: {
+                    AnchoredPopoverButton(
+                        width: 284,
+                        helpText: helpText,
+                        accessibilityLabelText: en ? "\(title) Info" : "\(title)说明"
+                    ) { isShown in
                         Image(systemName: "questionmark.circle")
                             .font(.system(size: 12))
-                            .foregroundStyle(hoveringHelp || showingHelp ? .primary : .secondary)
+                            .foregroundStyle(hoveringHelp || isShown ? .primary : .secondary)
                             .frame(width: 20, height: 20).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).focusEffectDisabled()
-                    .onHover { hoveringHelp = $0 }
-                    .help(helpText)
-                    .accessibilityLabel(en ? "\(title) Info" : "\(title)说明")
-                    .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
+                    } content: {
                         HelpInfoPopoverContent(text: helpText)
                     }
+                    .onHover { hoveringHelp = $0 }
                 }
             }
             Spacer(minLength: 8)
             Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).fixedSize().disabled(disabled)
         }
         .frame(height: SettingsFormMetrics.rowContentHeight)
-        .onDisappear { if showingHelp { showingHelp = false } }
     }
 }
 
@@ -318,7 +314,8 @@ struct HelpInfoPopoverContent: View {
         Text(text)
             .font(.system(size: 12)).foregroundStyle(.primary).multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(width: 260, alignment: .leading).padding(12)
+            .padding(12)
+            .frame(width: 284, alignment: .leading)
     }
 }
 

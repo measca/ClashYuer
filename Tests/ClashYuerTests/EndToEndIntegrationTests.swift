@@ -166,8 +166,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertEqual(rules.count, 2)
         let providers = try await session.providers()
         XCTAssertEqual(providers.count, 2)
-        let conns = try await session.connections()
-        XCTAssertEqual(conns.connections.count, 1)
         try await session.closeConnection(id: "conn-1")
         try await session.closeAllConnections()
         try await session.refreshProxyProvider(name: "airport")
@@ -378,13 +376,67 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.shutdown()
     }
 
-    // MARK: - 5. Optional Official Mihomo Binary End-to-End (`CLASHYUER_REAL_MIHOMO_PATH`)
+    // MARK: - 5. Official Mihomo Binary End-to-End (`CLASHYUER_REAL_MIHOMO_PATH` or installed core)
+
+    private static func resolveRealMihomoBinaryPath() -> String? {
+        let fm = FileManager.default
+        if let envPath = ProcessInfo.processInfo.environment["CLASHYUER_REAL_MIHOMO_PATH"],
+            !envPath.isEmpty,
+            fm.isExecutableFile(atPath: envPath)
+        {
+            return envPath
+        }
+        let coresDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/ClashYuer/cores", isDirectory: true)
+        guard
+            let entries = try? fm.contentsOfDirectory(
+                at: coresDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles])
+        else { return nil }
+        return
+            entries
+            .filter { $0.lastPathComponent.hasPrefix("mihomo-") && fm.isExecutableFile(atPath: $0.path) }
+            .sorted {
+                let d0 =
+                    (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                    ?? .distantPast
+                let d1 =
+                    (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                    ?? .distantPast
+                return d0 > d1
+            }
+            .first?.path
+    }
+
+    private static func awaitFirstStreamElement<T: Sendable>(
+        named name: String,
+        timeout: Duration = .seconds(5),
+        where predicate: @escaping @Sendable (T) -> Bool = { _ in true },
+        from makeStream: @escaping @Sendable () -> AsyncThrowingStream<T, Error>
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                for try await item in makeStream() where predicate(item) {
+                    return item
+                }
+                throw AppError.network("\(name) stream ended without matching frame.")
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw AppError.network("\(name) stream timed out.")
+            }
+            let value = try await group.next()!
+            group.cancelAll()
+            return value
+        }
+    }
 
     func testRealOfficialMihomoBinaryEndToEnd() async throws {
-        guard let mihomoPath = ProcessInfo.processInfo.environment["CLASHYUER_REAL_MIHOMO_PATH"],
-            FileManager.default.isExecutableFile(atPath: mihomoPath)
-        else {
-            throw XCTSkip("Set CLASHYUER_REAL_MIHOMO_PATH to run against a real mihomo binary.")
+        guard let mihomoPath = Self.resolveRealMihomoBinaryPath() else {
+            throw XCTSkip(
+                "No real mihomo binary found via CLASHYUER_REAL_MIHOMO_PATH or ~/Library/Application Support/ClashYuer/cores."
+            )
         }
 
         let storage = makeTempStorage()
@@ -434,12 +486,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         let session = try XCTUnwrap(rawSession)
         let cfg = try await session.config()
         XCTAssertEqual(cfg.mixedPort, mixedPort)
-        var gotTraffic: TrafficSample?
-        for try await sample in session.streamTraffic() {
-            gotTraffic = sample
-            break
-        }
-        XCTAssertNotNil(gotTraffic)
 
         let subServer = try await TestLoopbackHTTPServer.start()
         defer { subServer.stop() }
@@ -447,6 +493,21 @@ final class EndToEndIntegrationTests: XCTestCase {
             "/via-core.yaml",
             body: Data(realYAML.utf8),
             headers: ["Subscription-Userinfo": "upload=111; download=222; total=999999"])
+
+        async let trafficSample = Self.awaitFirstStreamElement(named: "/traffic") {
+            session.streamTraffic()
+        }
+        async let memorySample = Self.awaitFirstStreamElement(
+            named: "/memory", where: { $0.inUseBytes > 0 }
+        ) { session.streamMemory() }
+        async let connSnapshot = Self.awaitFirstStreamElement(named: "/connections") {
+            session.streamConnections()
+        }
+        async let logEntry = Self.awaitFirstStreamElement(named: "/logs") {
+            session.streamLogs(level: .info)
+        }
+
+        try await Task.sleep(for: .milliseconds(120))
         let fetchedViaCore = try await SourceFetcher.fetch(
             url: subServer.url(for: "/via-core.yaml"),
             userAgent: "ClashYuer/1.0",
@@ -454,6 +515,14 @@ final class EndToEndIntegrationTests: XCTestCase {
             runningListeners: outcome.info.listeners,
             ageIdentityKey: nil)
         XCTAssertEqual(fetchedViaCore.usage?.uploadBytes, 111)
+
+        let (gotTraffic, gotMemory, gotConns, gotLog) =
+            try await (trafficSample, memorySample, connSnapshot, logEntry)
+        XCTAssertGreaterThanOrEqual(gotTraffic.downloadBytesPerSec, 0)
+        XCTAssertGreaterThan(gotMemory.inUseBytes, 0)
+        XCTAssertGreaterThanOrEqual(gotConns.downloadTotal, 0)
+        XCTAssertFalse(gotLog.message.isEmpty)
+
         await manager.stop()
         XCTAssertNotEqual(kill(pid, 0), 0)
     }
@@ -743,7 +812,7 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         // 2. Anti-starvation: 24 parallel 250ms delay checks with 4 active WebSockets run concurrently
         try await postControl(["reset": true])
-        let rawActiveSession = await state.currentSession()
+        let rawActiveSession = await state.coreManager.session()
         let session = try XCTUnwrap(rawActiveSession)
         var wsTasks: [Task<Void, Never>] = []
         for stream in [

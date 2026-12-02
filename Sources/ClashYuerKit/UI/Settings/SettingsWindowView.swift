@@ -612,22 +612,18 @@ private struct SettingsValidationErrorButton: View {
     @State private var hovered = false
 
     var body: some View {
-        Button {
-            isPresented.toggle()
-        } label: {
+        AnchoredPopoverButton(
+            width: 284,
+            isPresented: $isPresented,
+            helpText: L10n.tr(language, "查看表单配置错误", "View form validation errors"),
+            accessibilityLabelText: L10n.tr(language, "表单配置错误", "Form validation errors")
+        ) { isShown in
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.red.opacity(hovered || isPresented ? 1.0 : 0.88))
+                .foregroundStyle(.red.opacity(hovered || isShown ? 1.0 : 0.88))
                 .frame(width: 24, height: 28)
                 .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovered = $0 }
-        .help(L10n.tr(language, "查看表单配置错误", "View form validation errors"))
-        .accessibilityLabel(L10n.tr(language, "表单配置错误", "Form validation errors"))
-        .onDisappear { if isPresented { isPresented = false } }
-        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+        } content: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.circle.fill")
@@ -652,8 +648,10 @@ private struct SettingsValidationErrorButton: View {
                 }
             }
             .padding(14)
-            .frame(minWidth: 220, maxWidth: 290, alignment: .leading)
+            .frame(width: 284, alignment: .leading)
         }
+        .onHover { hovered = $0 }
+        .onDisappear { if isPresented { isPresented = false } }
     }
 }
 

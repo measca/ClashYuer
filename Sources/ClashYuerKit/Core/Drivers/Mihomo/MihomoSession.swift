@@ -3,7 +3,7 @@ import Foundation
 import Network
 import Synchronization
 
-/// Mihomo REST & WebSocket session with `Mutex` synchronization and `NWProtocolWebSocket` loopback streams.
+/// Mihomo REST & WebSocket session with `Mutex` synchronization and deterministic loopback TCP WebSocket streams.
 final class MihomoSession: Sendable {
     static let restMaxConnectionsPerHost = 128
 
@@ -224,10 +224,6 @@ final class MihomoSession: Sendable {
                 }
         }
         return mapProviders(pRoot.providers, kind: .proxy) + mapProviders(rRoot.providers, kind: .rule)
-    }
-
-    func connections() async throws -> ConnectionSnapshot {
-        try await getJSON("/connections", timeoutSeconds: 10, as: DecodedConnectionSnapshot.self).snapshot
     }
 
     // MARK: - Mutations
@@ -576,8 +572,9 @@ final class MihomoSession: Sendable {
                     do {
                         try await client.connect(timeoutSeconds: 10)
                     } catch {
-                        if !Task.isCancelled, (error as? AppError) != .cancelled, let self,
-                            !self.state.withLock({ $0.isClosed })
+                        if !Task.isCancelled, (error as? AppError) != .cancelled,
+                            (error as? AppError)?.httpStatusCode == nil,
+                            let self, !self.state.withLock({ $0.isClosed })
                         {
                             do {
                                 _ = try await self.version()

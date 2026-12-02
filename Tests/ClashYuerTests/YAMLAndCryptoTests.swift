@@ -519,6 +519,53 @@ final class YAMLAndCryptoTests: XCTestCase {
             "Mid-handshake LoopbackWebSocketClient.close() hung waiting for timeout instead of aborting immediately"
         )
 
+        // LoopbackWebSocketClient boundary inputs, `.waiting(ECONNREFUSED)` fast-fail, and non-101 HTTP rejection
+        XCTAssertThrowsError(
+            try LoopbackWebSocketClient(
+                endpoint: CoreControllerEndpoint(host: "", port: 9090, secret: ""),
+                requestTarget: "/traffic", maxMessageBytes: 4096))
+        XCTAssertThrowsError(
+            try LoopbackWebSocketClient(
+                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 0, secret: ""),
+                requestTarget: "/traffic", maxMessageBytes: 4096))
+        XCTAssertThrowsError(
+            try LoopbackWebSocketClient(
+                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 9090, secret: "bad\r\nhdr"),
+                requestTarget: "/traffic", maxMessageBytes: 4096))
+        XCTAssertThrowsError(
+            try LoopbackWebSocketClient(
+                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 9090, secret: ""),
+                requestTarget: "/traffic\r\nX: 1", maxMessageBytes: 4096))
+
+        let unusedPort = try TestNet.freeLoopbackPort()
+        let refusedClient = try LoopbackWebSocketClient(
+            endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: unusedPort, secret: ""),
+            requestTarget: "/traffic", maxMessageBytes: 4096)
+        let refusedStart = ContinuousClock.now
+        do {
+            try await refusedClient.connect(timeoutSeconds: 5.0)
+            XCTFail("Expected ECONNREFUSED (.waiting) to fail immediately")
+        } catch {}
+        XCTAssertLessThan(
+            refusedStart.duration(to: .now),
+            .milliseconds(600),
+            "Unreachable loopback port must fail immediately on `.waiting(ECONNREFUSED)` instead of waiting for 5s timeout"
+        )
+
+        let plainHTTP = try await TestLoopbackHTTPServer.start()
+        defer { plainHTTP.stop() }
+        plainHTTP.setRoute("/traffic", status: 200, body: Data("{}".utf8))
+        let nonUpgradeClient = try LoopbackWebSocketClient(
+            endpoint: CoreControllerEndpoint(
+                host: "127.0.0.1", port: try XCTUnwrap(plainHTTP.url(for: "/traffic").port), secret: ""),
+            requestTarget: "/traffic", maxMessageBytes: 4096)
+        do {
+            try await nonUpgradeClient.connect(timeoutSeconds: 5.0)
+            XCTFail("Expected HTTP 200 non-upgrade response to throw coreAPIError(200)")
+        } catch {
+            XCTAssertEqual((error as? AppError)?.httpStatusCode, 200)
+        }
+
         // HTTP request-line classification
         XCTAssertEqual(
             PACServer.classifyHTTPRequestLine(from: Data("GET /proxy.pac?v=2 HTTP/1.1\r\n\r\n".utf8)),

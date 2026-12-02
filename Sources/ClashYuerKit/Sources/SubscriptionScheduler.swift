@@ -1,6 +1,6 @@
 import Foundation
 
-/// Manages in-flight remote subscription refresh task deduplication, exponential failure backoff
+/// Manages in-flight remote subscription refresh task tracking, exponential failure backoff
 /// (5m → 15m → 60m), and the low-overhead background auto-update sleep loop.
 @MainActor
 final class SubscriptionScheduler {
@@ -12,7 +12,7 @@ final class SubscriptionScheduler {
 
     var isScheduledForTesting: Bool { scheduleTask != nil }
 
-    func runDedupedRefresh(
+    func runTrackedRefresh(
         id: UUID,
         operation: @escaping @MainActor () async -> String?
     ) async -> String? {

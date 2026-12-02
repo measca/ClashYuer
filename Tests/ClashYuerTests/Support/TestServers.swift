@@ -301,7 +301,7 @@ enum MockMihomoBinary {
                     if not self.check_auth(): return
                     parsed = urlparse(self.path)
                     qs = parse_qs(parsed.query)
-                    if self.headers.get("Upgrade", "").lower() == "websocket":
+                    if self.headers.get("Upgrade", "") == "websocket":
                         self.handle_ws(parsed.path, qs)
                         return
                     p = parsed.path

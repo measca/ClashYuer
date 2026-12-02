@@ -96,13 +96,6 @@ enum AppearanceMode: String, Codable, CaseIterable, Sendable {
 enum AppLanguage: String, Codable, CaseIterable, Sendable {
     case simplifiedChinese = "zh-Hans"
     case english = "en"
-
-    private static let zhHansLocale = Locale(identifier: "zh-Hans")
-    private static let enDisplayLocale = Locale(identifier: "en_US")
-
-    var locale: Locale {
-        self == .simplifiedChinese ? Self.zhHansLocale : Self.enDisplayLocale
-    }
 }
 
 enum MenuDisplayMode: String, Codable, CaseIterable, Sendable {

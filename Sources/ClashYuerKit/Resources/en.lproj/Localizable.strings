@@ -6,8 +6,6 @@
 "mode.direct" = "Direct";
 "mode.global" = "Global";
 "mode.rule" = "Rule";
-"runtime.starting" = "Starting";
-"runtime.stopping" = "Stopping";
 "settings.controller" = "Controller";
 "settings.general" = "General";
 "settings.overrides" = "Overrides";
@@ -20,7 +18,6 @@
 "toast.fakeIPCleared" = "FakeIP cache cleared";
 "ui.copyTerminalProxy" = "Copy Terminal Proxy Command";
 "ui.noProxyGroups" = "No Proxy Groups";
-"ui.pacReloaded" = "PAC script validated and reloaded.";
 "ui.savedPendingCore" = "Saved. Will apply when core starts.";
 "window.connections" = "Connections";
 "window.core" = "Core & Maintenance";

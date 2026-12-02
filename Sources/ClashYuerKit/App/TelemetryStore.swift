@@ -171,12 +171,6 @@ final class TelemetryStore {
         }
     }
 
-    func setTrafficHistory(_ samples: [TrafficSample]) {
-        trafficStreamPausedAt = nil
-        trafficHistoryRing.replaceAll(samples)
-        trafficHistory = trafficHistoryRing.toArray()
-    }
-
     func releaseLogsSnapshotCache() {
         cachedLogsSnapshot = nil
     }

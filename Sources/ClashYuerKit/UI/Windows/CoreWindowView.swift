@@ -551,7 +551,7 @@ struct CoreMaintenancePage: View {
     }
 
     private func loadProviders() async {
-        guard let session = await state.currentSession() else {
+        guard let session = await state.coreManager.session() else {
             providers = []
             resolvableProviderIDs = []
             return
@@ -573,7 +573,7 @@ struct CoreMaintenancePage: View {
 
     private func refreshProvider(_ provider: ProviderInfo) async {
         guard !refreshingProviderIDs.contains(provider.id),
-            let session = await state.currentSession()
+            let session = await state.coreManager.session()
         else { return }
         refreshingProviderIDs.insert(provider.id)
         defer { refreshingProviderIDs.remove(provider.id) }

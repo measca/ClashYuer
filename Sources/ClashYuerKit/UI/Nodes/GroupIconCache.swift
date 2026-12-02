@@ -22,7 +22,7 @@ final class GroupIconCache {
             guard let url = request.url,
                 let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
                 let host = url.host, !host.isEmpty,
-                !SourceFetcher.isLoopbackOrPrivateHost(host)
+                !SourceFetcher.isNonPublicHost(host)
             else {
                 completionHandler(nil)
                 return
@@ -196,7 +196,7 @@ final class GroupIconCache {
         guard let url = URL(string: urlString),
             let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
             let host = url.host, !host.isEmpty,
-            !SourceFetcher.isLoopbackOrPrivateHost(host)
+            !SourceFetcher.isNonPublicHost(host)
         else { return nil }
 
         let task: Task<(NSImage, Int)?, Never>

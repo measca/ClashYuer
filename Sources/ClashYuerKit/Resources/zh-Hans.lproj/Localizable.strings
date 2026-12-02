@@ -6,8 +6,6 @@
 "mode.direct" = "直连";
 "mode.global" = "全局";
 "mode.rule" = "规则";
-"runtime.starting" = "正在启动";
-"runtime.stopping" = "正在停止";
 "settings.controller" = "管理接口";
 "settings.general" = "通用";
 "settings.overrides" = "覆写";
@@ -20,7 +18,6 @@
 "toast.fakeIPCleared" = "已清理 FakeIP 缓存";
 "ui.copyTerminalProxy" = "复制终端代理命令";
 "ui.noProxyGroups" = "暂无代理组";
-"ui.pacReloaded" = "PAC 脚本已校验并重新加载。";
 "ui.savedPendingCore" = "已保存，将在启动内核后生效。";
 "window.connections" = "连接";
 "window.core" = "内核与维护";

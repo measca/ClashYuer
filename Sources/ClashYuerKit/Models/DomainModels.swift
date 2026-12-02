@@ -462,7 +462,6 @@ struct ConnectionSnapshot: Equatable, Sendable {
     let downloadTotal: Int64
     let uploadTotal: Int64
     let connections: [ConnectionItem]
-    static let empty = ConnectionSnapshot(downloadTotal: 0, uploadTotal: 0, connections: [])
 }
 
 struct TrafficSample: Equatable, Sendable {

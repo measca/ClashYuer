@@ -362,7 +362,7 @@ struct ProviderInformationSheet: View {
         refreshing = true
         refreshError = nil
         defer { refreshing = false }
-        guard let session = await state.currentSession() else { return }
+        guard let session = await state.coreManager.session() else { return }
         do {
             if activeProvider.kind == .proxy {
                 try await session.refreshProxyProvider(name: activeProvider.name)

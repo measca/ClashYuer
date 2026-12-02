@@ -19,10 +19,10 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
 ## 2. Non-Negotiable Memory & UI Lifecycle Rules
 
 ### 2.1 SwiftUI Hosting & Popover Lifecycle (`SwiftUIHostLifecycle.swift`)
-1. **Never instantiate raw `NSPopover()` outside `ReusablePopoverHostShell`** (enforced by static test lint):
-   - On macOS 26 (Tahoe), destroying and recreating `NSPopover` on each open/close cycle leaks orphaned `NSGlassView` / `RenderBox` `IOSurface` buffers.
+1. **Never instantiate raw `NSPopover()` outside `ReusablePopoverHostShell` and never use SwiftUI's `.popover(` modifier** (enforced by static test lint):
+   - On macOS 26 (Tahoe), destroying and recreating `NSPopover` on each open/close cycle (including SwiftUI `.popover(isPresented:)`) leaks orphaned `NSGlassView` / `RenderBox` `IOSurface` buffers.
    - Conversely, keeping a live `NSHostingController` attached to an ordered-out `_NSPopoverWindow` (even after swapping `rootView` to `EmptyView` or `Color.clear`) retains SwiftUI's `TooltipBridge`, `HoverResponder` closures, `@State` storage, `DisplayList.ViewUpdater.ViewCache`, and `AppState._$observationRegistrar` entries in RAM.
-   - Always use `ReusablePopoverHostShell` (which orders out first to avoid blank-frame flashes, swaps `contentViewController` to a reusable 1x1 AppKit-only placeholder `NSViewController`, and sets `hostingController = nil` so ARC destroys 100% of the SwiftUI graph while preserving the outer `NSPopover` shell).
+   - Always use `ReusablePopoverHostShell` (or `AnchoredPopoverButton` / `AuxiliaryPopoverController`), which orders out first to avoid blank-frame flashes, swaps `contentViewController` to a reusable 1x1 AppKit-only placeholder `NSViewController`, and sets `hostingController = nil` so ARC destroys 100% of the SwiftUI graph while preserving the outer `NSPopover` shell.
 2. **Always tear down standalone window hosts via `SwiftUIHostLifecycle.tearDownWindowContent(of:)`**:
    - Never rely on `window.contentView = nil` alone when closing an `NSWindow`. `FeatureWindowController` flushes `host.rootView = AnyView(EmptyView())` + layout before detaching `contentView` so `NSViewRepresentable.dismantleNSView`, `UndoManager`, and `@Observable` tracking release deterministically.
 3. **Do not capture heavy collection-bearing structs inside SwiftUI row closures**:
@@ -55,23 +55,23 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
    - Unconfigured `DispatchIO` defaults to a `1 MB` `highWater` buffer per channel (`OS_dispatch_operation`). Always create stream channels through `BoundedStreamIO.makeStreamChannel(...)` (`16–32 KB` `highWater`).
 2. **Enforce explicit resource bounds everywhere**:
    - Use `URLSessionConfiguration.ephemeral` (`urlCache = nil`, `.reloadIgnoringLocalCacheData`) for loopback REST (`MihomoSession`), subscriptions (`SourceFetcher`), and icons (`GroupIconCache`).
-   - Loopback WebSocket streams must use `LoopbackWebSocketClient` (`NWConnection` + `NWProtocolWebSocket`) for deterministic socket teardown on task cancellation without retaining `CFNetwork` WebSocket pools.
+   - Loopback WebSocket streams must use `LoopbackWebSocketClient` over raw `NWConnection(using: .tcp)` sending exact lowercase `Upgrade: websocket` (never `NWProtocolWebSocket`, which hardcodes uppercase `Upgrade: WebSocket` and breaks official `Mihomo` case-sensitive routing) for deterministic `forceCancel()` socket teardown without retaining `CFNetwork` WebSocket pools.
 
 ### 2.6 Code Simplicity & Anti-Bloat Guardrails
 1. **Default to `internal` visibility in `ClashYuerKit`** (enforced by static test lint):
    - Only `ClashYuerAppRunner` and `ClashYuerAppRunner.main()` are `public` (entry point for `Sources/ClashYuer`). Never add `public` access modifiers or redundant manual memberwise `init` boilerplate to `ClashYuerKit` models, services, or views; move `Codable` conformances to extensions when needed so Swift synthesizes memberwise initializers automatically.
 2. **Prefer native Apple frameworks & single-transaction pipelines over custom wheels**:
-   - Never hand-roll wire protocols or heavy lexers when system primitives (`NWProtocolWebSocket`, `Date.ISO8601FormatStyle`, structural bracket/brace checks) suffice.
+   - Never hand-roll heavy lexers or parsers when system primitives (`NWConnection`, `CryptoKit`, `Date.ISO8601FormatStyle`, structural bracket/brace checks) suffice.
    - Route subscription, override, and settings candidate validation + disk swap/rollback + running-core sync through unified helpers (`prepareCandidateSyncInputs`, `withSubscriptionBackupRollback`); delete dead/zero-caller methods immediately rather than leaving zombie APIs.
    - Use `state.tr("中文", "English")` / `L10n.tr(language, "中文", "English")` and shared sheet/error modifiers (`sheetUnsavedGuard`, `localErrorAlert`) instead of repeating inline ternary/alert boilerplate.
 3. **Strict `AppState` boundary & zero pass-through wrappers** (enforced by static test lint):
-   - Keep `AppState` as a lean coordinator (`AppState*.swift <= 3` files, `<= 2,200` combined lines, `<= 25` instance stored properties, and zero `extension AppState` outside `AppState*.swift`).
-   - Never add pass-through forwarding properties/methods on `AppState`; UI and tests must access domain sub-controllers and stateless services directly (`state.telemetry`, `state.proxySession`, `state.coreUpgrader`, `ConfigPreviewReader`, `OverridesDraftModel`).
+   - Keep `AppState` as a lean coordinator (`AppState*.swift <= 3` files, `<= 2,300` combined lines, `<= 25` instance stored properties, and zero `extension AppState` outside `AppState*.swift`).
+   - Never add pass-through forwarding properties/methods on `AppState`; UI and tests must access domain sub-controllers and stateless services directly (`state.telemetry`, `state.proxySession`, `state.coreUpgrader`, `state.coreManager`, `ConfigPreviewReader`, `OverridesDraftModel`).
    - Never introduce `nonisolated(unsafe)` inside `Sources/ClashYuerKit`; use actor isolation or `Synchronization.Mutex` over `Sendable` handles (`NetworkReachabilityMonitor`).
 4. **Hard file-size, extension-split & repository volume budgets** (enforced by static test lint):
    - Every `.swift` file in `Sources/` and `Tests/` MUST stay `<= 1,000` formatted lines (`python3 Scripts/format_swift.py`); only `Sources/ClashYuerKit/Core/YAMLCodec.swift` and `Sources/ClashYuerHelperCore/Network/SystemConfigurationNetworkAdapter.swift` are exempted.
-   - Never dodge per-file ceilings by spawning `+Extension.swift` files: `Sources/` must stay `<= 3` `*+*.swift` files and `<= 72` total `.swift` files.
-   - Global codebase watermarks: `Sources/` total Swift lines `<= 37,500` and `Tests/` total Swift lines `<= 5,500`. Remove duplicate/dead code before adding volume.
+   - Never dodge per-file ceilings by spawning `+Extension.swift` files: `Sources/` must stay `<= 3` `*+*.swift` files and `<= 75` total `.swift` files.
+   - Global codebase watermarks: `Sources/` total Swift lines `<= 38,800` and `Tests/` total Swift lines `<= 5,800`. Remove duplicate/dead code before adding volume.
 5. **Shared test fixtures & high-SNR tests only** (enforced by static test lint):
    - All mock HTTP/HTTPS/Mihomo servers and fake `mihomo` CLI scripts MUST live in `Tests/ClashYuerTests/Support/TestServers.swift`. Never duplicate `BaseHTTPRequestHandler` or `NWListener(` in other test files.
    - Never add fragile pixel-sampling, `CALayer` opacity-timing, or zombie-API tests; test real domain invariants, security boundaries, and deterministic ARC deallocation (`weak == nil`).

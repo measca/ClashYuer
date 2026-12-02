@@ -365,7 +365,7 @@ struct ConnectionsWindowView: View {
     private func performBulkAction() {
         if statusFilter == .active {
             Task {
-                if let session = await state.currentSession() {
+                if let session = await state.coreManager.session() {
                     do { try await session.closeAllConnections() } catch { state.reportError(error) }
                 }
             }
@@ -384,13 +384,13 @@ struct ConnectionsWindowView: View {
             refreshVisibleRecords()
         }
         if let runningSubID { lastSubscriptionID = runningSubID }
-        guard await state.currentSession() != nil else {
+        guard await state.coreManager.session() != nil else {
             resetStoppedSessionState()
             return
         }
         var consecutiveErrors = 0
         while !Task.isCancelled {
-            guard let session = await state.currentSession() else {
+            guard let session = await state.coreManager.session() else {
                 resetStoppedSessionState()
                 return
             }
@@ -447,7 +447,7 @@ struct ConnectionsWindowView: View {
         } else {
             let connID = rec.item.id
             Task {
-                if let session = await state.currentSession() {
+                if let session = await state.coreManager.session() {
                     do { try await session.closeConnection(id: connID) } catch { state.reportError(error) }
                 }
             }
