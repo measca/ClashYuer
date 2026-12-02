@@ -308,11 +308,11 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
-        XCTAssertEqual(state.proxyGroups.first?.selected, "HK-01")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "HK-01")
 
-        await state.selectProxy(group: "Proxy", proxy: "JP-02")
+        await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
         XCTAssertEqual(state.selectedSubscription?.selectedNodes["Proxy"], "JP-02")
-        XCTAssertEqual(state.proxyGroups.first?.selected, "JP-02")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "JP-02")
 
         await state.saveSettingsAndSyncCore()
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
@@ -321,21 +321,21 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.saveSettingsAndSyncCore()
         let restartedPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         XCTAssertNotEqual(restartedPID, initialPID)
-        XCTAssertEqual(state.proxyGroups.first?.selected, "JP-02")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "JP-02")
 
-        state.clearDisplayedLogs()
+        state.telemetry.clearDisplayedLogs()
         state.isLogsWindowOpen = true
         await state.updateLogLevel(.debug)
         let logDeadline = ContinuousClock.now + .seconds(3)
         while ContinuousClock.now < logDeadline {
-            if state.logs.contains(where: {
+            if state.telemetry.logs.contains(where: {
                 $0.source == "core" && $0.level == .debug && $0.message.contains("debug-stream-ok")
             }) {
                 break
             }
             try? await Task.sleep(for: .milliseconds(80))
         }
-        XCTAssertTrue(state.logs.contains { $0.source == "core" && $0.level == .debug })
+        XCTAssertTrue(state.telemetry.logs.contains { $0.source == "core" && $0.level == .debug })
         state.isLogsWindowOpen = false
         XCTAssertEqual(
             state.telemetry.effectiveLogStreamLevel(configuredLevel: .debug, isRunning: true), .warning)
@@ -361,7 +361,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertFalse(state.coreState.isRunning)
 
         // Optimistic triggerSelectProxy rolls back cleanly if core session is unavailable
-        state.proxyGroups = [
+        state.proxySession.groups = [
             ProxyGroup(
                 name: "Proxy", type: "Selector", selected: "JP-02",
                 nodes: [
@@ -369,12 +369,12 @@ final class EndToEndIntegrationTests: XCTestCase {
                     ProxyNode(name: "JP-02", type: "Shadowsocks"),
                 ])
         ]
-        state.triggerSelectProxy(group: "Proxy", proxy: "HK-01")
-        XCTAssertEqual(state.proxyGroups.first?.selected, "HK-01")
-        for _ in 0..<25 where state.proxyGroups.first?.selected == "HK-01" {
+        state.proxySession.triggerSelectProxy(group: "Proxy", proxy: "HK-01")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "HK-01")
+        for _ in 0..<25 where state.proxySession.groups.first?.selected == "HK-01" {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(state.proxyGroups.first?.selected, "JP-02")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "JP-02")
         await state.shutdown()
     }
 
@@ -542,7 +542,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         // 2. Start on Sub A, select JP-02, refresh v2 -> restarts & replays JP-02
         await state.startCore()
         let pidA1 = try XCTUnwrap(state.coreState.runningInfo?.pid)
-        await state.selectProxy(group: "Proxy", proxy: "JP-02")
+        await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
 
         subServer.setRoute(
             "/subA",
@@ -551,7 +551,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.refreshSubscription(subA.id)
         let pidA2 = try XCTUnwrap(state.coreState.runningInfo?.pid)
         XCTAssertNotEqual(pidA2, pidA1)
-        XCTAssertEqual(state.proxyGroups.first { $0.name == "Proxy" }?.selected, "JP-02")
+        XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
 
         // 3. HTTP 500 & `-t` invalid remote refreshes preserve running core and disk YAML
         subServer.setRoute("/subA", status: 500, body: Data("server error".utf8))
@@ -640,7 +640,8 @@ final class EndToEndIntegrationTests: XCTestCase {
             extLocal.id, notifyError: false, showErrorToast: false, showSuccessToast: false)
         XCTAssertNil(reloadErr)
         XCTAssertTrue(
-            state.proxyGroups.first { $0.name == "Proxy" }?.nodes.map(\.name).contains("SG-03") == true)
+            state.proxySession.groups.first { $0.name == "Proxy" }?.nodes.map(\.name).contains("SG-03")
+                == true)
     }
 
     // MARK: - 7. Latency Concurrency Pool, Hot Reload Sync & Scoped Connection Closing
@@ -724,17 +725,17 @@ final class EndToEndIntegrationTests: XCTestCase {
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
 
         // 1. Custom latency URL/timeout/concurrency saves without restarting core; caps concurrency to 2
-        state.generalSettings.latencyConcurrency = 2
-        state.generalSettings.latencyTestURL = "http://cp.cloudflare.com/generate_204?holdMs=100"
-        state.generalSettings.latencyTimeoutMs = 3600
+        state.settings.general.latencyConcurrency = 2
+        state.settings.general.latencyTestURL = "http://cp.cloudflare.com/generate_204?holdMs=100"
+        state.settings.general.latencyTimeoutMs = 3600
         let saveGeneralErr = await state.saveSettingsAndSyncCore(
             showErrorToast: false, showSavedToast: false)
         XCTAssertNil(saveGeneralErr)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        let groupA = try XCTUnwrap(state.proxyGroups.first { $0.name == "Proxy" })
-        await state.testGroupLatency(group: groupA)
-        XCTAssertTrue(state.testingProxies.isEmpty)
+        let groupA = try XCTUnwrap(state.proxySession.groups.first { $0.name == "Proxy" })
+        await state.proxySession.testGroupLatency(group: groupA)
+        XCTAssertTrue(state.proxySession.testingProxies.isEmpty)
         let cappedStats = try await fetchStats()
         XCTAssertEqual(cappedStats["groupDelayCount"] as? Int, 0)
         XCTAssertEqual(cappedStats["delayCount"] as? Int, 6)
@@ -774,20 +775,20 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         // 3. Hot-reload subscription switch (closeConnectionsOnHotReload false vs true) + staged override sync
         try await postControl(["reset": true])
-        state.generalSettings.hotReloadOnSubscriptionSwitch = true
-        state.generalSettings.closeConnectionsOnHotReload = false
+        state.settings.general.hotReloadOnSubscriptionSwitch = true
+        state.settings.general.closeConnectionsOnHotReload = false
         _ = await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false)
 
         let switchBErr = await state.selectSubscription(subBID, showErrorToast: false)
         XCTAssertNil(switchBErr)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
-        XCTAssertEqual(state.proxyGroups.first { $0.name == "Proxy" }?.selected, "SG-02")
+        XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "SG-02")
         let statsAfterB = try await fetchStats()
         XCTAssertEqual(statsAfterB["reloadCount"] as? Int, 1)
         XCTAssertEqual(statsAfterB["deleteAllCount"] as? Int, 0)
 
         try await postControl(["reset": true])
-        state.generalSettings.closeConnectionsOnHotReload = true
+        state.settings.general.closeConnectionsOnHotReload = true
         _ = await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false)
         _ = await state.selectSubscription(subAID, showErrorToast: false)
         let statsAfterA = try await fetchStats()
@@ -796,7 +797,8 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         try await postControl(["reset": true])
         let ovID = UUID()
-        let staged = try await state.stageOverridesDraft(
+        let staged = try await OverridesDraftModel.stageCommit(
+            into: state,
             library: [OverrideDraftItem(id: ovID, name: "IPv6On")],
             editedYAMLByID: [ovID: "ipv6: true\n"],
             globalIDs: [ovID],
@@ -804,7 +806,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertTrue(staged.activeOverridesChanged)
         let syncErr = await state.saveSettingsAndSyncCore(
             forceCoreSync: staged.activeOverridesChanged, showErrorToast: false, showSavedToast: false)
-        state.pendingValidatedCompile = nil
+        state.coreOps.pendingValidatedCompile = nil
         XCTAssertNil(syncErr)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
         let statsAfterOverride = try await fetchStats()
@@ -813,16 +815,16 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         // 4. Scoped connection closing (global vs group-only vs disabled)
         try await postControl(["reset": true])
-        state.generalSettings.autoCloseConnections = true
-        state.generalSettings.autoCloseGroupConnectionsOnly = false
-        await state.selectProxy(group: "Proxy", proxy: "Node-2")
+        state.settings.general.autoCloseConnections = true
+        state.settings.general.autoCloseGroupConnectionsOnly = false
+        await state.proxySession.selectProxy(group: "Proxy", proxy: "Node-2")
         await state.setMode(.global)
         let statsGlobal = try await fetchStats()
         XCTAssertEqual(statsGlobal["deleteAllCount"] as? Int, 2)
 
         try await postControl(["reset": true])
-        state.generalSettings.autoCloseGroupConnectionsOnly = true
-        state.triggerSelectProxy(group: "Proxy", proxy: "Node-3")
+        state.settings.general.autoCloseGroupConnectionsOnly = true
+        state.proxySession.triggerSelectProxy(group: "Proxy", proxy: "Node-3")
         for _ in 0..<40 {
             let s = try await fetchStats()
             if ((s["deletedIDs"] as? [String])?.count ?? 0) >= 2 { break }

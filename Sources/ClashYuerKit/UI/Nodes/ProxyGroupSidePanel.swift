@@ -181,12 +181,13 @@ struct ProxyGroupSidePanelContent: View {
     private var en: Bool { state.language == .english }
 
     private var group: ProxyGroup? {
-        state.proxyGroups.first { $0.name == groupName }
+        state.proxySession.groups.first { $0.name == groupName }
     }
 
     var body: some View {
+        let session = state.proxySession
         let groupsByName = Dictionary(
-            state.proxyGroups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+            session.groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         VStack(alignment: .leading, spacing: 3) {
             if let group {
                 header(group)
@@ -224,10 +225,10 @@ struct ProxyGroupSidePanelContent: View {
                                 let isNestedGroup = groupsByName[nodeName] != nil
                                 let nodeTesting =
                                     !isBuiltIn
-                                    && (state.testingProxies.contains(nodeName)
+                                    && (session.testingProxies.contains(nodeName)
                                         || (isNestedGroup
-                                            && (state.isTestingAllGroups
-                                                || state.testingProxies.contains(groupName))))
+                                            && (session.isTestingAllGroups
+                                                || session.testingProxies.contains(groupName))))
                                 ProxySidePanelNodeRow(
                                     node: node,
                                     selected: groupSelected == nodeName,
@@ -235,24 +236,25 @@ struct ProxyGroupSidePanelContent: View {
                                         && state.coreState.isRunning,
                                     canTestLatency: state.coreState.isRunning
                                         && !state.isCoreLifecycleBusy
-                                        && !state.isTestingAllGroups
+                                        && !session.isTestingAllGroups
                                         && !nodeTesting
                                         && !isBuiltIn,
                                     dimTestButton: !state.isCoreVisuallyActive
                                         || showLifecycleBusyDimming
-                                        || state.isTestingAllGroups
+                                        || session.isTestingAllGroups
                                         || nodeTesting
                                         || isBuiltIn,
                                     latencyStatus: status,
                                     isTesting: nodeTesting,
                                     language: state.language,
                                     onSelect: {
-                                        state.triggerSelectProxy(group: groupName, proxy: nodeName)
+                                        state.proxySession.triggerSelectProxy(
+                                            group: groupName, proxy: nodeName)
                                         onDismiss()
                                     },
                                     onTestLatency: {
                                         Task {
-                                            await state.testLatency(
+                                            await state.proxySession.testLatency(
                                                 proxy: nodeName,
                                                 testURL: groupTestURL,
                                                 timeoutMs: groupTimeoutMs)
@@ -273,9 +275,10 @@ struct ProxyGroupSidePanelContent: View {
     }
 
     private func header(_ group: ProxyGroup) -> some View {
+        let session = state.proxySession
         let groupName = group.name
         let hasTestableNodes = group.nodes.contains { !$0.isBuiltInPolicy }
-        let testing = state.isTestingAllGroups || state.testingProxies.contains(groupName)
+        let testing = session.isTestingAllGroups || session.testingProxies.contains(groupName)
         let accent = AppTheme.accent(for: colorScheme)
         let canTestGroup =
             hasTestableNodes && !state.isCoreLifecycleBusy && state.coreState.isRunning && !testing
@@ -324,10 +327,12 @@ struct ProxyGroupSidePanelContent: View {
             } else {
                 Button {
                     Task {
-                        guard let latest = state.proxyGroups.first(where: { $0.name == groupName }) else {
+                        guard
+                            let latest = state.proxySession.groups.first(where: { $0.name == groupName })
+                        else {
                             return
                         }
-                        await state.testGroupLatency(group: latest)
+                        await state.proxySession.testGroupLatency(group: latest)
                     }
                 } label: {
                     Image(systemName: "gauge.with.dots.needle.50percent")

@@ -608,6 +608,65 @@ final class AppStorage: @unchecked Sendable {
         try writeOverrideBody(body, id: id)
     }
 
+    func writeSubscriptionWithBackupAsync(yaml: String, id: UUID) async throws -> URL? {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            let clone = self.cloneSubscriptionBackup(id: id)
+            try self.writeSubscriptionBody(yaml, id: id)
+            return clone
+        }.value
+    }
+
+    func restoreSubscriptionBackupAsync(_ backupURL: URL?, id: UUID) async {
+        guard let backupURL else { return }
+        await Task.detached(priority: .userInitiated) { [self] in
+            self.restoreSubscriptionBackup(backupURL, id: id)
+        }.value
+    }
+
+    func removeSubscriptionBackupAsync(_ backupURL: URL?) {
+        guard let backupURL else { return }
+        Task.detached(priority: .utility) { [self] in
+            self.removeSubscriptionBackup(backupURL)
+        }
+    }
+
+    func commitOverrideBodiesAsync(
+        orderedWrites: [(UUID, String)],
+        backupTargetIDs: Set<UUID>,
+        newlyCreatedIDs: Set<UUID>,
+        removedIDs: Set<UUID>
+    ) async throws -> [UUID: String] {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            var backups: [UUID: String] = [:]
+            for id in backupTargetIDs { backups[id] = self.readOverrideBody(id: id) }
+            var writtenIDs: [UUID] = []
+            do {
+                for (id, yaml) in orderedWrites {
+                    try self.writeOverrideBody(yaml, id: id)
+                    writtenIDs.append(id)
+                }
+            } catch {
+                for id in writtenIDs {
+                    if let prev = backups[id] {
+                        try? self.restoreOverrideBody(prev, id: id)
+                    } else if newlyCreatedIDs.contains(id) {
+                        self.deleteOverrideBody(id: id)
+                    }
+                }
+                throw error
+            }
+            for removed in removedIDs { self.deleteOverrideBody(id: removed) }
+            return backups
+        }.value
+    }
+
+    func rollbackOverrideBodiesAsync(backups: [UUID: String], newlyCreatedIDs: Set<UUID>) async {
+        await Task.detached(priority: .userInitiated) { [self] in
+            for (id, prev) in backups { try? self.restoreOverrideBody(prev, id: id) }
+            for id in newlyCreatedIDs { self.deleteOverrideBody(id: id) }
+        }.value
+    }
+
     // MARK: - Core Binaries & PAC
 
     func coreBinaryURL(engineID: String, id: UUID) -> URL {

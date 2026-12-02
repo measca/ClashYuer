@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 
 extension AppState {
-    // MARK: - Subscriptions & Transactional Overrides
+    // MARK: - Subscriptions & Scheduler Wiring
 
     private func isActiveOrStartingSubscription(_ id: UUID) -> Bool {
         coreState.runningInfo?.subscriptionID == id || (coreOps.isLocked && selectedSubscriptionID == id)
@@ -15,12 +15,12 @@ extension AppState {
         guard !isShuttingDown, !coreOps.stopRequested else { return nil }
         guard id != selectedSubscriptionID, subscriptions.contains(where: { $0.id == id }) else { return nil }
         let previous = selectedSubscriptionID
-        cancelActiveLatencyTasks()
+        proxySession.cancelActiveTasks()
         selectedSubscriptionID = id
         saveData()
         guard selectedInstallation != nil else { return nil }
-        let allowHotReload = generalSettings.hotReloadOnSubscriptionSwitch
-        let closeOnHotReload = allowHotReload && generalSettings.closeConnectionsOnHotReload
+        let allowHotReload = settings.general.hotReloadOnSubscriptionSwitch
+        let closeOnHotReload = allowHotReload && settings.general.closeConnectionsOnHotReload
         let err = await performCoreStartOrSync(
             skipIfUnchanged: false,
             stopCurrentOnFailure: false,
@@ -116,36 +116,9 @@ extension AppState {
         ageIdentityKey: String? = nil,
         enabledOverrideIDs: [UUID] = []
     ) async throws {
-        let isEncrypted = AgeDecryptor.isEncrypted(data)
-        let maxWire = isEncrypted ? 22 * 1024 * 1024 : YAMLCodec.maxBytes
-        guard data.count <= maxWire else {
-            throw AppError.invalidInput(
-                isEncrypted
-                    ? "Encrypted subscription file exceeds 22 MB limit."
-                    : "Subscription file exceeds 16 MB limit.")
-        }
-        let normalizedAge = Self.normalizedNonEmpty(ageIdentityKey)
-        let storageRef = storage
         let subID = UUID()
-        try await Task.detached(priority: .userInitiated) {
-            try storageRef.ensureDirectories()
-            if !isEncrypted {
-                guard let plain = String(data: data, encoding: .utf8) else {
-                    throw AppError.decryption("Subscription payload is not valid UTF-8.")
-                }
-                try YAMLCodec.validateMapping(plain)
-                try storageRef.writeSubscriptionBody(plain, id: subID)
-            } else {
-                let destURL = storageRef.subscriptionFileURL(id: subID)
-                try AgeDecryptor.decryptToFileIfNeeded(data, identityKey: normalizedAge, to: destURL)
-                do {
-                    try YAMLCodec.validateMapping(try storageRef.readSubscriptionBody(id: subID))
-                } catch {
-                    storageRef.deleteSubscriptionBody(id: subID)
-                    throw error
-                }
-            }
-        }.value
+        try await SourceFetcher.writeValidatedLocalPayload(
+            data, ageIdentityKey: Self.normalizedNonEmpty(ageIdentityKey), to: storage, id: subID)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let sub = Subscription(
             id: subID,
@@ -170,29 +143,6 @@ extension AppState {
         }
     }
 
-    private func writeSubscriptionWithBackup(yaml: String, id: UUID) async throws -> URL? {
-        let storageRef = storage
-        return try await Task.detached(priority: .userInitiated) {
-            let clone = storageRef.cloneSubscriptionBackup(id: id)
-            try storageRef.writeSubscriptionBody(yaml, id: id)
-            return clone
-        }.value
-    }
-
-    private func discardBackupAsync(_ backupCloneURL: URL?) {
-        guard let backupCloneURL else { return }
-        let storageRef = storage
-        Task.detached(priority: .utility) { storageRef.removeSubscriptionBackup(backupCloneURL) }
-    }
-
-    private func restoreBackupAsync(_ backupCloneURL: URL?, id: UUID) async {
-        guard let backupCloneURL else { return }
-        let storageRef = storage
-        await Task.detached(priority: .userInitiated) {
-            storageRef.restoreSubscriptionBackup(backupCloneURL, id: id)
-        }.value
-    }
-
     private enum SubscriptionCommitOutcome {
         case committed(name: String)
         case skippedOrAborted
@@ -210,12 +160,12 @@ extension AppState {
     ) async throws -> SubscriptionCommitOutcome {
         let backupCloneURL: URL? =
             if let replacementYAML {
-                try await writeSubscriptionWithBackup(yaml: replacementYAML, id: id)
+                try await storage.writeSubscriptionWithBackupAsync(yaml: replacementYAML, id: id)
             } else {
                 nil
             }
         guard let latestIdx = subscriptions.firstIndex(where: { $0.id == id }) else {
-            discardBackupAsync(backupCloneURL)
+            storage.removeSubscriptionBackupAsync(backupCloneURL)
             if replacementYAML != nil { storage.deleteSubscriptionBody(id: id) }
             if throwIfMissingOrCancelled {
                 throw AppError.notFound("Subscription was deleted while updating.")
@@ -223,7 +173,7 @@ extension AppState {
             return .skippedOrAborted
         }
         if isShuttingDown {
-            await restoreBackupAsync(backupCloneURL, id: id)
+            await storage.restoreSubscriptionBackupAsync(backupCloneURL, id: id)
             if throwIfMissingOrCancelled { throw AppError.cancelled }
             return .skippedOrAborted
         }
@@ -240,17 +190,17 @@ extension AppState {
         {
             guard !isShuttingDown, let rollbackIdx = subscriptions.firstIndex(where: { $0.id == id })
             else {
-                discardBackupAsync(backupCloneURL)
+                storage.removeSubscriptionBackupAsync(backupCloneURL)
                 return .skippedOrAborted
             }
             var restored = previousRecord
             if persistSyncErrorOnRollback { restored.lastError = syncErr }
             subscriptions[rollbackIdx] = restored
-            await restoreBackupAsync(backupCloneURL, id: id)
+            await storage.restoreSubscriptionBackupAsync(backupCloneURL, id: id)
             saveData()
             return .syncFailed(syncErr)
         }
-        discardBackupAsync(backupCloneURL)
+        storage.removeSubscriptionBackupAsync(backupCloneURL)
         return .committed(name: committedName)
     }
 
@@ -263,7 +213,7 @@ extension AppState {
             throw AppError.notFound("Subscription not found.")
         }
         let targetID = updated.id
-        defer { clearValidatedCompileIfMatching(subscriptionID: targetID) }
+        defer { coreOps.clearValidatedCompileIfMatching(subscriptionID: targetID) }
 
         let inlineYAML = updated.inlineOverrideYAML
         let inlineTrimmed = inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -277,7 +227,7 @@ extension AppState {
                 || initialRecord.ageIdentityKey != updated.ageIdentityKey)
 
         if directPayload != nil || remoteFetchParamsChanged {
-            activeSubscriptionRefreshTasks.removeValue(forKey: targetID)?.cancel()
+            subscriptionScheduler.cancelRefresh(id: targetID)
         }
 
         let isActiveOrStartingSub = isActiveOrStartingSubscription(updated.id)
@@ -319,20 +269,9 @@ extension AppState {
                     return (fetchedSnapshot.yaml, fetchedSnapshot.parsedMapping, loadedOverrides)
                 }
                 if let replacementBytes = directPayload {
-                    let isEncrypted = AgeDecryptor.isEncrypted(replacementBytes)
-                    let maxWire = isEncrypted ? 22 * 1024 * 1024 : YAMLCodec.maxBytes
-                    guard replacementBytes.count <= maxWire else {
-                        throw AppError.invalidInput(
-                            isEncrypted
-                                ? "Encrypted subscription file exceeds 22 MB limit."
-                                : "Subscription file exceeds 16 MB limit.")
-                    }
-                    let decrypted = try AgeDecryptor.decryptIfNeeded(replacementBytes, identityKey: ageKey)
-                    if needAST {
-                        return (decrypted, try YAMLCodec.parseMapping(decrypted), loadedOverrides)
-                    }
-                    try YAMLCodec.validateMapping(decrypted)
-                    return (decrypted, nil, [])
+                    let decoded = try SourceFetcher.decodeValidatedLocalPayload(
+                        replacementBytes, ageIdentityKey: ageKey, retainParsedMapping: needAST)
+                    return (decoded.yaml, decoded.parsedMapping, needAST ? loadedOverrides : [])
                 }
                 let existingRaw = needAST ? ((try? storageRef.readSubscriptionBody(id: targetID)) ?? "") : ""
                 return (existingRaw, nil, loadedOverrides)
@@ -370,8 +309,7 @@ extension AppState {
                 record.usage = fetchedSnapshot.usage
                 record.websiteURL = fetchedSnapshot.websiteURL
                 record.recommendedIntervalMinutes = fetchedSnapshot.recommendedIntervalMinutes
-                subscriptionFailureCount.removeValue(forKey: targetID)
-                subscriptionRetryAfter.removeValue(forKey: targetID)
+                subscriptionScheduler.recordSuccess(id: targetID)
             } else {
                 record.recommendedIntervalMinutes =
                     previousRecord.recommendedIntervalMinutes ?? record.recommendedIntervalMinutes
@@ -428,25 +366,15 @@ extension AppState {
         refreshingSubscriptionIDs.insert(id)
         defer {
             refreshingSubscriptionIDs.remove(id)
-            clearValidatedCompileIfMatching(subscriptionID: id)
+            coreOps.clearValidatedCompileIfMatching(subscriptionID: id)
         }
 
-        let task = Task<String?, Never> { @MainActor [weak self] in
+        return await subscriptionScheduler.runDedupedRefresh(id: id) { [weak self] in
             await self?.executeRefreshSubscription(
                 id, initialSub: sub, url: url, notifyError: notifyError,
                 showErrorToast: showErrorToast, showSuccessToast: showSuccessToast,
                 fromScheduler: fromScheduler)
         }
-        activeSubscriptionRefreshTasks[id] = task
-        let result = await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
-        if activeSubscriptionRefreshTasks[id] == task {
-            activeSubscriptionRefreshTasks.removeValue(forKey: id)
-        }
-        return result
     }
 
     private func reloadLocalSubscription(
@@ -459,7 +387,7 @@ extension AppState {
         refreshingSubscriptionIDs.insert(id)
         defer {
             refreshingSubscriptionIDs.remove(id)
-            clearValidatedCompileIfMatching(subscriptionID: id)
+            coreOps.clearValidatedCompileIfMatching(subscriptionID: id)
         }
         do {
             guard let sub = subscriptions.first(where: { $0.id == id }) else { return nil }
@@ -569,8 +497,7 @@ extension AppState {
                 if let interval = fetched.recommendedIntervalMinutes {
                     current.recommendedIntervalMinutes = interval
                 }
-                subscriptionFailureCount.removeValue(forKey: id)
-                subscriptionRetryAfter.removeValue(forKey: id)
+                subscriptionScheduler.recordSuccess(id: id)
             }
             switch outcome {
             case .skippedOrAborted:
@@ -591,15 +518,7 @@ extension AppState {
                 return nil
             }
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            let failures = (subscriptionFailureCount[id] ?? 0) + 1
-            subscriptionFailureCount[id] = failures
-            let backoffSeconds: TimeInterval =
-                switch failures {
-                case 1: 5 * 60
-                case 2: 15 * 60
-                default: 60 * 60
-                }
-            subscriptionRetryAfter[id] = Date().addingTimeInterval(backoffSeconds)
+            subscriptionScheduler.recordFailure(id: id)
             if let currentIndex = subscriptions.firstIndex(where: { $0.id == id }) {
                 subscriptions[currentIndex].lastError = msg
                 saveData()
@@ -618,35 +537,13 @@ extension AppState {
         showSuccessToast: Bool = true
     ) async -> String? {
         let remoteTargets = subscriptions.filter { $0.kind == .remote }.map { (id: $0.id, name: $0.name) }
-        guard !remoteTargets.isEmpty else { return nil }
-
-        var nextIdx = 0
-        var errorByIndex: [Int: String] = [:]
-        let appState = self
-
-        await withTaskGroup(of: (Int, String?).self) { group in
-            func launchNext() {
-                let idx = nextIdx
-                let target = remoteTargets[idx]
-                nextIdx += 1
-                group.addTask {
-                    let err = await appState.refreshSubscription(
-                        target.id, notifyError: notifyError, showErrorToast: showErrorToast,
-                        showSuccessToast: showSuccessToast)
-                    return (idx, err)
-                }
-            }
-            while nextIdx < min(3, remoteTargets.count) { launchNext() }
-            for await (idx, err) in group {
-                if let err, !err.isEmpty { errorByIndex[idx] = "\(remoteTargets[idx].name): \(err)" }
-                if !Task.isCancelled && nextIdx < remoteTargets.count { launchNext() }
-            }
+        let combined = await SubscriptionScheduler.runBoundedBatch(targets: remoteTargets) {
+            [weak self] id in
+            await self?.refreshSubscription(
+                id, notifyError: notifyError, showErrorToast: showErrorToast,
+                showSuccessToast: showSuccessToast)
         }
-
-        let errors = errorByIndex.keys.sorted().compactMap { errorByIndex[$0] }
-        guard !errors.isEmpty else { return nil }
-        let combined = errors.joined(separator: "\n")
-        if notifyError { lastError = combined }
+        if let combined, notifyError { lastError = combined }
         return combined
     }
 
@@ -655,9 +552,7 @@ extension AppState {
         let wasRunningThisSub = coreState.runningInfo?.subscriptionID == id
         let isStartingThisSub = coreOps.isLocked && selectedSubscriptionID == id
         if (wasRunningThisSub && coreOps.isLocked) || isStartingThisSub { return nil }
-        activeSubscriptionRefreshTasks.removeValue(forKey: id)?.cancel()
-        subscriptionRetryAfter.removeValue(forKey: id)
-        subscriptionFailureCount.removeValue(forKey: id)
+        subscriptionScheduler.removeSubscriptionState(id: id)
         subscriptions.removeAll { $0.id == id }
         storage.deleteSubscriptionBody(id: id)
         if selectedSubscriptionID == id { selectedSubscriptionID = subscriptions.first?.id }
@@ -674,72 +569,86 @@ extension AppState {
         return nil
     }
 
-    // MARK: - Subscription Auto-Update Scheduler
-
-    private var hasAutoUpdateSubscriptions: Bool {
-        subscriptions.contains { ($0.effectiveAutoUpdateIntervalMinutes ?? 0) > 0 }
+    func startSubscriptionScheduler() {
+        subscriptionScheduler.start(
+            subscriptionsProvider: { [weak self] in self?.subscriptions ?? [] },
+            isShuttingDown: { [weak self] in self?.isShuttingDown ?? true },
+            refreshDue: { [weak self] subID in
+                _ = await self?.performRefreshSubscription(
+                    subID, notifyError: false, showErrorToast: false,
+                    showSuccessToast: false, fromScheduler: true)
+            })
     }
 
     func rescheduleSubscriptionTimerIfActive() {
-        guard !isShuttingDown else { return }
-        if !hasAutoUpdateSubscriptions {
-            schedulerSleepTask?.cancel()
-            schedulerSleepTask = nil
-            scheduleTask?.cancel()
-            scheduleTask = nil
-            return
-        }
-        if scheduleTask != nil {
-            schedulerSleepTask?.cancel()
-            schedulerSleepTask = nil
-        } else {
-            startSubscriptionScheduler()
+        subscriptionScheduler.reschedule(
+            subscriptionsProvider: { [weak self] in self?.subscriptions ?? [] },
+            isShuttingDown: { [weak self] in self?.isShuttingDown ?? true },
+            refreshDue: { [weak self] subID in
+                _ = await self?.performRefreshSubscription(
+                    subID, notifyError: false, showErrorToast: false,
+                    showSuccessToast: false, fromScheduler: true)
+            })
+    }
+
+    // MARK: - Candidate Prevalidation & Staged Overrides Commit
+
+    func prevalidateAndCacheCandidate(
+        installation: CoreInstallation,
+        subscriptionID: UUID,
+        subscriptionYAML: String,
+        preparsedSubscription: YAMLMapping? = nil,
+        overrideYAMLs: [String],
+        settings: AppSettings
+    ) async throws {
+        let ipv6Hint: Bool? =
+            settings.tunEnabled
+            ? await Task.detached(priority: .userInitiated) { MihomoTunIPv6.available() }.value
+            : nil
+        let compiled = try await coreManager.validateCandidate(
+            installation: installation,
+            subscriptionID: subscriptionID,
+            runningInfo: coreState.runningInfo,
+            subscriptionYAML: subscriptionYAML,
+            preparsedSubscription: preparsedSubscription,
+            overrideYAMLs: overrideYAMLs,
+            settings: settings,
+            ipv6Available: ipv6Hint)
+        if coreState.isRunning || coreOps.isLocked {
+            coreOps.pendingValidatedCompile = ValidatedCompileCache(
+                installationID: installation.id,
+                subscriptionID: subscriptionID,
+                subscriptionYAMLSHA256: AppStorage.sha256Hex(subscriptionYAML),
+                overrideYAMLs: overrideYAMLs,
+                settings: settings,
+                ipv6Available: ipv6Hint,
+                compiled: compiled)
         }
     }
 
-    private func nextDueDate(for sub: Subscription) -> Date? {
-        guard let intervalMinutes = sub.effectiveAutoUpdateIntervalMinutes, intervalMinutes > 0 else {
-            return nil
+    func orderedEnabledOverrideIDs(
+        for subscription: Subscription,
+        globalIDs: [UUID]? = nil,
+        knownIDs: Set<UUID>? = nil
+    ) -> [UUID] {
+        let valid = knownIDs ?? Set(overrides.map(\.id))
+        let globals = globalIDs ?? resolvedGlobalOverrideIDs
+        var seen: Set<UUID> = []
+        return (globals + subscription.enabledOverrideIDs).filter {
+            valid.contains($0) && seen.insert($0).inserted
         }
-        let normalDue = sub.updatedAt.addingTimeInterval(Double(intervalMinutes) * 60)
-        return max(normalDue, subscriptionRetryAfter[sub.id] ?? .distantPast)
     }
 
-    func startSubscriptionScheduler() {
-        schedulerSleepTask?.cancel()
-        schedulerSleepTask = nil
-        scheduleTask?.cancel()
-        scheduleTask = nil
-        guard !isShuttingDown, hasAutoUpdateSubscriptions else { return }
-        scheduleTask = Task { [weak self] in
-            defer {
-                self?.schedulerSleepTask = nil
-                self?.scheduleTask = nil
+    func loadEffectiveOverrideYAMLsAsync(for subscription: Subscription) async -> [String] {
+        let orderedIDs = orderedEnabledOverrideIDs(for: subscription)
+        let inlineYAML = subscription.inlineOverrideYAML
+        let storageRef = storage
+        return await Task.detached(priority: .userInitiated) {
+            var yamls = orderedIDs.map { storageRef.readOverrideBody(id: $0) }
+            if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                yamls.append(inlineYAML)
             }
-            while !Task.isCancelled {
-                guard let self, !self.isShuttingDown else { break }
-                let now = Date()
-                for sub in self.subscriptions {
-                    if Task.isCancelled || self.isShuttingDown { break }
-                    if let due = self.nextDueDate(for: sub), now >= due {
-                        await self.performRefreshSubscription(
-                            sub.id, notifyError: false, showErrorToast: false,
-                            showSuccessToast: false, fromScheduler: true)
-                    }
-                }
-                if Task.isCancelled || self.isShuttingDown { break }
-
-                guard let nextDue = self.subscriptions.compactMap({ self.nextDueDate(for: $0) }).min() else {
-                    break
-                }
-                let waitSeconds = min(1800, max(15, nextDue.timeIntervalSinceNow))
-                let sleepTask = Task<Void, Never> {
-                    _ = try? await Task.sleep(for: .seconds(waitSeconds))
-                }
-                self.schedulerSleepTask = sleepTask
-                await sleepTask.value
-                self.schedulerSleepTask = nil
-            }
-        }
+            return yamls
+        }.value
     }
 }

@@ -85,7 +85,7 @@ struct LogsWindowView: View {
     var body: some View {
         let columns = WindowColumns.logs(language: state.language)
         let isWindowVisible = windowActions?.isWindowVisible ?? true
-        let baseEntries = isWindowVisible ? (frozenLogs ?? state.logs) : (frozenLogs ?? [])
+        let baseEntries = isWindowVisible ? (frozenLogs ?? state.telemetry.logs) : (frozenLogs ?? [])
         let visible = hasFilters ? filteredLogs : baseEntries
         VStack(spacing: 0) {
             FeatureHeader(
@@ -95,7 +95,7 @@ struct LogsWindowView: View {
                 Button {
                     let next = !followsLatest
                     followsLatest = next
-                    frozenLogs = next ? nil : state.logs
+                    frozenLogs = next ? nil : state.telemetry.logs
                 } label: {
                     Label(
                         en ? "Follow" : "自动滚动",
@@ -206,7 +206,7 @@ struct LogsWindowView: View {
                     onUserScrolledAwayFromBottom: {
                         if followsLatest {
                             followsLatest = false
-                            frozenLogs = state.logs
+                            frozenLogs = state.telemetry.logs
                         }
                     }
                 )
@@ -353,7 +353,7 @@ struct LogsWindowView: View {
                 frozenLogs = nil
                 filteredLogs = []
                 lastProcessedTailID = nil
-                state.clearDisplayedLogs()
+                state.telemetry.clearDisplayedLogs()
             }
             Button(en ? "Cancel" : "取消", role: .cancel) {}
         }

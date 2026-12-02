@@ -66,7 +66,7 @@ struct NodesPanelView: View {
             VStack(spacing: 7) {
                 if state.selectedInstallation == nil {
                     NoCoreEmptyPrompt(
-                        isDownloading: state.isDownloadingCore,
+                        isDownloading: state.coreUpgrader.isDownloading,
                         language: state.language,
                         onOpenCore: { openWindow(.core) })
                 } else if state.activeMode == .direct {
@@ -149,15 +149,16 @@ struct NodesPanelView: View {
 
             HStack(spacing: 5) {
                 let proxyAvailable = state.hasProxyListener
-                let proxyPrefOn = state.systemProxySettings.enabled
+                let proxyPrefOn = state.settings.systemProxy.enabled
+                let recoveryBusy = state.helperState.isRecoveryBusy
                 ControlPillButton(
                     title: state.tr("代理", "Proxy"),
                     dotColor: AppTheme.accent(for: colorScheme),
                     tintFill: AppTheme.accentFill(for: colorScheme),
                     isOn: proxyPrefOn && state.coreState.isRunning,
-                    disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy
+                    disabled: state.isCoreLifecycleBusy || recoveryBusy
                         || (!proxyPrefOn && !proxyAvailable),
-                    dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy
+                    dimmed: showLifecycleBusyDimming || recoveryBusy
                         || (!proxyPrefOn && !proxyAvailable),
                     tooltip: !proxyAvailable
                         ? state.tr(
@@ -172,7 +173,7 @@ struct NodesPanelView: View {
                     Task { await state.setSystemProxyEnabled(!proxyPrefOn) }
                 }
 
-                let tunPrefOn = state.tunEnabledPreference
+                let tunPrefOn = state.settings.tunEnabled
                 let tunActiveOn =
                     state.isCoreLifecycleBusy ? tunPrefOn : (state.coreState.runningInfo?.tunEnabled ?? false)
                 ControlPillButton(
@@ -180,8 +181,8 @@ struct NodesPanelView: View {
                     dotColor: emerald,
                     tintFill: AppTheme.greenFill(for: colorScheme),
                     isOn: tunActiveOn,
-                    disabled: state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy,
-                    dimmed: showLifecycleBusyDimming || state.isNetworkRecoveryBusy,
+                    disabled: state.isCoreLifecycleBusy || recoveryBusy,
+                    dimmed: showLifecycleBusyDimming || recoveryBusy,
                     tooltip: state.coreState.isRunning
                         ? state.tr("TUN 虚拟网卡接管", "TUN Virtual Interface")
                         : (tunPrefOn
@@ -406,19 +407,21 @@ private struct NodesGroupsListView: View {
     private let rowSpacing: CGFloat = 1
 
     private var visibleGroups: [ProxyGroup] {
+        let allGroups = state.proxySession.groups
         switch state.activeMode {
         case .direct:
             return []
         case .global:
-            return state.proxyGroups.filter { $0.name.caseInsensitiveCompare("GLOBAL") == .orderedSame }
+            return allGroups.filter { $0.name.caseInsensitiveCompare("GLOBAL") == .orderedSame }
         case .rule:
-            return state.proxyGroups.filter {
+            return allGroups.filter {
                 !$0.hidden && $0.name.caseInsensitiveCompare("GLOBAL") != .orderedSame
             }
         }
     }
 
     var body: some View {
+        let session = state.proxySession
         let groups = visibleGroups
         let activeGroupName = sidePanel.activeGroupName
 
@@ -433,12 +436,12 @@ private struct NodesGroupsListView: View {
                 )
             } else {
                 let groupsByName = Dictionary(
-                    state.proxyGroups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+                    session.groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
                 VStack(alignment: .leading, spacing: 3) {
                     sectionHeader(count: groups.count)
 
                     if groups.isEmpty {
-                        if state.isRefreshingProxyGroups && state.coreState.isRunning {
+                        if session.isRefreshing && state.coreState.isRunning {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
                                 Text(state.tr("正在读取代理组…", "Loading proxy groups…"))
@@ -464,7 +467,8 @@ private struct NodesGroupsListView: View {
                                     let groupName = group.name
                                     let hasTestableNodes = group.nodes.contains { !$0.isBuiltInPolicy }
                                     let isTesting =
-                                        state.isTestingAllGroups || state.testingProxies.contains(groupName)
+                                        session.isTestingAllGroups
+                                        || session.testingProxies.contains(groupName)
                                     ProxyGroupInlineRow(
                                         groupName: groupName,
                                         selectedNode: group.selected,
@@ -486,11 +490,11 @@ private struct NodesGroupsListView: View {
                                         onTestLatency: {
                                             Task {
                                                 guard
-                                                    let latest = state.proxyGroups.first(where: {
+                                                    let latest = state.proxySession.groups.first(where: {
                                                         $0.name == groupName
                                                     })
                                                 else { return }
-                                                await state.testGroupLatency(group: latest)
+                                                await state.proxySession.testGroupLatency(group: latest)
                                             }
                                         }
                                     )
@@ -512,6 +516,7 @@ private struct NodesGroupsListView: View {
     }
 
     private func sectionHeader(count: Int) -> some View {
+        let session = state.proxySession
         let testAllLabel = state.tr("全部测速", "Test All Latency")
         return HStack(spacing: 5) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -527,11 +532,11 @@ private struct NodesGroupsListView: View {
                 .padding(.vertical, 1)
                 .background(Color.primary.opacity(0.06), in: Capsule())
             Spacer(minLength: 4)
-            if state.isTestingAllGroups {
+            if session.isTestingAllGroups {
                 ProgressView().controlSize(.mini).frame(width: 20, height: 20)
             } else {
                 Button {
-                    Task { await state.testAllGroupsLatency() }
+                    Task { await state.proxySession.testAllGroupsLatency() }
                 } label: {
                     Image(systemName: "gauge.with.dots.needle.50percent")
                         .font(.system(size: 12.5, weight: .medium))
@@ -543,11 +548,11 @@ private struct NodesGroupsListView: View {
                 .focusEffectDisabled()
                 .disabled(
                     !state.coreState.isRunning || count == 0 || state.isCoreLifecycleBusy
-                        || !state.testingProxies.isEmpty
+                        || !session.testingProxies.isEmpty
                 )
                 .opacity(
                     (!state.isCoreVisuallyActive || count == 0 || showLifecycleBusyDimming
-                        || !state.testingProxies.isEmpty) ? 0.35 : 1
+                        || !session.testingProxies.isEmpty) ? 0.35 : 1
                 )
                 .help(testAllLabel)
                 .accessibilityLabel(testAllLabel)

@@ -36,8 +36,8 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
 
 ### 2.3 Transient Data Ownership & `MemoryReclamation` (`MemoryReclamation.swift`)
 1. **Keep `AppState` lean when idle**:
-   - While in background `.accessory` mode (popover closed, zero open `FeatureWindow`s), `AppState` must hold only persisted metadata and core run status.
-   - Heavy runtime payloads (`proxyGroups`, routing rules, connection records, filtered log snapshots, process/group icon bitmaps) belong strictly to active UI sessions and must be cleared on close.
+   - While in background `.accessory` mode (popover closed, zero open `FeatureWindow`s), `AppState` must hold only persisted metadata, core run status, and references to cohesive sub-controllers (`telemetry`, `proxySession`, `coreUpgrader`, `subscriptionScheduler`).
+   - Heavy runtime payloads (`ProxySessionStore.groups`, routing rules, connection records, filtered log snapshots, process/group icon bitmaps, stopped-state provider path cache in `ConfigPreviewReader`) belong strictly to active UI sessions or self-reclaiming services and must be cleared on close.
 2. **Register every in-memory cache with `MemoryReclamation.shared`**:
    - Every cache (`NSCache`, dictionary, image/layout cache) must define hard count/byte caps AND register a cleanup hook via `MemoryReclamation.shared.register(id:handler:)` handling `.popoverClosed`, `.windowClosed(allWindowsClosed:)`, `.coreStopped`, and `.shutdown`.
    - `MemoryReclamation` automatically coalesces `malloc_zone_pressure_relief(nil, 0)` on idle transitions so freed `MALLOC_SMALL` / `MALLOC_LARGE` pages return to XNU instead of inflating long-running `phys_footprint`.
@@ -64,10 +64,15 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
    - Never hand-roll wire protocols or heavy lexers when system primitives (`NWProtocolWebSocket`, `Date.ISO8601FormatStyle`, structural bracket/brace checks) suffice.
    - Route subscription, override, and settings candidate validation + disk swap/rollback + running-core sync through unified helpers (`prepareCandidateSyncInputs`, `withSubscriptionBackupRollback`); delete dead/zero-caller methods immediately rather than leaving zombie APIs.
    - Use `state.tr("中文", "English")` / `L10n.tr(language, "中文", "English")` and shared sheet/error modifiers (`sheetUnsavedGuard`, `localErrorAlert`) instead of repeating inline ternary/alert boilerplate.
-3. **Hard `<= 1,000`-line single-file ceiling** (enforced by static test lint):
-   - Every `.swift` file in `Sources/` and `Tests/` MUST stay `<= 1,000` formatted lines (`python3 Scripts/format_swift.py`).
-   - Only `Sources/ClashYuerKit/Core/YAMLCodec.swift` and `Sources/ClashYuerHelperCore/Network/SystemConfigurationNetworkAdapter.swift` are exempted. Split cohesive responsibilities cleanly rather than growing monoliths.
-4. **Shared test fixtures & high-SNR tests only** (enforced by static test lint):
+3. **Strict `AppState` boundary & zero pass-through wrappers** (enforced by static test lint):
+   - Keep `AppState` as a lean coordinator (`AppState*.swift <= 3` files, `<= 2,200` combined lines, `<= 25` instance stored properties, and zero `extension AppState` outside `AppState*.swift`).
+   - Never add pass-through forwarding properties/methods on `AppState`; UI and tests must access domain sub-controllers and stateless services directly (`state.telemetry`, `state.proxySession`, `state.coreUpgrader`, `ConfigPreviewReader`, `OverridesDraftModel`).
+   - Never introduce `nonisolated(unsafe)` inside `Sources/ClashYuerKit`; use actor isolation or `Synchronization.Mutex` over `Sendable` handles (`NetworkReachabilityMonitor`).
+4. **Hard file-size, extension-split & repository volume budgets** (enforced by static test lint):
+   - Every `.swift` file in `Sources/` and `Tests/` MUST stay `<= 1,000` formatted lines (`python3 Scripts/format_swift.py`); only `Sources/ClashYuerKit/Core/YAMLCodec.swift` and `Sources/ClashYuerHelperCore/Network/SystemConfigurationNetworkAdapter.swift` are exempted.
+   - Never dodge per-file ceilings by spawning `+Extension.swift` files: `Sources/` must stay `<= 3` `*+*.swift` files and `<= 72` total `.swift` files.
+   - Global codebase watermarks: `Sources/` total Swift lines `<= 37,500` and `Tests/` total Swift lines `<= 5,500`. Remove duplicate/dead code before adding volume.
+5. **Shared test fixtures & high-SNR tests only** (enforced by static test lint):
    - All mock HTTP/HTTPS/Mihomo servers and fake `mihomo` CLI scripts MUST live in `Tests/ClashYuerTests/Support/TestServers.swift`. Never duplicate `BaseHTTPRequestHandler` or `NWListener(` in other test files.
    - Never add fragile pixel-sampling, `CALayer` opacity-timing, or zombie-API tests; test real domain invariants, security boundaries, and deterministic ARC deallocation (`weak == nil`).
 

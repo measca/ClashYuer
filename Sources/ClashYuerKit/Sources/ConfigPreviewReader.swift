@@ -1,11 +1,71 @@
 import AppKit
 import ClashYuerHelperProtocol
 import Foundation
+import Synchronization
 
-extension AppState {
-    // MARK: - Provider & Bounded Preview Readers
+struct SubscriptionPreviewContext: Equatable, Sendable {
+    var replacementYAML: String? = nil
+    var replacementData: Data? = nil
+    var ageIdentityKey: String? = nil
+    var enabledOverrideIDs: [UUID]? = nil
+    var inlineOverrideYAML: String? = nil
+    var overrideLibrary: [UUID: String]? = nil
+    var globalOverrideIDs: [UUID]? = nil
+    var settings: AppSettings? = nil
+}
 
-    nonisolated private static func verifyExistingRegularFileInsideRuntime(
+/// Stateless configuration compile preview and sandboxed provider file reader with a bounded,
+/// `MemoryReclamation`-managed stopped-state provider path cache.
+enum ConfigPreviewReader {
+    static let maxCachedProviderPaths = 256
+
+    private struct StoppedProviderCache {
+        var registeredReclamation = false
+        var key: String?
+        var paths: [String: URL] = [:]
+    }
+
+    private static let cache = Mutex(StoppedProviderCache())
+
+    @MainActor
+    private static func ensureReclamationRegistered() {
+        let shouldRegister = cache.withLock { c -> Bool in
+            guard !c.registeredReclamation else { return false }
+            c.registeredReclamation = true
+            return true
+        }
+        guard shouldRegister else { return }
+        MemoryReclamation.shared.register(id: "ConfigPreviewReader") { trigger in
+            switch trigger {
+            case .windowClosed, .coreStopped, .shutdown:
+                Self.clearCachedProviderPaths()
+            case .popoverClosed:
+                break
+            }
+        }
+    }
+
+    static func clearCachedProviderPaths() {
+        cache.withLock {
+            $0.key = nil
+            $0.paths.removeAll(keepingCapacity: false)
+        }
+    }
+
+    static var cachedProviderPathsCountForTesting: Int {
+        cache.withLock { $0.paths.count }
+    }
+
+    @MainActor
+    static func seedCachedProviderPathsForTesting(key: String, paths: [String: URL]) {
+        ensureReclamationRegistered()
+        cache.withLock {
+            $0.key = key
+            $0.paths = paths
+        }
+    }
+
+    private static func verifyExistingRegularFileInsideRuntime(
         _ candidateURL: URL, runtimeDir: URL
     ) -> URL? {
         let runtimeRoot = runtimeDir.resolvingSymlinksInPath().path
@@ -18,50 +78,13 @@ extension AppState {
         return resolved
     }
 
-    nonisolated private static func resolveSandboxedProviderURL(_ rawPath: String, runtimeDir: URL) -> URL? {
+    private static func resolveSandboxedProviderURL(_ rawPath: String, runtimeDir: URL) -> URL? {
         guard let safeRel = MihomoDriver.sanitizedRelativeProviderPath(rawPath) else { return nil }
         return verifyExistingRegularFileInsideRuntime(
             runtimeDir.appendingPathComponent(safeRel), runtimeDir: runtimeDir)
     }
 
-    private func resolveProviderFileURLAsync(for provider: ProviderInfo) async -> URL? {
-        let sectionKey = provider.kind == .proxy ? "proxy-providers" : "rule-providers"
-        let lookupKey = "\(sectionKey)|\(provider.name)"
-        let runtimeDir = storage.runtimeDir
-        let runtimeConfigURL = storage.runtimeConfigURL
-
-        if let running = coreState.runningInfo {
-            guard let rawPath = running.providerPaths[lookupKey], !rawPath.isEmpty else { return nil }
-            return await Task.detached(priority: .userInitiated) {
-                Self.resolveSandboxedProviderURL(rawPath, runtimeDir: runtimeDir)
-            }.value
-        }
-
-        let attrs = try? FileManager.default.attributesOfItem(atPath: runtimeConfigURL.path)
-        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let cacheKey = "stopped-\(mtime)"
-        let targetURL: URL?
-        if cachedProviderPathsKey == cacheKey {
-            targetURL = cachedProviderPaths[lookupKey]
-        } else {
-            let parsed = await Task.detached(priority: .userInitiated) {
-                Self.parseProviderFilePaths(runtimeConfigURL: runtimeConfigURL, runtimeDir: runtimeDir)
-            }.value
-            cachedProviderPathsKey = cacheKey
-            cachedProviderPaths = parsed
-            targetURL = parsed[lookupKey]
-        }
-        guard let targetURL else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            Self.verifyExistingRegularFileInsideRuntime(targetURL, runtimeDir: runtimeDir)
-        }.value
-    }
-
-    func hasProviderFileAsync(for provider: ProviderInfo) async -> Bool {
-        await resolveProviderFileURLAsync(for: provider) != nil
-    }
-
-    nonisolated private static func parseProviderFilePaths(
+    private static func parseProviderFilePaths(
         runtimeConfigURL: URL, runtimeDir: URL
     ) -> [String: URL] {
         guard
@@ -74,6 +97,7 @@ extension AppState {
         for sectionKey in ["proxy-providers", "rule-providers"] {
             guard case .mapping(let providersMap) = parsed[sectionKey] else { continue }
             for (name, val) in providersMap {
+                guard map.count < maxCachedProviderPaths else { break }
                 guard case .mapping(let entry) = val,
                     case .scalar(.string(let rawPath)) = entry["path"],
                     let safeRel = MihomoDriver.sanitizedRelativeProviderPath(rawPath)
@@ -84,46 +108,103 @@ extension AppState {
         return map
     }
 
-    func readProviderContentAsync(
-        for provider: ProviderInfo, maxBytes: Int = 512 * 1024
+    private static func resolveProviderFileURL(
+        for provider: ProviderInfo,
+        storage: AppStorage,
+        runningInfo: RunningCoreInfo?
+    ) async -> URL? {
+        let sectionKey = provider.kind == .proxy ? "proxy-providers" : "rule-providers"
+        let lookupKey = "\(sectionKey)|\(provider.name)"
+        let runtimeDir = storage.runtimeDir
+        let runtimeConfigURL = storage.runtimeConfigURL
+
+        if let runningInfo {
+            guard let rawPath = runningInfo.providerPaths[lookupKey], !rawPath.isEmpty else { return nil }
+            return await Task.detached(priority: .userInitiated) {
+                Self.resolveSandboxedProviderURL(rawPath, runtimeDir: runtimeDir)
+            }.value
+        }
+
+        await MainActor.run { ensureReclamationRegistered() }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: runtimeConfigURL.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let cacheKey = "stopped-\(mtime)"
+        let targetURL: URL?
+        if let hit = cache.withLock({ $0.key == cacheKey ? .some($0.paths[lookupKey]) : nil }) {
+            targetURL = hit
+        } else {
+            let parsed = await Task.detached(priority: .userInitiated) {
+                Self.parseProviderFilePaths(runtimeConfigURL: runtimeConfigURL, runtimeDir: runtimeDir)
+            }.value
+            cache.withLock {
+                $0.key = cacheKey
+                $0.paths = parsed
+            }
+            targetURL = parsed[lookupKey]
+        }
+        guard let targetURL else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            Self.verifyExistingRegularFileInsideRuntime(targetURL, runtimeDir: runtimeDir)
+        }.value
+    }
+
+    static func hasProviderFile(
+        for provider: ProviderInfo,
+        storage: AppStorage,
+        runningInfo: RunningCoreInfo?
+    ) async -> Bool {
+        await resolveProviderFileURL(for: provider, storage: storage, runningInfo: runningInfo) != nil
+    }
+
+    static func readProviderContent(
+        for provider: ProviderInfo,
+        storage: AppStorage,
+        runningInfo: RunningCoreInfo?,
+        language: AppLanguage,
+        maxBytes: Int = 512 * 1024
     ) async -> (text: String, isMonospaced: Bool)? {
         let format = provider.format
         let en = language == .english
-        guard let resolvedURL = await resolveProviderFileURLAsync(for: provider) else { return nil }
+        guard
+            let resolvedURL = await resolveProviderFileURL(
+                for: provider, storage: storage, runningInfo: runningInfo)
+        else { return nil }
         return await Task.detached(priority: .userInitiated) {
             Self.loadBoundedProviderContent(url: resolvedURL, format: format, maxBytes: maxBytes, english: en)
         }.value
     }
 
-    func readSubscriptionPreviewAsync(
+    @MainActor
+    static func readSubscriptionPreview(
         id: UUID,
+        state: AppState,
         context: SubscriptionPreviewContext? = nil,
         maxBytes: Int = 512 * 1024
     ) async -> (rawText: String, compiledText: String) {
-        let en = language == .english
-        let fileURL = storage.subscriptionFileURL(id: id)
-        var effectiveSub = subscriptions.first { $0.id == id }
+        let en = state.language == .english
+        let fileURL = state.storage.subscriptionFileURL(id: id)
+        var effectiveSub = state.subscriptions.first { $0.id == id }
         if var sub = effectiveSub {
             if let enabledIDs = context?.enabledOverrideIDs { sub.enabledOverrideIDs = enabledIDs }
             if let inlineYAML = context?.inlineOverrideYAML { sub.inlineOverrideYAML = inlineYAML }
             if let ageKey = context?.ageIdentityKey {
-                sub.ageIdentityKey = Self.normalizedNonEmpty(ageKey)
+                sub.ageIdentityKey = AppState.normalizedNonEmpty(ageKey)
             }
             effectiveSub = sub
         }
-        let settingsSnap = context?.settings ?? settings
+        let settingsSnap = context?.settings ?? state.settings
         let directPayload: Data? = context?.replacementData ?? context?.replacementYAML.map { Data($0.utf8) }
-        let globalIDs = context?.globalOverrideIDs ?? resolvedGlobalOverrideIDs
+        let globalIDs = context?.globalOverrideIDs ?? state.resolvedGlobalOverrideIDs
         let preloadedLibrary = context?.overrideLibrary
-        let knownOverrideIDs = preloadedLibrary.map { Set($0.keys) } ?? Set(overrides.map(\.id))
+        let knownOverrideIDs = preloadedLibrary.map { Set($0.keys) } ?? Set(state.overrides.map(\.id))
         let orderedIDs: [UUID] =
             effectiveSub.map {
-                orderedEnabledOverrideIDs(for: $0, globalIDs: globalIDs, knownIDs: knownOverrideIDs)
+                state.orderedEnabledOverrideIDs(for: $0, globalIDs: globalIDs, knownIDs: knownOverrideIDs)
             } ?? []
         let effectiveSubSnap = effectiveSub
         let ageIdentityKey = effectiveSub?.ageIdentityKey
-        let driverRef = driver
-        let storageRef = storage
+        let driverRef = state.coreManager.driver
+        let storageRef = state.storage
 
         return await Task.detached(priority: .userInitiated) {
             guard let sub = effectiveSubSnap else {
@@ -197,7 +278,7 @@ extension AppState {
         }.value
     }
 
-    nonisolated static func truncateUTF8Preview(_ text: String, maxBytes: Int, english: Bool) -> String {
+    static func truncateUTF8Preview(_ text: String, maxBytes: Int, english: Bool) -> String {
         let totalBytes = text.utf8.count
         guard totalBytes > maxBytes else { return text }
         let decoded = UTF8Truncator.truncate(text, maxBytes: maxBytes)
@@ -210,7 +291,7 @@ extension AppState {
         return decoded + footer
     }
 
-    nonisolated static func loadBoundedProviderContent(
+    static func loadBoundedProviderContent(
         url: URL,
         format: String?,
         maxBytes: Int,
@@ -252,23 +333,32 @@ extension AppState {
         return (english ? "Binary · \(size)" : "二进制文件 · \(size)", false)
     }
 
+    @MainActor
     @discardableResult
-    func openSubscriptionFile(id: UUID, showErrorToast: Bool = true) -> String? {
-        let url = storage.subscriptionFileURL(id: id)
+    static func openSubscriptionFile(id: UUID, state: AppState, showErrorToast: Bool = true) -> String? {
+        let url = state.storage.subscriptionFileURL(id: id)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return reportError(
-                AppError.notFound(tr("未找到订阅源文件。", "Subscription source file not found.")),
+            return state.reportError(
+                AppError.notFound(state.tr("未找到订阅源文件。", "Subscription source file not found.")),
                 showToast: showErrorToast)
         }
         NSWorkspace.shared.open(url)
         return nil
     }
 
+    @MainActor
     @discardableResult
-    func openProviderFileAsync(_ provider: ProviderInfo, showErrorToast: Bool = true) async -> String? {
-        guard let url = await resolveProviderFileURLAsync(for: provider) else {
-            return reportError(
-                AppError.notFound(tr("未找到该集合的本地资源文件。", "Provider resource file not found.")),
+    static func openProviderFile(
+        _ provider: ProviderInfo,
+        state: AppState,
+        showErrorToast: Bool = true
+    ) async -> String? {
+        guard
+            let url = await resolveProviderFileURL(
+                for: provider, storage: state.storage, runningInfo: state.coreState.runningInfo)
+        else {
+            return state.reportError(
+                AppError.notFound(state.tr("未找到该集合的本地资源文件。", "Provider resource file not found.")),
                 showToast: showErrorToast)
         }
         let blockedExtensions: Set<String> = [

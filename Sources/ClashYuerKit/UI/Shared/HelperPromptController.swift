@@ -1,8 +1,108 @@
 import AppKit
-import Observation
 import SwiftUI
 
 // MARK: - Window-Scoped Host Accessor & Non-Blocking Helper Prompt
+
+enum HelperPrompt: Equatable, Sendable {
+    case needsApproval(featureName: String)
+    case unsignedBuild(featureName: String)
+    case error(title: String, message: String)
+
+    static func notReadyFailure(
+        status: HelperAuthorizationStatus,
+        featureName: String,
+        language: AppLanguage
+    ) -> (errorMessage: String, prompt: HelperPrompt)? {
+        func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
+        switch status {
+        case .enabled:
+            return nil
+        case .notInstalled:
+            return (
+                tr("后台特权服务尚未安装。", "Privileged Helper is not installed."),
+                .error(
+                    title: tr("特权服务未完成授权", "Authorization Incomplete"),
+                    message: tr(
+                        "未能完成后台特权服务安装，无法启用\(featureName)。",
+                        "Could not install the Privileged Helper to enable \(featureName)."))
+            )
+        case .needsApproval:
+            return (
+                tr(
+                    "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer 后再启用\(featureName)。",
+                    "Allow ClashYuer in System Settings → Login Items & Extensions to enable \(featureName)."),
+                .needsApproval(featureName: featureName)
+            )
+        case .notConfigured:
+            return (
+                tr("当前运行环境缺少内置特权助手组件。", "Privileged Helper binary is unavailable in this build."),
+                .unsignedBuild(featureName: featureName)
+            )
+        case .error(let detail):
+            return (
+                detail,
+                .error(title: tr("特权服务授权失败", "Helper Authorization Failed"), message: detail)
+            )
+        }
+    }
+
+    static func tunEnableFailed(
+        errText: String?,
+        restoredNormalProxy: Bool,
+        language: AppLanguage
+    ) -> HelperPrompt {
+        func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
+        let isConflict =
+            errText.map {
+                $0.localizedCaseInsensitiveContains("already present")
+                    || $0.localizedCaseInsensitiveContains("resourceOccupied")
+                    || $0.localizedCaseInsensitiveContains("tunnel interface")
+            } ?? false
+        let friendlyMsg: String
+        if isConflict {
+            friendlyMsg =
+                restoredNormalProxy
+                ? tr(
+                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。已自动恢复常规代理运行。",
+                    "Another proxy or VPN TUN interface is already active. Please disable it first. Restored normal proxy mode."
+                )
+                : tr(
+                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。",
+                    "Another proxy or VPN TUN interface is already active. Please disable it first.")
+        } else {
+            let base = errText ?? tr("未知错误", "Unknown error")
+            friendlyMsg =
+                restoredNormalProxy
+                ? tr("\(base)，已自动恢复常规代理运行。", "\(base). Restored normal proxy mode.")
+                : base
+        }
+        return .error(title: tr("无法启用 TUN", "Failed to Enable TUN"), message: friendlyMsg)
+    }
+}
+
+struct HelperInstallState: Equatable, Sendable {
+    var status: HelperAuthorizationStatus = .notConfigured
+    var hasLegacyLocal = false
+    var hasInstalledLocal = false
+    var isBusy = false
+    var isRecoveryBusy = false
+    var lastPrompt: HelperPrompt?
+    var testingReadyOverride: Bool?
+
+    mutating func applySnapshot(
+        _ snap: (status: HelperAuthorizationStatus, hasLegacyLocal: Bool, hasInstalledLocal: Bool)
+    ) {
+        status = snap.status
+        hasLegacyLocal = snap.hasLegacyLocal
+        hasInstalledLocal = snap.hasInstalledLocal
+    }
+
+    mutating func applyUpdatedStatus(_ updated: HelperAuthorizationStatus) {
+        status = updated
+        hasLegacyLocal = SystemServices.hasLegacyLocalHelperDaemonForSignedBuild()
+        hasInstalledLocal = SystemServices.hasInstalledLocalHelperFiles()
+    }
+}
 
 @MainActor
 struct HelperPromptPresentation: Identifiable {
@@ -14,6 +114,49 @@ struct HelperPromptPresentation: Identifiable {
     let secondaryTitle: String?
     weak var anchorWindow: NSWindow?
     let onPrimary: @MainActor () -> Void
+
+    static func make(
+        for prompt: HelperPrompt,
+        language: AppLanguage,
+        anchorWindow: NSWindow? = nil
+    ) -> HelperPromptPresentation {
+        func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
+        switch prompt {
+        case .needsApproval(let featureName):
+            return HelperPromptPresentation(
+                alertStyle: .informational,
+                title: tr("需要允许后台特权服务", "Background Service Approval Required"),
+                message: tr(
+                    "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer，完成后即可启用\(featureName)。",
+                    "Allow ClashYuer in System Settings → General → Login Items & Extensions to enable \(featureName)."
+                ),
+                primaryTitle: tr("打开系统设置", "Open System Settings"),
+                secondaryTitle: tr("取消", "Cancel"),
+                anchorWindow: anchorWindow,
+                onPrimary: { SystemServices.openLoginItemsSettings() })
+        case .unsignedBuild(let featureName):
+            return HelperPromptPresentation(
+                alertStyle: .informational,
+                title: tr("无法启用\(featureName)", "Cannot Enable \(featureName)"),
+                message: tr(
+                    "当前运行包缺少内置特权助手组件（ClashYuerHelper）。请运行完整打包后的 ClashYuer.app 以启用\(featureName)。",
+                    "The bundled Privileged Helper binary is missing from this application bundle. Please run the packaged ClashYuer.app to enable \(featureName)."
+                ),
+                primaryTitle: tr("好", "OK"),
+                secondaryTitle: nil,
+                anchorWindow: anchorWindow,
+                onPrimary: {})
+        case .error(let errTitle, let errMessage):
+            return HelperPromptPresentation(
+                alertStyle: .warning,
+                title: errTitle,
+                message: errMessage,
+                primaryTitle: tr("好", "OK"),
+                secondaryTitle: nil,
+                anchorWindow: anchorWindow,
+                onPrimary: {})
+        }
+    }
 }
 
 @MainActor
@@ -54,8 +197,8 @@ struct HostWindowReader: NSViewRepresentable {
     }
 }
 
-/// Observes `state.activeHelperPrompt` and presents either a window-attached native sheet or a standalone
-/// non-blocking native `NSAlert` decoupled from Popover/app deactivation.
+/// Presents either a window-attached native sheet or a standalone non-blocking native `NSAlert`
+/// decoupled from Popover/app deactivation when `AppState` emits `onHelperPrompt`.
 @MainActor
 final class HelperPromptController: NSObject, NSWindowDelegate {
     private let state: AppState
@@ -63,9 +206,8 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
     private var onPrimaryAction: (@MainActor () -> Void)?
     private var onDismiss: (@MainActor () -> Void)?
     private var escapeKeyMonitor: Any?
-    private var presentedHelperPromptID: UUID?
+    private var isPresentingPrompt = false
     private var active = false
-    private var observeGeneration: UInt64 = 0
 
     var panelWindow: NSWindow? {
         guard let win = activeAlert?.window, win.isVisible else { return nil }
@@ -82,14 +224,15 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
     func install() {
         guard !active else { return }
         active = true
-        observeGeneration &+= 1
-        observeHelperPrompt(generation: observeGeneration)
+        state.onHelperPrompt = { [weak self] prompt, anchorWindow in
+            self?.present(prompt, anchorWindow: anchorWindow)
+        }
     }
 
     func shutdown() {
         active = false
-        observeGeneration &+= 1
-        presentedHelperPromptID = nil
+        state.onHelperPrompt = nil
+        isPresentingPrompt = false
         closeSilently()
     }
 
@@ -104,30 +247,18 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
             y: min(max(rawY, visibleFrame.minY + margin), maxY))
     }
 
-    private func observeHelperPrompt(generation: UInt64) {
-        guard active, observeGeneration == generation else { return }
-        let prompt = withObservationTracking {
-            state.activeHelperPrompt
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.observeHelperPrompt(generation: generation)
-            }
-        }
-        guard let prompt else {
-            if activeAlert != nil { closeSilently() }
-            presentedHelperPromptID = nil
-            return
-        }
-        guard prompt.id != presentedHelperPromptID else { return }
-        presentedHelperPromptID = prompt.id
+    func present(_ rawPrompt: HelperPrompt, anchorWindow: NSWindow? = nil) {
+        guard active, !isPresentingPrompt else { return }
+        let prompt = HelperPromptPresentation.make(
+            for: rawPrompt, language: state.language, anchorWindow: anchorWindow)
+        isPresentingPrompt = true
 
         if let window = prompt.anchorWindow, window.isVisible {
             closeSilently()
             let alert = makeConfiguredAlert(for: prompt)
             alert.beginSheetModal(for: window) { [weak self] response in
                 Task { @MainActor [weak self] in
-                    self?.presentedHelperPromptID = nil
-                    self?.state.dismissActiveHelperPrompt()
+                    self?.isPresentingPrompt = false
                     if response == .alertFirstButtonReturn { prompt.onPrimary() }
                 }
             }
@@ -192,8 +323,7 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
         activeAlert = alert
         onPrimaryAction = prompt.onPrimary
         onDismiss = { [weak self] in
-            self?.presentedHelperPromptID = nil
-            self?.state.dismissActiveHelperPrompt()
+            self?.isPresentingPrompt = false
         }
 
         NSRunningApplication.current.activate(options: [])

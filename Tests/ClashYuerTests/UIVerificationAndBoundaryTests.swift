@@ -27,7 +27,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         let storage = makeTempStorage()
         let state = AppState(storage: storage)
-        XCTAssertEqual(state.tunSettings.routeExclude, TunSettings.defaultRouteExclude)
+        XCTAssertEqual(state.settings.tun.routeExclude, TunSettings.defaultRouteExclude)
         state.settings.general.language = .simplifiedChinese
         try await state.addLocalSubscription(name: "本地订阅 A", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
         state.data.subscriptions.append(
@@ -186,13 +186,13 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         await state.setSystemProxyEnabled(true)
         XCTAssertFalse(state.settings.systemProxy.enabled)
-        XCTAssertNotNil(state.lastHelperPrompt)
+        XCTAssertNotNil(state.helperState.lastPrompt)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        state.lastHelperPrompt = nil
+        state.helperState.lastPrompt = nil
         await state.setTunEnabled(true)
         XCTAssertFalse(state.settings.tunEnabled)
-        XCTAssertNotNil(state.lastHelperPrompt)
+        XCTAssertNotNil(state.helperState.lastPrompt)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
         let customPAC = """
@@ -243,8 +243,8 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             expectedSHA256: gzSHA)
         let release = CoreReleaseInfo(
             engineID: "mihomo", version: "v1.19.34-v1", repository: "MetaCubeX/mihomo", assets: [asset])
-        await state.installCoreRelease(release, asset: asset)
-        await state.installCoreRelease(release, asset: asset)
+        await state.coreUpgrader.installRelease(release, asset: asset)
+        await state.coreUpgrader.installRelease(release, asset: asset)
         XCTAssertEqual(state.data.installations.count, 1, "Identical binary must deduplicate by SHA-256")
         let v1Install = try XCTUnwrap(state.data.installations.first)
 
@@ -256,7 +256,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         // Broken v2 fails `-t`, keeps v1 running, rolls back selection
         try await state.installTestCoreBinary(url: badBin)
         let v2Install = try XCTUnwrap(state.data.installations.first { $0.version == "v1.19.35-bad" })
-        await state.selectInstallation(v2Install.id)
+        await state.coreUpgrader.selectInstallation(v2Install.id)
         XCTAssertEqual(state.coreState.runningInfo?.pid, pid1)
         XCTAssertEqual(state.data.selectedInstallationID, v1Install.id)
 
@@ -264,13 +264,13 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let port2 = try TestNet.freeLoopbackPort()
         state.settings.controller.port = port2
         state.settings.controller.secret = CYStorage.generateSecret()
-        state.traffic = .zero
+        state.telemetry.traffic = .zero
         await state.saveSettingsAndSyncCore()
         XCTAssertEqual(state.coreState.runningInfo?.endpoint.port, port2)
-        for _ in 0..<25 where state.traffic.downloadBytesPerSec == 0 {
+        for _ in 0..<25 where state.telemetry.traffic.downloadBytesPerSec == 0 {
             try await Task.sleep(for: .milliseconds(80))
         }
-        XCTAssertGreaterThan(state.traffic.downloadBytesPerSec, 0)
+        XCTAssertGreaterThan(state.telemetry.traffic.downloadBytesPerSec, 0)
         await state.shutdown()
 
         // Fresh bootstrap auto-starts persisted core + subscription
@@ -385,7 +385,8 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         let savedGlobalID = UUID()
         let savedSubRefID = UUID()
-        _ = try await state.stageOverridesDraft(
+        _ = try await OverridesDraftModel.stageCommit(
+            into: state,
             library: [
                 OverrideDraftItem(id: savedGlobalID, name: "SavedGlobal"),
                 OverrideDraftItem(id: savedSubRefID, name: "SavedSubRef"),
@@ -395,7 +396,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
                 savedSubRefID: "+rules:\n  - DOMAIN,saved-sub.example,DIRECT\n",
             ],
             globalIDs: [savedGlobalID])
-        state.pendingValidatedCompile = nil
+        state.coreOps.pendingValidatedCompile = nil
 
         try await state.addLocalSubscription(
             name: "LocalSub",
@@ -420,7 +421,8 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         draft.upsertOverride(
             id: savedGlobalID, name: "Edited", yaml: "+rules:\n  - DOMAIN,draft-only.example,DIRECT\n")
         XCTAssertTrue(draft.isDirty)
-        let previewBeforeSave = await state.readSubscriptionPreviewAsync(id: subID)
+        let previewBeforeSave = await ConfigPreviewReader.readSubscriptionPreview(
+            id: subID, state: state)
         XCTAssertTrue(previewBeforeSave.compiledText.contains("saved-global.example"))
         XCTAssertFalse(previewBeforeSave.compiledText.contains("draft-only.example"))
         draft.upsertOverride(id: savedGlobalID, name: "SavedGlobal", yaml: originalGlobalYAML)
@@ -432,10 +434,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             name: "BrokenGlobal",
             yaml: "invalid-trigger: true\n+rules:\n  - DOMAIN,broken.example,DIRECT\n")
         do {
-            _ = try await state.stageOverridesDraft(
-                library: draft.library,
-                editedYAMLByID: draft.editedYAMLByID,
-                globalIDs: draft.globalIDs)
+            _ = try await draft.stage(into: state)
             XCTFail("Expected coreValidationFailed before touching disk")
         } catch let err as AppError {
             guard case .coreValidationFailed = err else {
@@ -452,18 +451,15 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             yaml: "+rules:\n  - DOMAIN,committed-v2.example,DIRECT\n")
         var candidateSettings = state.settings
         candidateSettings.general.appearance = .dark
-        let staged = try await state.stageOverridesDraft(
-            library: draft.library,
-            editedYAMLByID: draft.editedYAMLByID,
-            globalIDs: draft.globalIDs,
-            candidateSettings: candidateSettings)
+        let staged = try await draft.stage(into: state, candidateSettings: candidateSettings)
         state.settings = candidateSettings
         let combinedErr = await state.saveSettingsAndSyncCore(
             forceCoreSync: staged.activeOverridesChanged, showErrorToast: false, showSavedToast: false)
-        state.pendingValidatedCompile = nil
+        state.coreOps.pendingValidatedCompile = nil
         XCTAssertNil(combinedErr)
         draft.markSaved(from: state)
-        let previewAfterSave = await state.readSubscriptionPreviewAsync(id: subID)
+        let previewAfterSave = await ConfigPreviewReader.readSubscriptionPreview(
+            id: subID, state: state)
         XCTAssertTrue(previewAfterSave.compiledText.contains("committed-v2.example"))
 
         // 4. Runtime failure after staging rolls back deleted/edited overrides and subscription refs
@@ -472,12 +468,9 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             id: savedGlobalID,
             name: "RuntimeFailGlobal",
             yaml: "runtime-fail-trigger: true\n+rules:\n  - DOMAIN,fail-runtime.example,DIRECT\n")
-        let runtimeStaged = try await state.stageOverridesDraft(
-            library: draft.library,
-            editedYAMLByID: draft.editedYAMLByID,
-            globalIDs: draft.globalIDs)
+        let runtimeStaged = try await draft.stage(into: state)
         let runtimeErr = await state.syncRunningCoreIfNeeded(showErrorToast: false)
-        state.pendingValidatedCompile = nil
+        state.coreOps.pendingValidatedCompile = nil
         XCTAssertNotNil(runtimeErr)
         await runtimeStaged.rollback()
         XCTAssertEqual(state.overrides.map(\.name), ["SavedGlobalV2", "SavedSubRef"])
@@ -490,8 +483,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             id: savedGlobalID,
             name: "KeepOnStop",
             yaml: "slow-reload-trigger: true\n+rules:\n  - DOMAIN,keep-stop.example,DIRECT\n")
-        let stopStaged = try await state.stageOverridesDraft(
-            library: draft.library, editedYAMLByID: draft.editedYAMLByID, globalIDs: draft.globalIDs)
+        let stopStaged = try await draft.stage(into: state)
         let syncWhileStopTask = Task { @MainActor in
             await state.syncRunningCoreIfNeeded(showErrorToast: false)
         }
@@ -606,10 +598,10 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         await state.startCore()
         XCTAssertFalse(state.isPopoverVisible)
 
-        for _ in 0..<30 where state.memory.inUseBytes == 0 {
+        for _ in 0..<30 where state.telemetry.memory.inUseBytes == 0 {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertEqual(state.memory.inUseBytes, 88_290_304)
+        XCTAssertEqual(state.telemetry.memory.inUseBytes, 88_290_304)
         for _ in 0..<20 where state.telemetry.isMemoryStreamActiveForTesting {
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -617,20 +609,20 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         state.isPopoverVisible = true
         for _ in 0..<25 {
-            XCTAssertGreaterThan(state.memory.inUseBytes, 0)
-            if state.memory.inUseBytes == 89_128_960 { break }
+            XCTAssertGreaterThan(state.telemetry.memory.inUseBytes, 0)
+            if state.telemetry.memory.inUseBytes == 89_128_960 { break }
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertEqual(state.memory.inUseBytes, 89_128_960)
+        XCTAssertEqual(state.telemetry.memory.inUseBytes, 89_128_960)
         state.isPopoverVisible = false
 
         state.settings.general.menuDisplay = .iconOnly
         let peakSample = TrafficSample(uploadBytesPerSec: 2_097_152, downloadBytesPerSec: 16_777_216)
-        state.ingestTrafficSample(peakSample)
+        state.telemetry.ingestTrafficSample(peakSample)
         state.telemetry.markTrafficStreamPausedForTesting(at: .now - .seconds(5))
         state.isPopoverVisible = true
-        XCTAssertEqual(state.traffic, .zero)
-        XCTAssertTrue(state.trafficHistory.isEmpty)
+        XCTAssertEqual(state.telemetry.traffic, .zero)
+        XCTAssertTrue(state.telemetry.trafficHistory.isEmpty)
         state.isPopoverVisible = false
 
         await state.setMode(.global)
@@ -638,10 +630,11 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         await state.setMode(.direct)
         XCTAssertEqual(state.activeMode, .global, "Failed mode patch must roll back activeMode")
 
-        state.patchNodeLatenciesBatch(["HK-01": nil])
-        await state.refreshProxyGroups()
+        state.proxySession.patchNodeLatenciesBatch(["HK-01": nil])
+        await state.proxySession.refresh()
         XCTAssertEqual(
-            state.proxyGroups.first { $0.name == "Proxy" }?.nodes.first { $0.name == "HK-01" }?.timedOut,
+            state.proxySession.groups.first { $0.name == "Proxy" }?.nodes.first { $0.name == "HK-01" }?
+                .timedOut,
             true)
 
         var markAliveReq = URLRequest(
@@ -649,14 +642,14 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         markAliveReq.httpMethod = "POST"
         markAliveReq.setValue("Bearer popover-stability-secret", forHTTPHeaderField: "Authorization")
         _ = try await URLSession.shared.data(for: markAliveReq)
-        await state.refreshProxyGroups()
+        await state.proxySession.refresh()
         let refreshedHK = try XCTUnwrap(
-            state.proxyGroups.first { $0.name == "Proxy" }?.nodes.first { $0.name == "HK-01" })
+            state.proxySession.groups.first { $0.name == "Proxy" }?.nodes.first { $0.name == "HK-01" })
         XCTAssertEqual(refreshedHK.delayMs, 48)
         XCTAssertFalse(refreshedHK.timedOut)
 
         await state.stopCore()
-        XCTAssertTrue(state.sessionTimedOutNodes.isEmpty)
+        XCTAssertFalse(state.proxySession.hasSessionTimedOutNodesForTesting)
     }
 
     // MARK: - 9. Popover, Toast & Window Transient Memory Release + Unauthorized WS 401
@@ -696,7 +689,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
                   - MATCH,Proxy
                 """)
         await state.startCore()
-        XCTAssertTrue(state.proxyGroups.isEmpty)
+        XCTAssertTrue(state.proxySession.groups.isEmpty)
 
         for _ in 0..<20 {
             if let f = statusBar.statusButtonWindowFrame, f.minY > 100 { break }
@@ -707,12 +700,12 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(statusBar.isPopoverShown)
-        XCTAssertFalse(state.proxyGroups.isEmpty)
+        XCTAssertFalse(state.proxySession.groups.isEmpty)
         let firstPopoverID = try XCTUnwrap(statusBar.activePopoverIdentifierForTesting)
 
         statusBar.closePopover()
         XCTAssertFalse(statusBar.isPopoverContentMountedForTesting)
-        XCTAssertTrue(state.proxyGroups.isEmpty)
+        XCTAssertTrue(state.proxySession.groups.isEmpty)
 
         for _ in 0..<4 {
             statusBar.togglePopover()
@@ -721,7 +714,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             }
             XCTAssertEqual(statusBar.activePopoverIdentifierForTesting, firstPopoverID)
             statusBar.closePopover()
-            XCTAssertTrue(state.proxyGroups.isEmpty)
+            XCTAssertTrue(state.proxySession.groups.isEmpty)
         }
 
         let badAuthSession = MihomoSession(
@@ -751,13 +744,13 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         }
         XCTAssertFalse(toastCtrl.hasRetainedPanelHierarchyForTesting)
 
-        state.cachedProviderPathsKey = "stopped-test"
-        state.cachedProviderPaths = ["rule-providers|demo": storage.rootURL]
+        ConfigPreviewReader.seedCachedProviderPathsForTesting(
+            key: "stopped-test", paths: ["rule-providers|demo": storage.rootURL])
         wm.show(.core)
         try await Task.sleep(for: .milliseconds(40))
         wm.activeController(for: .core)?.close()
         try await Task.sleep(for: .milliseconds(40))
-        XCTAssertTrue(state.cachedProviderPaths.isEmpty)
+        XCTAssertEqual(ConfigPreviewReader.cachedProviderPathsCountForTesting, 0)
 
         await state.shutdown()
     }

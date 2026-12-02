@@ -33,6 +33,62 @@ struct FetchedSubscription: Sendable {
 enum SourceFetcher {
     static let maxArmoredWireBytes = 22 * 1024 * 1024
 
+    static func decodeValidatedLocalPayload(
+        _ data: Data,
+        ageIdentityKey: String?,
+        retainParsedMapping: Bool
+    ) throws -> (yaml: String, parsedMapping: YAMLMapping?) {
+        let isEncrypted = AgeDecryptor.isEncrypted(data)
+        let maxWire = isEncrypted ? maxArmoredWireBytes : YAMLCodec.maxBytes
+        guard data.count <= maxWire else {
+            throw AppError.invalidInput(
+                isEncrypted
+                    ? "Encrypted subscription file exceeds 22 MB limit."
+                    : "Subscription file exceeds 16 MB limit.")
+        }
+        let decrypted = try AgeDecryptor.decryptIfNeeded(data, identityKey: ageIdentityKey)
+        if retainParsedMapping {
+            return (decrypted, try YAMLCodec.parseMapping(decrypted))
+        }
+        try YAMLCodec.validateMapping(decrypted)
+        return (decrypted, nil)
+    }
+
+    static func writeValidatedLocalPayload(
+        _ data: Data,
+        ageIdentityKey: String?,
+        to storage: AppStorage,
+        id: UUID
+    ) async throws {
+        let isEncrypted = AgeDecryptor.isEncrypted(data)
+        let maxWire = isEncrypted ? maxArmoredWireBytes : YAMLCodec.maxBytes
+        guard data.count <= maxWire else {
+            throw AppError.invalidInput(
+                isEncrypted
+                    ? "Encrypted subscription file exceeds 22 MB limit."
+                    : "Subscription file exceeds 16 MB limit.")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try storage.ensureDirectories()
+            if !isEncrypted {
+                guard let plain = String(data: data, encoding: .utf8) else {
+                    throw AppError.decryption("Subscription payload is not valid UTF-8.")
+                }
+                try YAMLCodec.validateMapping(plain)
+                try storage.writeSubscriptionBody(plain, id: id)
+            } else {
+                let destURL = storage.subscriptionFileURL(id: id)
+                try AgeDecryptor.decryptToFileIfNeeded(data, identityKey: ageIdentityKey, to: destURL)
+                do {
+                    try YAMLCodec.validateMapping(try storage.readSubscriptionBody(id: id))
+                } catch {
+                    storage.deleteSubscriptionBody(id: id)
+                    throw error
+                }
+            }
+        }.value
+    }
+
     /// Builds a Mihomo/Clash.Meta-compatible default `User-Agent` so unified subscription panels
     /// (V2Board, Xboard, SSPanel, Sub-Store, Subconverter) recognize VLESS/Hysteria2/TUIC/AnyTLS support
     /// instead of misclassifying `"ClashYuer"` as legacy non-Meta Clash (`HTTP 422`).

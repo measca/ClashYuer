@@ -223,7 +223,7 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
     private func observeLanguageChanges(generation: UInt64) {
         guard observingLanguage, languageObserveGeneration == generation, let state else { return }
         let lang = withObservationTracking {
-            state.generalSettings.language
+            state.settings.general.language
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observeLanguageChanges(generation: generation)

@@ -350,24 +350,38 @@ final class ClashYuerCoreTests: XCTestCase {
         state.subscriptions.append(Subscription(name: "Sub-1", kind: .local))
         XCTAssertFalse(langFlag.fired)
 
-        for _ in 0..<40 { state.ingestTrafficSample(.zero) }
+        let coreStateFlag = Flag()
+        _ = withObservationTracking {
+            state.coreState
+        } onChange: {
+            coreStateFlag.fired = true
+        }
+        state.proxySession.groups = [ProxyGroup(name: "Proxy", type: "Selector", nodes: [])]
+        state.coreUpgrader.latestRelease = CoreReleaseInfo(
+            engineID: "mihomo", version: "v1.20.0", repository: "MetaCubeX/mihomo", assets: [])
+        XCTAssertFalse(
+            coreStateFlag.fired,
+            "ProxySessionStore and CoreUpgradeController mutations must stay isolated from AppState observers"
+        )
+
+        for _ in 0..<40 { state.telemetry.ingestTrafficSample(.zero) }
         let idleTraffic = Flag()
         _ = withObservationTracking {
-            state.traffic
+            state.telemetry.traffic
         } onChange: {
             idleTraffic.fired = true
         }
-        state.ingestTrafficSample(.zero)
+        state.telemetry.ingestTrafficSample(.zero)
         XCTAssertFalse(idleTraffic.fired)
 
-        state.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024, limitBytes: nil))
+        state.telemetry.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024, limitBytes: nil))
         let idleMem = Flag()
         _ = withObservationTracking {
-            state.memory
+            state.telemetry.memory
         } onChange: {
             idleMem.fired = true
         }
-        state.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024 + 4096, limitBytes: nil))
+        state.telemetry.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024 + 4096, limitBytes: nil))
         XCTAssertFalse(idleMem.fired)
 
         // 2. LogRingBuffer partial-fill reset safety & TelemetryStore log throttling / clear generation
@@ -392,11 +406,12 @@ final class ClashYuerCoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertTrue(telemetry.logs.isEmpty)
 
-        // 3. Bounded provider read & live unsaved draft readSubscriptionPreviewAsync
+        // 3. Bounded provider read & live unsaved draft ConfigPreviewReader
         let binURL = storage.runtimeDir.appendingPathComponent("sample.bin")
         try Data([0x89, 0x50, 0x4E, 0x47, 0x00]).write(to: binURL)
         XCTAssertEqual(
-            AppState.loadBoundedProviderContent(url: binURL, format: nil, maxBytes: 1024, english: true)?
+            ConfigPreviewReader.loadBoundedProviderContent(
+                url: binURL, format: nil, maxBytes: 1024, english: true)?
                 .isMonospaced,
             false)
 
@@ -408,8 +423,9 @@ final class ClashYuerCoreTests: XCTestCase {
         let draftGlobalID = UUID()
         var draftSettings = state.settings
         draftSettings.controller.secret = "draft-secret-999"
-        let livePreview = await state.readSubscriptionPreviewAsync(
+        let livePreview = await ConfigPreviewReader.readSubscriptionPreview(
             id: subID,
+            state: state,
             context: SubscriptionPreviewContext(
                 inlineOverrideYAML: "+rules:\n  - DOMAIN,inline.example,DIRECT\n",
                 overrideLibrary: [draftGlobalID: "dns:\n  enable: true\n"],
@@ -442,7 +458,7 @@ final class ClashYuerCoreTests: XCTestCase {
 
         // 5. FloatingToastController Notch-safe target frame & reportError toast isolation
         state.reportError(AppError.coreProcessFailed("Settings local error"), showToast: false)
-        XCTAssertNil(state.statusToast)
+        XCTAssertNil(state.activeToast)
         let screenRect = NSRect(x: 0, y: 0, width: 1512, height: 982)
         let fullScreenFrame = FloatingToastController.targetPanelFrame(
             panelSize: NSSize(width: 260, height: 72),
@@ -470,9 +486,37 @@ final class ClashYuerCoreTests: XCTestCase {
         editor.cancelOperation(nil)
         XCTAssertEqual(escCount, 1)
 
-        // 7. Scheduler parks when zero auto-update subscriptions exist
+        // 7. Scheduler parks on zero auto-update subs, enforces 5m -> 15m -> 60m backoff, & resets on success
         state.startSubscriptionScheduler()
-        XCTAssertNil(state.scheduleTask)
+        XCTAssertFalse(state.subscriptionScheduler.isScheduledForTesting)
+        let sched = SubscriptionScheduler()
+        let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let dueSub = Subscription(
+            name: "Auto", kind: .remote, url: URL(string: "https://example.invalid/s"),
+            autoUpdateEnabled: true, autoUpdateIntervalMinutes: 1,
+            updatedAt: baseNow.addingTimeInterval(-600))
+        XCTAssertNil(sched.nextDueDate(for: Subscription(name: "Manual", kind: .local)))
+        sched.recordFailure(id: dueSub.id, now: baseNow)
+        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(5 * 60))
+        sched.recordFailure(id: dueSub.id, now: baseNow)
+        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(15 * 60))
+        sched.recordFailure(id: dueSub.id, now: baseNow)
+        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(60 * 60))
+        sched.recordSuccess(id: dueSub.id)
+        XCTAssertEqual(sched.nextDueDate(for: dueSub), dueSub.updatedAt.addingTimeInterval(60))
+
+        // 8. ConfigPreviewReader rejects path-traversal provider paths & handles missing subscription IDs
+        try "rule-providers:\n  escape:\n    path: ../../etc/passwd\n".write(
+            to: storage.runtimeConfigURL, atomically: true, encoding: .utf8)
+        let traversalProvider = ProviderInfo(
+            name: "escape", kind: .rule, vehicleType: "File", format: "yaml", count: 1, updatedAt: nil)
+        let hasEscaped = await ConfigPreviewReader.hasProviderFile(
+            for: traversalProvider, storage: storage, runningInfo: nil)
+        XCTAssertFalse(hasEscaped)
+        let missingSubPreview = await ConfigPreviewReader.readSubscriptionPreview(id: UUID(), state: state)
+        XCTAssertTrue(
+            missingSubPreview.compiledText.contains("not found")
+                || missingSubPreview.compiledText.contains("未找到"))
     }
 
     // MARK: - 10. Standalone Native NSAlert & Zero Toast Flash on TUN Conflict
@@ -488,10 +532,7 @@ final class ClashYuerCoreTests: XCTestCase {
         state.settings.general.language = .simplifiedChinese
         state.settings.controller.port = try TestNet.freeLoopbackPort()
         state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
-        state.helperReadyOverrideForTesting = true
-        state.helperPromptPresenter = { [weak state] presentation in
-            state?.activeHelperPrompt = presentation
-        }
+        state.helperState.testingReadyOverride = true
 
         let promptCtrl = HelperPromptController(state: state)
         promptCtrl.install()
@@ -505,10 +546,10 @@ final class ClashYuerCoreTests: XCTestCase {
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         state.dismissToast()
-        let toastIDBeforeTun = state.statusToastID
+        let toastIDBeforeTun = state.activeToast?.id
 
         await state.setTunEnabled(true)
-        XCTAssertEqual(state.statusToastID, toastIDBeforeTun)
+        XCTAssertEqual(state.activeToast?.id, toastIDBeforeTun)
         XCTAssertFalse(state.settings.tunEnabled)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
@@ -518,7 +559,6 @@ final class ClashYuerCoreTests: XCTestCase {
         let alert = try XCTUnwrap(promptCtrl.presentedAlertForTesting)
         alert.buttons.first?.performClick(nil)
         XCTAssertNil(promptCtrl.panelWindow)
-        XCTAssertNil(state.activeHelperPrompt)
     }
 
     // MARK: - 11. Subscription Refresh Zero-Flicker Invariants
@@ -560,7 +600,7 @@ final class ClashYuerCoreTests: XCTestCase {
         state.isPopoverVisible = true
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
-        await state.selectProxy(group: "Proxy", proxy: "JP-02")
+        await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
 
         try? FileManager.default.removeItem(at: validateLogURL)
         server.setRoute(
@@ -591,17 +631,17 @@ final class ClashYuerCoreTests: XCTestCase {
             func observeRestartStability() {
                 guard active else { return }
                 if state.isCoreVisuallyActive {
-                    if state.memory.inUseBytes == 0 { sawZeroMemoryDuringRestart = true }
-                    if state.trafficHistory.isEmpty { sawEmptyWaveformDuringRestart = true }
+                    if state.telemetry.memory.inUseBytes == 0 { sawZeroMemoryDuringRestart = true }
+                    if state.telemetry.trafficHistory.isEmpty { sawEmptyWaveformDuringRestart = true }
                 }
-                if let sel = state.proxyGroups.first(where: { $0.name == "Proxy" })?.selected {
+                if let sel = state.proxySession.groups.first(where: { $0.name == "Proxy" })?.selected {
                     observedProxySelections.append(sel)
                 }
                 withObservationTracking {
                     _ = state.coreState
-                    _ = state.memory
-                    _ = state.trafficHistory
-                    _ = state.proxyGroups
+                    _ = state.telemetry.memory
+                    _ = state.telemetry.trafficHistory
+                    _ = state.proxySession.groups
                 } onChange: { [weak self] in
                     Task { @MainActor [weak self] in self?.observeRestartStability() }
                 }
@@ -619,8 +659,8 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: validateLogURL.path))
 
-        state.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
-        state.trafficHistory = [TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096)]
+        state.telemetry.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
+        state.telemetry.setTrafficHistory([TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096)])
         probe.observeRestartStability()
 
         let yamlV2 = """
@@ -645,6 +685,6 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(probe.sawZeroMemoryDuringRestart)
         XCTAssertFalse(probe.sawEmptyWaveformDuringRestart)
         XCTAssertFalse(probe.observedProxySelections.contains("HK-01"))
-        XCTAssertEqual(state.proxyGroups.first { $0.name == "Proxy" }?.selected, "JP-02")
+        XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
     }
 }

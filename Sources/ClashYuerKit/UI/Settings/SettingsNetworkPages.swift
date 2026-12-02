@@ -520,7 +520,7 @@ struct NetworkRecoverySheet: View {
     @State private var errorMessage: String?
 
     private var helperStatusText: String {
-        switch state.helperAuthStatus {
+        switch state.helperState.status {
         case .enabled: state.tr("已授权", "Authorized")
         case .needsApproval: state.tr("需在系统设置批准", "Needs Approval")
         case .notInstalled: state.tr("未安装", "Not Installed")
@@ -547,7 +547,7 @@ struct NetworkRecoverySheet: View {
                     Section(state.tr("当前状态", "Current State")) {
                         LabeledContent(state.tr("系统代理", "System Proxy")) {
                             Text(
-                                state.systemProxySettings.enabled
+                                state.settings.systemProxy.enabled
                                     ? (state.coreState.isRunning
                                         ? state.tr("已开启", "Enabled")
                                         : state.tr("已预设（内核未运行）", "Preset (Core Stopped)"))
@@ -559,7 +559,7 @@ struct NetworkRecoverySheet: View {
                             Text(
                                 (state.coreState.runningInfo?.tunEnabled ?? false)
                                     ? state.tr("已开启", "Enabled")
-                                    : (state.tunEnabledPreference
+                                    : (state.settings.tunEnabled
                                         ? state.tr("已预设（内核未运行）", "Preset (Core Stopped)")
                                         : state.tr("已关闭", "Disabled"))
                             )
@@ -568,7 +568,7 @@ struct NetworkRecoverySheet: View {
                         LabeledContent(state.tr("助手状态", "Helper Status")) {
                             Text(helperStatusText)
                                 .foregroundStyle(
-                                    state.helperAuthStatus == .enabled ? Color.green : Color.secondary
+                                    state.helperState.status == .enabled ? Color.green : Color.secondary
                                 )
                                 .lineLimit(1)
                         }
@@ -610,7 +610,7 @@ struct NetworkRecoverySheet: View {
                     Text(state.tr("立即恢复网络", "Restore Network"))
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(restoring || state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy)
+                .disabled(restoring || state.isCoreLifecycleBusy || state.helperState.isRecoveryBusy)
             }
         }
         .frame(width: 480, height: 350)

@@ -45,11 +45,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             _ = NSApp.setActivationPolicy(.accessory)
         }
         contentView.update(
-            style: state.generalSettings.menuDisplay,
+            style: state.settings.general.menuDisplay,
             coreState: state.coreState,
-            systemProxyEnabled: state.systemProxySettings.enabled,
-            tunEnabledFallback: state.tunEnabledPreference,
-            traffic: state.traffic)
+            systemProxyEnabled: state.settings.systemProxy.enabled,
+            tunEnabledFallback: state.settings.tunEnabled,
+            traffic: state.telemetry.traffic)
         contentView.onLeftClick = { [weak self] in self?.togglePopover() }
         contentView.onRightClick = { [weak self] in self?.showContextMenu() }
         let item = NSStatusBar.system.statusItem(withLength: contentView.intrinsicContentSize.width)
@@ -63,7 +63,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         statusItem = item
         active = true
-        state.releaseIdlePopoverDataWhenHidden = true
+        state.proxySession.releaseWhenHidden = true
         MemoryReclamation.shared.register(id: "StatusItemContentView") { trigger in
             switch trigger {
             case .coreStopped: StatusItemContentView.trimTransientCaches()
@@ -74,7 +74,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         chromeObserveGeneration &+= 1
         state.telemetry.onTrafficChanged = { [weak self] sample in
             guard let self, self.active else { return }
-            if self.state.generalSettings.menuDisplay != .iconOnly {
+            if self.state.settings.general.menuDisplay != .iconOnly {
                 self.contentView.updateTraffic(sample)
             }
         }
@@ -83,7 +83,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     func shutdown() {
         active = false
-        state.releaseIdlePopoverDataWhenHidden = false
+        state.proxySession.releaseWhenHidden = false
         chromeObserveGeneration &+= 1
         state.telemetry.onTrafficChanged = nil
         contentView.onLeftClick = nil
@@ -92,7 +92,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         MemoryReclamation.shared.unregister(id: "StatusItemContentView")
         StatusItemContentView.purgeCaches()
         closePopover()
-        state.releasePopoverTransientData()
+        state.proxySession.releaseTransientData()
         popoverShell.destroy()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
@@ -120,8 +120,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         state.isPopoverVisible = false
         statusItem?.button?.highlight(false)
         popoverShell.unmountContent()
-        if wasVisible || !state.proxyGroups.isEmpty {
-            state.releasePopoverTransientData()
+        if wasVisible || !state.proxySession.groups.isEmpty {
+            state.proxySession.releaseTransientData()
             MemoryReclamation.shared.notify(.popoverClosed)
         }
     }
@@ -242,10 +242,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private func observeChromeState(generation: UInt64) {
         guard active, chromeObserveGeneration == generation else { return }
         let observed = withObservationTracking {
-            let general = state.generalSettings
+            let s = state.settings
+            let general = s.general
             return (
                 general.menuDisplay, general.language, general.appearance, state.coreState,
-                state.systemProxySettings.enabled, state.activeMode, state.tunEnabledPreference,
+                s.systemProxy.enabled, state.activeMode, s.tunEnabled,
                 state.selectedInstallation != nil
             )
         } onChange: { [weak self] in
@@ -253,7 +254,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         contentView.update(
             style: observed.0, coreState: observed.3, systemProxyEnabled: observed.4,
-            tunEnabledFallback: observed.6, traffic: observed.0 == .iconOnly ? .zero : state.traffic)
+            tunEnabledFallback: observed.6,
+            traffic: observed.0 == .iconOnly ? .zero : state.telemetry.traffic)
 
         let tip = statusBarTooltip(
             language: observed.1, coreState: observed.3, hasCoreInstallation: observed.7,
@@ -319,14 +321,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard let button = statusItem?.button, menuBarAnchorView != nil, !popoverShell.isShown else { return }
         if !AppState.isRunningUnderXCTest { NSApp.activate(ignoringOtherApps: true) }
 
-        if state.coreState.isRunning && state.proxyGroups.isEmpty {
+        if state.coreState.isRunning && state.proxySession.groups.isEmpty {
             openGeneration &+= 1
             let gen = openGeneration
             button.highlight(true)
             openPopoverTask = Task { @MainActor [weak self] in
                 guard let self, self.active, self.openGeneration == gen else { return }
                 let refreshTask = Task { @MainActor [weak self] in
-                    await self?.state.refreshProxyGroups(keepWhenHidden: true)
+                    await self?.state.proxySession.refresh(keepWhenHidden: true)
                 }
                 let finishedBeforeDeadline = await withTaskGroup(of: Bool.self) { group in
                     group.addTask {
@@ -343,14 +345,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 }
                 guard self.active, self.openGeneration == gen, !Task.isCancelled else {
                     refreshTask.cancel()
-                    if self.state.releaseIdlePopoverDataWhenHidden && !self.state.isPopoverVisible {
-                        self.state.releasePopoverTransientData()
+                    if self.state.proxySession.releaseWhenHidden && !self.state.isPopoverVisible {
+                        self.state.proxySession.releaseTransientData()
                     }
                     return
                 }
                 self.openPopoverTask = nil
                 self.presentPopoverWindowNow(
-                    alreadyRefreshedGroups: finishedBeforeDeadline || self.state.isRefreshingProxyGroups)
+                    alreadyRefreshedGroups: finishedBeforeDeadline || self.state.proxySession.isRefreshing)
             }
             return
         }
@@ -397,8 +399,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             preferredEdge: anchor.isFlipped ? .maxY : .minY)
         button.highlight(true)
         installDismissMonitors()
-        if !alreadyRefreshedGroups && !state.isTestingAllGroups && state.testingProxies.isEmpty {
-            Task { await state.refreshProxyGroups() }
+        let session = state.proxySession
+        if !alreadyRefreshedGroups && !session.isTestingAllGroups && session.testingProxies.isEmpty {
+            Task { await state.proxySession.refresh() }
         }
     }
 
@@ -420,7 +423,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.appearance = resolvedAppearance
         let running = state.coreState.isRunning
-        let busy = state.isCoreLifecycleBusy || state.isNetworkRecoveryBusy
+        let busy = state.isCoreLifecycleBusy || state.helperState.isRecoveryBusy
 
         for (key, zh, enStr, symbol, sel) in [
             ("window.routing", "分流", "Routing", "arrow.triangle.branch", #selector(menuOpenRouting)),
@@ -444,7 +447,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 symbol: "gearshape", action: #selector(menuOpenSettings)))
         menu.addItem(.separator())
 
-        let listeners = state.coreState.runningInfo?.listeners ?? state.proxySettings.listeners
+        let listeners = state.coreState.runningInfo?.listeners ?? state.settings.proxy.listeners
         let hasProxyPort = !AppSettings.terminalProxyCommand(for: listeners).isEmpty
         let copyEnv = makeItem(
             state.t(
@@ -453,7 +456,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             symbol: "terminal", enabled: hasProxyPort)
         if hasProxyPort {
             let allowLAN =
-                state.coreState.runningInfo?.observedConfig.allowLAN ?? state.proxySettings.allowLAN
+                state.coreState.runningInfo?.observedConfig.allowLAN ?? state.settings.proxy.allowLAN
             let hostSubmenu = NSMenu()
             hostSubmenu.autoenablesItems = false
             hostSubmenu.appearance = resolvedAppearance
@@ -502,7 +505,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let hasCore = state.selectedInstallation != nil
         let (restartTitle, restartSymbol): (String, String) =
             if !hasCore {
-                state.isDownloadingCore
+                state.coreUpgrader.isDownloading
                     ? (state.tr("正在下载内核…", "Downloading Core…"), "arrow.down.circle")
                     : (state.tr("未安装内核", "No Core Installed"), "exclamationmark.circle")
             } else if running {

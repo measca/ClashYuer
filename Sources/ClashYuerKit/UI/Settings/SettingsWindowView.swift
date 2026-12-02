@@ -41,13 +41,14 @@ struct SettingsWindowView: View {
     }
 
     private var savedFormSnapshot: SavedFormSettingsSnapshot {
-        SavedFormSettingsSnapshot(
-            general: state.generalSettings,
-            proxy: state.proxySettings,
-            tun: state.tunSettings,
-            systemProxy: state.systemProxySettings,
-            geo: state.geoSettings,
-            controller: state.controllerSettings)
+        let s = state.settings
+        return SavedFormSettingsSnapshot(
+            general: s.general,
+            proxy: s.proxy,
+            tun: s.tun,
+            systemProxy: s.systemProxy,
+            geo: s.geo,
+            controller: s.controller)
     }
 
     private var dirtyTabs: Set<SettingsTab> {
@@ -79,7 +80,7 @@ struct SettingsWindowView: View {
     private var effectivePreviewSettings: AppSettings {
         guard didLoadDraft else { return state.settings }
         var syncedSysProxy = draft.systemProxy
-        syncedSysProxy.enabled = state.systemProxySettings.enabled
+        syncedSysProxy.enabled = state.settings.systemProxy.enabled
         return AppSettings(
             general: draft.general, proxy: draft.proxy, controller: draft.controller,
             tun: draft.tun, systemProxy: syncedSysProxy, geo: draft.geo,
@@ -549,10 +550,10 @@ struct SettingsWindowView: View {
             if loginItemChanged {
                 do {
                     try SystemServices.setLoginItemEnabled(previous.general.launchAtLogin)
-                    state.generalSettings.launchAtLogin = previous.general.launchAtLogin
+                    state.settings.general.launchAtLogin = previous.general.launchAtLogin
                 } catch {
                     let actualEnabled = SystemServices.isLoginItemEnabled()
-                    state.generalSettings.launchAtLogin = actualEnabled
+                    state.settings.general.launchAtLogin = actualEnabled
                     draft.general.launchAtLogin = actualEnabled
                 }
                 state.saveData()
@@ -563,13 +564,11 @@ struct SettingsWindowView: View {
             }
         }
 
-        var stagedOverrides: AppState.StagedOverridesCommit?
+        var stagedOverrides: OverridesDraftModel.StagedCommit?
         if overridesChanged {
             do {
-                stagedOverrides = try await state.stageOverridesDraft(
-                    library: overridesDraft.library,
-                    editedYAMLByID: overridesDraft.editedYAMLByID,
-                    globalIDs: overridesDraft.globalIDs,
+                stagedOverrides = try await overridesDraft.stage(
+                    into: state,
                     candidateSettings: settingsChanged ? candidate : nil)
             } catch {
                 await rollbackSideEffects()
@@ -591,7 +590,7 @@ struct SettingsWindowView: View {
         } else {
             syncErr = nil
         }
-        state.pendingValidatedCompile = nil
+        state.coreOps.pendingValidatedCompile = nil
 
         if let err = syncErr, !err.isEmpty, err != CoreOperationCoordinator.abortedSyncError {
             await stagedOverrides?.rollback()

@@ -134,6 +134,160 @@ final class OverridesDraftModel {
             && (library != savedLibrary || globalIDs != savedGlobalIDs || !editedYAMLByID.isEmpty)
         if isDirty != nextDirty { isDirty = nextDirty }
     }
+
+    struct StagedCommit {
+        let activeOverridesChanged: Bool
+        let rollback: @MainActor () async -> Void
+    }
+
+    func stage(into state: AppState, candidateSettings: AppSettings? = nil) async throws -> StagedCommit {
+        try await Self.stageCommit(
+            into: state,
+            library: library,
+            editedYAMLByID: editedYAMLByID,
+            globalIDs: globalIDs,
+            candidateSettings: candidateSettings)
+    }
+
+    static func stageCommit(
+        into state: AppState,
+        library: [OverrideDraftItem],
+        editedYAMLByID: [UUID: String],
+        globalIDs: [UUID],
+        candidateSettings: AppSettings? = nil
+    ) async throws -> StagedCommit {
+        var seenLib: Set<UUID> = []
+        let cleanLibrary: [OverrideDraftItem] = library.compactMap { entry in
+            guard seenLib.insert(entry.id).inserted else { return nil }
+            let trimmed = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return OverrideDraftItem(id: entry.id, name: trimmed.isEmpty ? "Override" : trimmed)
+        }
+        let validIDs = Set(cleanLibrary.map(\.id))
+        let relevantEdits = editedYAMLByID.filter { validIDs.contains($0.key) }
+
+        var seenGlobal: Set<UUID> = []
+        let cleanGlobalIDs = globalIDs.filter { validIDs.contains($0) && seenGlobal.insert($0).inserted }
+
+        let oldActiveIDs = state.selectedSubscription.map { state.orderedEnabledOverrideIDs(for: $0) } ?? []
+        let newActiveIDs =
+            state.selectedSubscription.map {
+                state.orderedEnabledOverrideIDs(for: $0, globalIDs: cleanGlobalIDs, knownIDs: validIDs)
+            } ?? []
+        let activeOverridesChanged =
+            (oldActiveIDs != newActiveIDs) || newActiveIDs.contains(where: { relevantEdits[$0] != nil })
+
+        let storageRef = state.storage
+        let candidateSub =
+            (activeOverridesChanged && state.selectedInstallation != nil) ? state.selectedSubscription : nil
+        let candidateSubID = candidateSub?.id
+        let candidateInlineYAML = candidateSub?.inlineOverrideYAML ?? ""
+
+        let loadedCandidate: (subYAML: String, overrideYAMLs: [String])? =
+            try await Task.detached(priority: .userInitiated) {
+                for (_, yaml) in relevantEdits
+                where !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    _ = try YAMLCodec.parseOptionalMapping(yaml)
+                }
+                guard let subID = candidateSubID,
+                    let subYAML = try? storageRef.readSubscriptionBody(id: subID)
+                else { return nil }
+                var yamls = newActiveIDs.map { id in
+                    relevantEdits[id] ?? storageRef.readOverrideBody(id: id)
+                }
+                if !candidateInlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    yamls.append(candidateInlineYAML)
+                }
+                return (subYAML, yamls)
+            }.value
+
+        if let loadedCandidate, let install = state.selectedInstallation, let sub = candidateSub {
+            var effectiveSettings = candidateSettings ?? state.settings
+            if effectiveSettings.systemProxy.enabled && !effectiveSettings.proxy.listeners.hasProxyListener {
+                effectiveSettings.systemProxy.enabled = false
+            }
+            try await state.prevalidateAndCacheCandidate(
+                installation: install,
+                subscriptionID: sub.id,
+                subscriptionYAML: loadedCandidate.subYAML,
+                overrideYAMLs: loadedCandidate.overrideYAMLs,
+                settings: effectiveSettings)
+        }
+
+        guard !state.isShuttingDown else {
+            state.coreOps.pendingValidatedCompile = nil
+            throw AppError.cancelled
+        }
+
+        let previousOverrides = state.overrides
+        let previousGlobals = state.globalOverrideIDs
+        let oldIDs = Set(previousOverrides.map(\.id))
+        let removedIDs = oldIDs.subtracting(validIDs)
+        let newlyCreatedIDs = validIDs.subtracting(oldIDs)
+        let backupTargetIDs = Set(relevantEdits.keys).intersection(oldIDs).union(removedIDs)
+        let orderedWrites: [(UUID, String)] = cleanLibrary.compactMap { entry in
+            relevantEdits[entry.id].map { (entry.id, $0) }
+        }
+
+        let backupYAMLs: [UUID: String]
+        do {
+            backupYAMLs = try await storageRef.commitOverrideBodiesAsync(
+                orderedWrites: orderedWrites,
+                backupTargetIDs: backupTargetIDs,
+                newlyCreatedIDs: newlyCreatedIDs,
+                removedIDs: removedIDs)
+        } catch {
+            state.coreOps.pendingValidatedCompile = nil
+            throw error
+        }
+
+        if state.isShuttingDown {
+            state.coreOps.pendingValidatedCompile = nil
+            await storageRef.rollbackOverrideBodiesAsync(
+                backups: backupYAMLs, newlyCreatedIDs: newlyCreatedIDs)
+            throw AppError.cancelled
+        }
+
+        let existingByID = Dictionary(uniqueKeysWithValues: previousOverrides.map { ($0.id, $0) })
+        let now = Date()
+        let nextOverrides: [OverrideItem] = cleanLibrary.map { entry in
+            if var existing = existingByID[entry.id] {
+                if existing.name != entry.name || relevantEdits[entry.id] != nil {
+                    existing.updatedAt = now
+                }
+                existing.name = entry.name
+                return existing
+            }
+            return OverrideItem(id: entry.id, name: entry.name, updatedAt: now)
+        }
+
+        var previousSubRefs: [UUID: [UUID]] = [:]
+        if !removedIDs.isEmpty {
+            for i in state.subscriptions.indices
+            where state.subscriptions[i].enabledOverrideIDs.contains(where: { removedIDs.contains($0) }) {
+                previousSubRefs[state.subscriptions[i].id] = state.subscriptions[i].enabledOverrideIDs
+                state.subscriptions[i].enabledOverrideIDs.removeAll { removedIDs.contains($0) }
+            }
+        }
+
+        state.applyNormalizedOverrides(nextOverrides, explicitGlobalIDs: cleanGlobalIDs)
+        state.saveData()
+
+        return StagedCommit(
+            activeOverridesChanged: activeOverridesChanged,
+            rollback: { [weak state] in
+                guard let state, !state.isShuttingDown else { return }
+                state.coreOps.pendingValidatedCompile = nil
+                state.applyNormalizedOverrides(previousOverrides, explicitGlobalIDs: previousGlobals)
+                for (subID, prevRefs) in previousSubRefs {
+                    if let idx = state.subscriptions.firstIndex(where: { $0.id == subID }) {
+                        state.subscriptions[idx].enabledOverrideIDs = prevRefs
+                    }
+                }
+                await storageRef.rollbackOverrideBodiesAsync(
+                    backups: backupYAMLs, newlyCreatedIDs: newlyCreatedIDs)
+                state.saveData()
+            })
+    }
 }
 
 /// Isolates PAC script keystrokes from `SettingsWindowView` root state.

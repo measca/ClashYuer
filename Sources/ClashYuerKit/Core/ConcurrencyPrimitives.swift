@@ -256,3 +256,220 @@ enum UTF8Truncator {
         return String(text[..<end])
     }
 }
+
+// MARK: - Core Lifecycle Serialization & Coalescing Coordinator
+
+struct ValidatedCompileCache {
+    let installationID: UUID
+    let subscriptionID: UUID
+    let subscriptionYAMLSHA256: String
+    let overrideYAMLs: [String]
+    let settings: AppSettings
+    let ipv6Available: Bool?
+    let compiled: CompiledCoreConfig
+}
+
+/// Serializes core lifecycle transitions, coalesces concurrent sync/restart requests with real error propagation,
+/// and guarantees `stopRequested` can never leak stuck at `true` on timeout or cancellation.
+@MainActor
+final class CoreOperationCoordinator {
+    static let abortedSyncError = AppError.cancelled.localizedDescription
+
+    struct PendingSync {
+        var skipIfUnchanged: Bool
+        var stopCurrentOnFailure: Bool
+        var allowHotReload: Bool
+        var closeConnectionsOnHotReload: Bool
+        var silent: Bool
+        var showErrorToast: Bool
+        var completionWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
+    }
+
+    private(set) var isLocked = false
+    private var activeStopRequestCount = 0
+    var stopRequested: Bool { activeStopRequestCount > 0 }
+    var isTunToggleInFlight = false
+    var isSystemProxyInFlight = false
+    private(set) var isShuttingDown = false
+    var lastStateSequence: UInt64 = 0
+    var modePatchGeneration: UInt64 = 0
+    var pendingValidatedCompile: ValidatedCompileCache?
+    var lastSyncedSettings: AppSettings = .init()
+    private var busyDepth = 0
+    private var activeBatchWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
+    var activeRunnerTask: Task<Void, Never>?
+    private var pendingSync: PendingSync?
+    private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    func clearValidatedCompileIfMatching(subscriptionID: UUID? = nil) {
+        if let subscriptionID {
+            if pendingValidatedCompile?.subscriptionID == subscriptionID { pendingValidatedCompile = nil }
+        } else {
+            pendingValidatedCompile = nil
+        }
+    }
+
+    func tryAcquire() -> Bool {
+        guard !isLocked, !isShuttingDown else { return false }
+        isLocked = true
+        return true
+    }
+
+    func pushStopRequest() {
+        activeStopRequestCount += 1
+        activeRunnerTask?.cancel()
+        failAndDrainPendingSync(with: Self.abortedSyncError)
+    }
+
+    func popStopRequest() {
+        activeStopRequestCount = max(0, activeStopRequestCount - 1)
+    }
+
+    func abortForShutdown() {
+        isShuttingDown = true
+        activeStopRequestCount += 1
+        pendingValidatedCompile = nil
+        activeRunnerTask?.cancel()
+        completeActiveBatch(with: Self.abortedSyncError)
+        failAndDrainPendingSync(with: Self.abortedSyncError)
+        resumeIdleWaiters()
+    }
+
+    func registerInitialBatchWaiter(id: UUID, continuation: CheckedContinuation<String?, Never>) {
+        activeBatchWaiters[id] = continuation
+    }
+
+    func replaceActiveBatchWaiters(_ waiters: [UUID: CheckedContinuation<String?, Never>]) {
+        activeBatchWaiters = waiters
+    }
+
+    func completeActiveBatch(with result: String?) {
+        guard !activeBatchWaiters.isEmpty else { return }
+        let waiters = Array(activeBatchWaiters.values)
+        activeBatchWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: result) }
+    }
+
+    func cancelActiveBatchWaiter(_ id: UUID) {
+        guard let cont = activeBatchWaiters.removeValue(forKey: id) else { return }
+        cont.resume(returning: Self.abortedSyncError)
+        if activeBatchWaiters.isEmpty && pendingSync == nil {
+            activeRunnerTask?.cancel()
+        }
+    }
+
+    private func failAndDrainPendingSync(with result: String?) {
+        guard let pending = pendingSync else { return }
+        pendingSync = nil
+        for waiter in pending.completionWaiters.values {
+            waiter.resume(returning: result)
+        }
+    }
+
+    private func resumeIdleWaiters() {
+        let waiters = Array(idleWaiters.values)
+        idleWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func enqueueAndAwaitSync(
+        skipIfUnchanged: Bool,
+        stopCurrentOnFailure: Bool,
+        allowHotReload: Bool = false,
+        closeConnectionsOnHotReload: Bool = false,
+        silent: Bool,
+        showErrorToast: Bool
+    ) async -> String? {
+        guard !isShuttingDown, !stopRequested, !Task.isCancelled else { return Self.abortedSyncError }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard self.isLocked, !self.isShuttingDown, !self.stopRequested, !Task.isCancelled else {
+                    continuation.resume(returning: Self.abortedSyncError)
+                    return
+                }
+                if var existing = self.pendingSync {
+                    existing.skipIfUnchanged = existing.skipIfUnchanged && skipIfUnchanged
+                    existing.stopCurrentOnFailure = existing.stopCurrentOnFailure || stopCurrentOnFailure
+                    existing.allowHotReload = existing.allowHotReload && allowHotReload
+                    existing.closeConnectionsOnHotReload =
+                        existing.closeConnectionsOnHotReload || closeConnectionsOnHotReload
+                    if !silent {
+                        existing.silent = false
+                        existing.showErrorToast = existing.showErrorToast || showErrorToast
+                    }
+                    existing.completionWaiters[waiterID] = continuation
+                    self.pendingSync = existing
+                } else {
+                    var fresh = PendingSync(
+                        skipIfUnchanged: skipIfUnchanged,
+                        stopCurrentOnFailure: stopCurrentOnFailure,
+                        allowHotReload: allowHotReload,
+                        closeConnectionsOnHotReload: closeConnectionsOnHotReload,
+                        silent: silent,
+                        showErrorToast: showErrorToast)
+                    fresh.completionWaiters[waiterID] = continuation
+                    self.pendingSync = fresh
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if let cont = self?.pendingSync?.completionWaiters.removeValue(forKey: waiterID) {
+                    cont.resume(returning: Self.abortedSyncError)
+                }
+            }
+        }
+    }
+
+    func popPendingSync() -> PendingSync? {
+        guard !stopRequested, !isShuttingDown, let pending = pendingSync else {
+            failAndDrainPendingSync(with: Self.abortedSyncError)
+            return nil
+        }
+        pendingSync = nil
+        return pending
+    }
+
+    func release() {
+        isLocked = false
+        activeRunnerTask = nil
+        completeActiveBatch(with: Self.abortedSyncError)
+        failAndDrainPendingSync(with: Self.abortedSyncError)
+        resumeIdleWaiters()
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        idleWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    func waitUntilIdle(timeout: Duration = .seconds(4)) async {
+        guard isLocked else { return }
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.cancelWaiter(waiterID)
+        }
+        defer { timeoutTask.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if self.isLocked && !Task.isCancelled && !self.isShuttingDown {
+                    self.idleWaiters[waiterID] = continuation
+                } else {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(waiterID) }
+        }
+    }
+
+    func enterBusy() -> Bool {
+        busyDepth += 1
+        return true
+    }
+
+    func leaveBusy() -> Bool {
+        busyDepth = max(0, busyDepth - 1)
+        return busyDepth > 0
+    }
+}

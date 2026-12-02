@@ -408,7 +408,7 @@ private struct HeroSpectrumOverlay: View {
 
     var body: some View {
         AuroraSpectrumCanvas(
-            history: state.trafficHistory, isRunning: isRunning, emerald: emerald, accent: accent)
+            history: state.telemetry.trafficHistory, isRunning: isRunning, emerald: emerald, accent: accent)
     }
 }
 
@@ -421,23 +421,25 @@ private struct HeroTelemetryMetricsStrip: View {
 
     var body: some View {
         let accent = AppTheme.accent(for: colorScheme)
-        let hasLiveMemory = running && state.memory.inUseBytes > 0
+        let hasLiveMemory = running && state.telemetry.memory.inUseBytes > 0
 
         HStack(alignment: .bottom, spacing: 6) {
             rateColumn(
                 title: state.tr("下载", "Download"),
                 dot: running ? emeraldColor : Color.secondary.opacity(0.42),
-                value: running ? L10n.formatRate(state.traffic.downloadBytesPerSec) : "—")
+                value: running ? L10n.formatRate(state.telemetry.traffic.downloadBytesPerSec) : "—")
             rateColumn(
                 title: state.tr("上传", "Upload"),
                 dot: running ? accent : Color.secondary.opacity(0.42),
-                value: running ? L10n.formatRate(state.traffic.uploadBytesPerSec) : "—")
+                value: running ? L10n.formatRate(state.telemetry.traffic.uploadBytesPerSec) : "—")
             VStack(alignment: .trailing, spacing: 1.5) {
                 Text(state.tr("内核内存", "Core Memory"))
                     .font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
-                Text(hasLiveMemory ? L10n.formatBytes(Int64(clamping: state.memory.inUseBytes)) : "—")
-                    .font(.system(size: 13, weight: .bold)).monospacedDigit()
-                    .foregroundStyle(hasLiveMemory ? .primary : .secondary).lineLimit(1)
+                Text(
+                    hasLiveMemory ? L10n.formatBytes(Int64(clamping: state.telemetry.memory.inUseBytes)) : "—"
+                )
+                .font(.system(size: 13, weight: .bold)).monospacedDigit()
+                .foregroundStyle(hasLiveMemory ? .primary : .secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }

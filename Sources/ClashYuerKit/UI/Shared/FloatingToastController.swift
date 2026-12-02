@@ -146,10 +146,10 @@ final class FloatingToastController: NSObject {
         guard active, observeGeneration == generation else { return }
         let observed = withObservationTracking {
             ObservedToastState(
-                id: state.statusToastID,
-                message: state.statusToast,
-                style: state.statusToastStyle,
-                appearance: state.generalSettings.appearance
+                id: state.activeToast?.id ?? UUID(),
+                message: state.activeToast?.message,
+                style: state.activeToast?.style ?? .success,
+                appearance: state.settings.general.appearance
             )
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

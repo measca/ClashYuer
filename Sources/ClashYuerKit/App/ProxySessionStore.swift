@@ -1,117 +1,72 @@
 import Foundation
+import Observation
 
-extension AppState {
-    // MARK: - Live Runtime Actions & Hot Patching
+/// Owns Popover proxy-group session state, optimistic node selection, selection replay, and the
+/// bounded-concurrency latency testing pool (`@Observable` updates stay isolated to `NodesPanelView`).
+@Observable
+@MainActor
+final class ProxySessionStore {
+    var groups: [ProxyGroup] = []
+    private(set) var testingProxies: Set<String> = []
+    private(set) var isTestingAllGroups = false
+    private(set) var isRefreshing = false
 
-    func setMode(_ mode: CoreMode) async {
-        let previousPreference = modePreference
-        let previousRunning = coreState.runningInfo
-        let previousEffectiveMode = previousRunning?.observedConfig.mode ?? previousPreference
-        modePatchGeneration &+= 1
-        let patchGen = modePatchGeneration
+    @ObservationIgnored private weak var state: AppState?
+    @ObservationIgnored var releaseWhenHidden = false
+    @ObservationIgnored private(set) var replayingSubscriptionID: UUID?
+    @ObservationIgnored private var latencyGeneration: UInt64 = 0
+    @ObservationIgnored private var sessionTimedOutNodes: Set<String> = []
+    @ObservationIgnored private var testingProxyCounts: [String: Int] = [:]
+    @ObservationIgnored private var activeLatencyTasks: [UUID: Task<Void, Never>] = [:]
 
-        modePreference = mode
-        if let info = previousRunning, info.observedConfig.mode != mode {
-            coreState = .running(info.with(observedConfig: info.observedConfig.with(mode: mode)))
-        }
+    var hasSessionTimedOutNodesForTesting: Bool { !sessionTimedOutNodes.isEmpty }
 
-        guard let runningAtStart = coreState.runningInfo else {
-            lastSyncedCoreSettings.mode = mode
-            saveData()
-            return
-        }
-        guard let session = await coreManager.session() else {
-            if modePatchGeneration == patchGen {
-                modePreference = previousPreference
-                if let prev = previousRunning, coreState.runningInfo?.pid == prev.pid {
-                    coreState = .running(prev)
-                }
-            }
-            return
-        }
-        do {
-            try await session.setMode(mode)
-            if previousEffectiveMode != mode && generalSettings.autoCloseConnections {
-                try? await session.closeAllConnections()
-            }
-            guard modePatchGeneration == patchGen else { return }
-            if let latestInfo = await coreManager.currentState().runningInfo,
-                latestInfo.pid == runningAtStart.pid
-            {
-                let patchedObserved = latestInfo.observedConfig.with(mode: mode)
-                if let synced = await coreManager.updateActiveCompiledSHA(observedConfig: patchedObserved),
-                    synced.info.pid == runningAtStart.pid,
-                    modePatchGeneration == patchGen
-                {
-                    lastCoreStateSequence = max(lastCoreStateSequence, synced.sequence)
-                    coreState = .running(synced.info)
-                }
-            }
-            lastSyncedCoreSettings.mode = mode
-            saveData()
-        } catch {
-            if modePatchGeneration == patchGen {
-                modePreference = previousPreference
-                if let prev = previousRunning, coreState.runningInfo?.pid == prev.pid {
-                    coreState = .running(prev)
-                }
-            }
-            reportError(error)
+    func bind(to state: AppState) {
+        self.state = state
+    }
+
+    func markReplaying(subscriptionID: UUID?) {
+        replayingSubscriptionID = subscriptionID
+    }
+
+    func clearReplayingIfMatching(_ subscriptionID: UUID) {
+        if replayingSubscriptionID == subscriptionID {
+            replayingSubscriptionID = nil
         }
     }
 
-    func syncHotPatchedRunningConfig(session: MihomoSession) async {
-        guard let info = coreState.runningInfo else { return }
-        let observed = (try? await session.config()) ?? info.observedConfig
-        if let updated = await coreManager.updateActiveCompiledSHA(observedConfig: observed),
-            updated.info.pid == info.pid
-        {
-            lastCoreStateSequence = max(lastCoreStateSequence, updated.sequence)
-            coreState = .running(updated.info)
-        }
+    func resetSessionTimeouts() {
+        sessionTimedOutNodes.removeAll()
     }
 
-    @discardableResult
-    func updateLogLevel(_ level: LogLevel, showErrorToast: Bool = true) async -> String? {
-        let previousLevel = proxySettings.logLevel
-        proxySettings.logLevel = level
-        if let session = await coreManager.session() {
-            do {
-                try await session.setLogLevel(level)
-                await syncHotPatchedRunningConfig(session: session)
-                lastSyncedCoreSettings.proxy.logLevel = level
-                saveData()
-                syncLogStream(forceRestart: true)
-            } catch {
-                proxySettings.logLevel = previousLevel
-                return reportError(error, showToast: showErrorToast)
-            }
-        } else {
-            lastSyncedCoreSettings.proxy.logLevel = level
-            saveData()
-        }
-        return nil
+    func releaseTransientData() {
+        cancelActiveTasks()
+        if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
+        GroupIconCache.shared.purgeMemoryCache()
     }
+
+    // MARK: - Selection & Replay
 
     func triggerSelectProxy(group: String, proxy: String) {
         let optimisticSnapshot: (previous: String?, applied: Bool, knownUnchanged: Bool) = {
-            guard let idx = proxyGroups.firstIndex(where: { $0.name == group }) else {
+            guard let idx = groups.firstIndex(where: { $0.name == group }) else {
                 return (nil, false, false)
             }
-            let prev = proxyGroups[idx].selected
+            let prev = groups[idx].selected
             guard prev != proxy else { return (prev, false, true) }
-            proxyGroups[idx].selected = proxy
+            groups[idx].selected = proxy
             return (prev, true, false)
         }()
         Task { @MainActor [weak self] in
-            await self?.performSelectProxy(group: group, proxy: proxy, optimisticSnapshot: optimisticSnapshot)
+            await self?.performSelectProxy(
+                group: group, proxy: proxy, optimisticSnapshot: optimisticSnapshot)
         }
     }
 
     func selectProxy(group: String, proxy: String) async {
         let currentSelected =
-            proxyGroups.first(where: { $0.name == group })?.selected
-            ?? selectedSubscription?.selectedNodes[group]
+            groups.first(where: { $0.name == group })?.selected
+            ?? state?.selectedSubscription?.selectedNodes[group]
         await performSelectProxy(
             group: group, proxy: proxy,
             optimisticSnapshot: (previous: nil, applied: false, knownUnchanged: currentSelected == proxy))
@@ -124,58 +79,61 @@ extension AppState {
     ) async {
         func rollbackOptimisticSelectionIfNeeded() {
             guard optimisticSnapshot.applied,
-                let idx = proxyGroups.firstIndex(where: { $0.name == group }),
-                proxyGroups[idx].selected == proxy
+                let idx = groups.firstIndex(where: { $0.name == group }),
+                groups[idx].selected == proxy
             else { return }
-            proxyGroups[idx].selected = optimisticSnapshot.previous
+            groups[idx].selected = optimisticSnapshot.previous
         }
 
-        let targetSubID = coreState.runningInfo?.subscriptionID ?? selectedSubscriptionID
-        guard let session = await coreManager.session() else {
+        guard let state else {
+            rollbackOptimisticSelectionIfNeeded()
+            return
+        }
+        let targetSubID = state.coreState.runningInfo?.subscriptionID ?? state.selectedSubscriptionID
+        guard let session = await state.coreManager.session() else {
             rollbackOptimisticSelectionIfNeeded()
             return
         }
         do {
             try await session.selectProxy(group: group, proxy: proxy)
-            if !optimisticSnapshot.knownUnchanged && generalSettings.autoCloseConnections {
-                let targetGroup = generalSettings.autoCloseGroupConnectionsOnly ? group : nil
+            if !optimisticSnapshot.knownUnchanged && state.settings.general.autoCloseConnections {
+                let targetGroup = state.settings.general.autoCloseGroupConnectionsOnly ? group : nil
                 try? await session.closeConnections(inGroup: targetGroup)
             }
             if let subID = targetSubID,
-                let idx = subscriptions.firstIndex(where: { $0.id == subID }),
-                subscriptions[idx].selectedNodes[group] != proxy
+                let idx = state.subscriptions.firstIndex(where: { $0.id == subID }),
+                state.subscriptions[idx].selectedNodes[group] != proxy
             {
-                subscriptions[idx].selectedNodes[group] = proxy
-                saveData()
+                state.subscriptions[idx].selectedNodes[group] = proxy
+                state.saveData()
             }
-            await refreshProxyGroups()
+            await refresh()
         } catch {
             rollbackOptimisticSelectionIfNeeded()
-            reportError(error)
+            state.reportError(error)
         }
     }
 
-    private func publishOrDropProxyGroups(_ groups: [ProxyGroup], keepWhenHidden: Bool = false) {
-        if releaseIdlePopoverDataWhenHidden && !isPopoverVisible && !keepWhenHidden {
-            if !proxyGroups.isEmpty { proxyGroups.removeAll(keepingCapacity: false) }
+    private func publishOrDropGroups(_ nextGroups: [ProxyGroup], keepWhenHidden: Bool = false) {
+        let isPopoverVisible = state?.isPopoverVisible ?? false
+        if releaseWhenHidden && !isPopoverVisible && !keepWhenHidden {
+            if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
         } else {
-            proxyGroups = groups
+            groups = nextGroups
         }
     }
 
-    func loadAndReplayProxyGroups(for subscriptionID: UUID) async {
-        defer {
-            if replayingSubscriptionID == subscriptionID { replayingSubscriptionID = nil }
-        }
-        guard let session = await coreManager.session() else {
-            proxyGroups = []
+    func loadAndReplay(for subscriptionID: UUID) async {
+        defer { clearReplayingIfMatching(subscriptionID) }
+        guard let state, let session = await state.coreManager.session() else {
+            groups = []
             return
         }
-        isRefreshingProxyGroups = true
-        defer { isRefreshingProxyGroups = false }
+        isRefreshing = true
+        defer { isRefreshing = false }
         do {
             var fetchedGroups = try await session.proxyGroups()
-            if let sub = subscriptions.first(where: { $0.id == subscriptionID }) {
+            if let sub = state.subscriptions.first(where: { $0.id == subscriptionID }) {
                 let pendingSelections: [(group: String, proxy: String)] = fetchedGroups.compactMap { group in
                     guard group.isSelectable else { return nil }
                     if let desired = sub.selectedNodes[group.name] {
@@ -208,33 +166,30 @@ extension AppState {
             }
             let merged = mergeSessionLatencyState(into: fetchedGroups)
             syncLiveSelectedNodes(from: merged, subscriptionID: subscriptionID)
-            publishOrDropProxyGroups(merged)
+            publishOrDropGroups(merged)
         } catch {
-            appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
+            state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
         }
     }
 
-    func refreshProxyGroups(
-        syncSelectionRecord: Bool = true,
-        keepWhenHidden: Bool = false
-    ) async {
-        guard let session = await coreManager.session() else {
-            proxyGroups = []
+    func refresh(syncSelectionRecord: Bool = true, keepWhenHidden: Bool = false) async {
+        guard let state, let session = await state.coreManager.session() else {
+            groups = []
             return
         }
-        isRefreshingProxyGroups = true
-        defer { isRefreshingProxyGroups = false }
+        isRefreshing = true
+        defer { isRefreshing = false }
         do {
             let merged = mergeSessionLatencyState(into: try await session.proxyGroups())
             if syncSelectionRecord,
-                let runningSubID = coreState.runningInfo?.subscriptionID,
+                let runningSubID = state.coreState.runningInfo?.subscriptionID,
                 replayingSubscriptionID != runningSubID
             {
                 syncLiveSelectedNodes(from: merged, subscriptionID: runningSubID)
             }
-            publishOrDropProxyGroups(merged, keepWhenHidden: keepWhenHidden)
+            publishOrDropGroups(merged, keepWhenHidden: keepWhenHidden)
         } catch {
-            appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
+            state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
         }
     }
 
@@ -253,23 +208,26 @@ extension AppState {
                     sessionTimedOutNodes.contains(node.name)
                 else { return node }
                 groupChanged = true
-                return ProxyNode(name: node.name, type: node.type, alive: false, delayMs: nil, timedOut: true)
+                return ProxyNode(
+                    name: node.name, type: node.type, alive: false, delayMs: nil, timedOut: true)
             }
             return groupChanged ? copy : group
         }
     }
 
-    private func syncLiveSelectedNodes(from groups: [ProxyGroup], subscriptionID: UUID) {
-        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
-        var updatedMap = subscriptions[idx].selectedNodes
+    private func syncLiveSelectedNodes(from liveGroups: [ProxyGroup], subscriptionID: UUID) {
+        guard let state, let idx = state.subscriptions.firstIndex(where: { $0.id == subscriptionID }) else {
+            return
+        }
+        var updatedMap = state.subscriptions[idx].selectedNodes
         var changed = false
-        if !groups.isEmpty {
-            let validSelectableNames = Set(groups.lazy.filter(\.isSelectable).map(\.name))
+        if !liveGroups.isEmpty {
+            let validSelectableNames = Set(liveGroups.lazy.filter(\.isSelectable).map(\.name))
             let beforeCount = updatedMap.count
             updatedMap = updatedMap.filter { validSelectableNames.contains($0.key) }
             if updatedMap.count != beforeCount { changed = true }
         }
-        for group in groups where group.isSelectable {
+        for group in liveGroups where group.isSelectable {
             guard let liveSelected = group.selected, !liveSelected.isEmpty else { continue }
             if liveSelected == "COMPATIBLE", updatedMap[group.name] != nil { continue }
             if let existing = updatedMap[group.name],
@@ -286,21 +244,23 @@ extension AppState {
             }
         }
         if changed {
-            subscriptions[idx].selectedNodes = updatedMap
-            saveData()
+            state.subscriptions[idx].selectedNodes = updatedMap
+            state.saveData()
         }
     }
 
-    // MARK: - Latency Testing
+    // MARK: - Latency Testing Pool
 
-    var effectiveLatencyConcurrency: Int {
-        let configured = generalSettings.latencyConcurrency
+    private var effectiveLatencyConcurrency: Int {
+        let configured =
+            state?.settings.general.latencyConcurrency ?? GeneralSettings.defaultLatencyConcurrency
         return GeneralSettings.latencyConcurrencyRange.contains(configured)
             ? configured : GeneralSettings.defaultLatencyConcurrency
     }
 
-    func effectiveLatencyTestURL(groupURL: String? = nil) -> String {
-        let configured = generalSettings.latencyTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func effectiveLatencyTestURL(groupURL: String? = nil) -> String {
+        let raw = state?.settings.general.latencyTestURL ?? GeneralSettings.defaultLatencyTestURL
+        let configured = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedConfigured =
             GeneralSettings.isValidLatencyTestURL(configured)
             ? configured : GeneralSettings.defaultLatencyTestURL
@@ -309,10 +269,9 @@ extension AppState {
         return GeneralSettings.isValidLatencyTestURL(trimmedGroup) ? trimmedGroup : normalizedConfigured
     }
 
-    func effectiveLatencyTimeoutMs(groupTimeout: Int? = nil) -> Int {
-        let configured =
-            (500...30000).contains(generalSettings.latencyTimeoutMs)
-            ? generalSettings.latencyTimeoutMs : GeneralSettings.defaultLatencyTimeoutMs
+    private func effectiveLatencyTimeoutMs(groupTimeout: Int? = nil) -> Int {
+        let raw = state?.settings.general.latencyTimeoutMs ?? GeneralSettings.defaultLatencyTimeoutMs
+        let configured = (500...30000).contains(raw) ? raw : GeneralSettings.defaultLatencyTimeoutMs
         if configured != GeneralSettings.defaultLatencyTimeoutMs { return configured }
         if let groupTimeout, groupTimeout > 0 { return min(30000, max(500, groupTimeout)) }
         return configured
@@ -336,7 +295,7 @@ extension AppState {
     }
 
     private func collectUniqueLeafNodes(
-        from groups: [ProxyGroup],
+        from targetGroups: [ProxyGroup],
         groupsByName: [String: ProxyGroup]
     ) -> [LeafLatencyTarget] {
         var visitedGroups: Set<String> = []
@@ -363,7 +322,9 @@ extension AppState {
             }
         }
 
-        for group in groups { walk(group, inheritedURL: group.testURL, inheritedTimeout: group.timeoutMs) }
+        for group in targetGroups {
+            walk(group, inheritedURL: group.testURL, inheritedTimeout: group.timeoutMs)
+        }
         return results
     }
 
@@ -377,7 +338,7 @@ extension AppState {
             }
         }
         var changed = false
-        var updatedGroups = proxyGroups
+        var updatedGroups = groups
         for gIdx in updatedGroups.indices {
             var nodes = updatedGroups[gIdx].nodes
             var groupChanged = false
@@ -396,7 +357,7 @@ extension AppState {
                 changed = true
             }
         }
-        if changed { proxyGroups = updatedGroups }
+        if changed { groups = updatedGroups }
     }
 
     private func runConcurrentNodeLatencyTests(
@@ -435,7 +396,7 @@ extension AppState {
                 if let error {
                     if !(error is CancellationError) {
                         if !Self.isExpectedLatencyTimeout(error) {
-                            appendLog(.warning, "Latency test error: \(error.localizedDescription)")
+                            state?.appendLog(.warning, "Latency test error: \(error.localizedDescription)")
                         }
                         pendingUpdates[name] = .some(nil)
                     }
@@ -490,7 +451,7 @@ extension AppState {
         if updated != testingProxies { testingProxies = updated }
     }
 
-    func cancelActiveLatencyTasks() {
+    func cancelActiveTasks() {
         latencyGeneration &+= 1
         for task in activeLatencyTasks.values { task.cancel() }
         activeLatencyTasks.removeAll()
@@ -509,7 +470,7 @@ extension AppState {
 
     func testLatency(proxy: String, testURL: String? = nil, timeoutMs: Int? = nil) async {
         guard !isTestingAllGroups, !testingProxies.contains(proxy) else { return }
-        if var nestedGroup = proxyGroups.first(where: { $0.name == proxy }) {
+        if var nestedGroup = groups.first(where: { $0.name == proxy }) {
             nestedGroup.testURL = nestedGroup.testURL ?? testURL
             nestedGroup.timeoutMs = nestedGroup.timeoutMs ?? timeoutMs
             await testGroupLatency(group: nestedGroup)
@@ -519,7 +480,9 @@ extension AppState {
 
         let gen = latencyGeneration
         beginTestingProxies([proxy])
-        guard let session = await coreManager.session(), latencyGeneration == gen, !Task.isCancelled else {
+        guard let state, let session = await state.coreManager.session(),
+            latencyGeneration == gen, !Task.isCancelled
+        else {
             if latencyGeneration == gen { endTestingProxies([proxy]) }
             return
         }
@@ -534,16 +497,16 @@ extension AppState {
                 measured = try await session.testLatency(proxy: proxy, url: url, timeoutMs: timeout)
             } catch {
                 if !Task.isCancelled && !(error is CancellationError), !Self.isExpectedLatencyTimeout(error) {
-                    self.appendLog(
+                    self.state?.appendLog(
                         .warning, "Latency test failed for '\(proxy)': \(error.localizedDescription)")
                 }
             }
             if !Task.isCancelled && self.latencyGeneration == gen {
                 self.patchNodeLatenciesBatch([proxy: measured])
-                let referencedByAutoGroup = self.proxyGroups.contains { grp in
+                let referencedByAutoGroup = self.groups.contains { grp in
                     !grp.isSelectable && grp.nodes.contains(where: { $0.name == proxy })
                 }
-                if referencedByAutoGroup { await self.refreshProxyGroups() }
+                if referencedByAutoGroup { await self.refresh() }
             }
         }
     }
@@ -551,38 +514,39 @@ extension AppState {
     func testGroupLatency(group: ProxyGroup) async {
         guard !isTestingAllGroups, !testingProxies.contains(group.name) else { return }
         await runLeafLatencyBatch(
-            groups: [group],
+            targetGroups: [group],
             extraTrackedNames: [group.name],
             markTestingAll: false,
             forceRefreshOnFinish: !group.isSelectable)
     }
 
     func testAllGroupsLatency() async {
+        let activeMode = state?.activeMode ?? .rule
         guard !isTestingAllGroups, testingProxies.isEmpty, activeMode != .direct else { return }
         let targets: [ProxyGroup] =
             switch activeMode {
             case .direct: []
-            case .global: proxyGroups.filter { $0.name.caseInsensitiveCompare("GLOBAL") == .orderedSame }
+            case .global: groups.filter { $0.name.caseInsensitiveCompare("GLOBAL") == .orderedSame }
             case .rule:
-                proxyGroups.filter { !$0.hidden && $0.name.caseInsensitiveCompare("GLOBAL") != .orderedSame }
+                groups.filter { !$0.hidden && $0.name.caseInsensitiveCompare("GLOBAL") != .orderedSame }
             }
         guard !targets.isEmpty else { return }
         await runLeafLatencyBatch(
-            groups: targets,
+            targetGroups: targets,
             extraTrackedNames: [],
             markTestingAll: true,
             forceRefreshOnFinish: false)
     }
 
     private func runLeafLatencyBatch(
-        groups: [ProxyGroup],
+        targetGroups: [ProxyGroup],
         extraTrackedNames: [String],
         markTestingAll: Bool,
         forceRefreshOnFinish: Bool
     ) async {
         let groupsByName = Dictionary(
-            proxyGroups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-        let leafTargets = collectUniqueLeafNodes(from: groups, groupsByName: groupsByName)
+            groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let leafTargets = collectUniqueLeafNodes(from: targetGroups, groupsByName: groupsByName)
         guard !leafTargets.isEmpty else { return }
 
         var remainingNodes = Set(leafTargets.map(\.name))
@@ -591,7 +555,9 @@ extension AppState {
         if markTestingAll { isTestingAllGroups = true }
         beginTestingProxies(initialTracked)
 
-        guard let session = await coreManager.session(), latencyGeneration == gen, !Task.isCancelled else {
+        guard let state, let session = await state.coreManager.session(),
+            latencyGeneration == gen, !Task.isCancelled
+        else {
             if latencyGeneration == gen {
                 endTestingProxies(initialTracked)
                 if markTestingAll { isTestingAllGroups = false }
@@ -618,216 +584,10 @@ extension AppState {
                 if !finished.isEmpty { self.endTestingProxies(finished) }
             }
             if !Task.isCancelled && self.latencyGeneration == gen,
-                forceRefreshOnFinish || self.proxyGroups.contains(where: { !$0.isSelectable })
+                forceRefreshOnFinish || self.groups.contains(where: { !$0.isSelectable })
             {
-                await self.refreshProxyGroups()
+                await self.refresh()
             }
         }
-    }
-
-    // MARK: - Maintenance & Cache Actions
-
-    private func withRunningCoreSession(
-        showErrorToast: Bool,
-        _ action: (MihomoSession) async throws -> Void
-    ) async -> String? {
-        guard let session = await coreManager.session() else {
-            return reportError(
-                AppError.coreProcessFailed(tr("内核未运行。", "Core is not running.")),
-                showToast: showErrorToast)
-        }
-        do {
-            try await action(session)
-            return nil
-        } catch {
-            return reportError(error, showToast: showErrorToast)
-        }
-    }
-
-    @discardableResult
-    func refreshGeo(showErrorToast: Bool = true) async -> String? {
-        guard !isGeoUpdating else { return nil }
-        guard await coreManager.session() != nil else {
-            return reportError(
-                AppError.coreProcessFailed(tr("内核未运行。", "Core is not running.")),
-                showToast: showErrorToast)
-        }
-        isGeoUpdating = true
-        defer { isGeoUpdating = false }
-        lastError = nil
-        return await withRunningCoreSession(showErrorToast: showErrorToast) { session in
-            try await session.refreshGeo()
-            self.appendLog(.info, "GEO databases updated.")
-        }
-    }
-
-    @discardableResult
-    func clearDNSCache(showErrorToast: Bool = true, showSuccessToast: Bool = true) async -> String? {
-        await withRunningCoreSession(showErrorToast: showErrorToast) { session in
-            try await session.clearDNSCache()
-            self.appendLog(.info, "DNS cache cleared.")
-            if showSuccessToast { self.showToast(self.t("toast.dnsCleared", fallback: "DNS cache cleared")) }
-        }
-    }
-
-    @discardableResult
-    func clearFakeIPCache(showErrorToast: Bool = true, showSuccessToast: Bool = true) async -> String? {
-        await withRunningCoreSession(showErrorToast: showErrorToast) { session in
-            try await session.clearFakeIPCache()
-            self.appendLog(.info, "FakeIP cache cleared.")
-            if showSuccessToast {
-                self.showToast(self.t("toast.fakeIPCleared", fallback: "FakeIP cache cleared"))
-            }
-        }
-    }
-
-    // MARK: - Core Installation & Upgrade Management
-
-    var availableCoreUpdate: CoreReleaseInfo? {
-        guard let release = latestRelease,
-            let selected = selectedInstallation,
-            !release.assets.isEmpty
-        else { return nil }
-        return Self.isVersion(release.version, newerThan: selected.version) ? release : nil
-    }
-
-    static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
-        CoreVersionComparator.isVersion(candidate, newerThan: current)
-    }
-
-    @discardableResult
-    func checkLatestCoreRelease(showErrorToast: Bool = true) async -> String? {
-        guard !isCheckingCoreUpdate else { return nil }
-        isCheckingCoreUpdate = true
-        defer { isCheckingCoreUpdate = false }
-        lastError = nil
-        do {
-            latestRelease = try await driver.latestRelease(
-                architecture: .current,
-                runningListeners: coreState.runningInfo?.listeners)
-            return nil
-        } catch {
-            return reportError(error, showToast: showErrorToast)
-        }
-    }
-
-    @discardableResult
-    func installCoreRelease(
-        _ release: CoreReleaseInfo,
-        asset: CoreReleaseAsset,
-        showErrorToast: Bool = true
-    ) async -> String? {
-        guard !isDownloadingCore else { return nil }
-        isDownloadingCore = true
-        coreDownloadGeneration &+= 1
-        let downloadGen = coreDownloadGeneration
-        coreDownloadProgress = 0
-        lastError = nil
-
-        var installedRecord: CoreInstallation?
-        var downloadError: String?
-        do {
-            let id = UUID()
-            let dest = storage.coreBinaryURL(engineID: driver.id, id: id)
-            let sha = try await driver.downloadAndExtract(
-                asset: asset,
-                to: dest,
-                runningListeners: coreState.runningInfo?.listeners
-            ) { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, self.coreDownloadGeneration == downloadGen else { return }
-                    self.coreDownloadProgress = fraction
-                }
-            }
-
-            if let existing = installations.first(where: { $0.sha256 == sha }) {
-                try? FileManager.default.removeItem(at: dest)
-                appendLog(.info, "Mihomo \(existing.version) is already installed.")
-                showToast(
-                    tr("已安装相同版本：\(existing.version)", "Already installed: \(existing.version)"),
-                    style: .info)
-                installedRecord = existing
-            } else {
-                let version: String
-                do {
-                    version = try await driver.probeVersion(binaryURL: dest)
-                } catch {
-                    try? FileManager.default.removeItem(at: dest)
-                    throw error
-                }
-                let record = CoreInstallation(
-                    id: id, engineID: driver.id, version: version, binaryPath: dest.path, sha256: sha)
-                installations.append(record)
-                saveData()
-                appendLog(.info, "Installed Mihomo \(version).")
-                installedRecord = record
-            }
-        } catch {
-            downloadError = reportError(error, showToast: showErrorToast)
-        }
-
-        if coreDownloadGeneration == downloadGen { coreDownloadProgress = nil }
-        isDownloadingCore = false
-        if let downloadError { return downloadError }
-        guard let record = installedRecord else { return nil }
-
-        let previousInstallationID = selectedInstallationID
-        var switchError: String?
-        if coreState.isRunning {
-            switchError = await selectInstallation(record.id, showErrorToast: showErrorToast)
-        } else {
-            selectedInstallationID = record.id
-            saveData()
-            if selectedSubscription != nil {
-                switchError = await startCore(showErrorToast: showErrorToast)
-                if coreState.runningInfo?.installationID != record.id,
-                    let previousInstallationID,
-                    previousInstallationID != record.id
-                {
-                    selectedInstallationID = previousInstallationID
-                    saveData()
-                }
-            }
-        }
-        let newVersionActive =
-            selectedInstallationID == record.id
-            && (selectedSubscription == nil || coreState.runningInfo?.installationID == record.id)
-        if newVersionActive {
-            let superseded = installations.filter { $0.id != record.id }
-            for old in superseded { try? FileManager.default.removeItem(atPath: old.binaryPath) }
-            if !superseded.isEmpty {
-                installations.removeAll { $0.id != record.id }
-                saveData()
-            }
-            if latestRelease?.version == release.version { latestRelease = nil }
-        } else if previousInstallationID != record.id {
-            try? FileManager.default.removeItem(atPath: record.binaryPath)
-            installations.removeAll { $0.id == record.id }
-            saveData()
-        }
-        return switchError
-    }
-
-    @discardableResult
-    func selectInstallation(_ id: UUID, showErrorToast: Bool = true) async -> String? {
-        if coreOps.isLocked { await coreOps.waitUntilIdle(timeout: .seconds(8)) }
-        guard !isShuttingDown, !coreOps.stopRequested else {
-            return CoreOperationCoordinator.abortedSyncError
-        }
-        guard id != selectedInstallationID, installations.contains(where: { $0.id == id }) else { return nil }
-        let previous = selectedInstallationID
-        selectedInstallationID = id
-        saveData()
-        if coreState.isRunning || coreOps.isLocked {
-            let err = await syncRunningCoreIfNeeded(showErrorToast: showErrorToast)
-            if err != nil
-                || (!isShuttingDown && coreState.isRunning && coreState.runningInfo?.installationID != id)
-            {
-                selectedInstallationID = previous
-                saveData()
-            }
-            return err
-        }
-        return nil
     }
 }

@@ -495,7 +495,8 @@ struct SourceEditorSheet: View {
                 Text(state.tr("基本信息", "Basic Info"))
                 Spacer()
                 Button {
-                    if let err = state.openSubscriptionFile(id: subscription.id, showErrorToast: false),
+                    if let err = ConfigPreviewReader.openSubscriptionFile(
+                        id: subscription.id, state: state, showErrorToast: false),
                         !err.isEmpty
                     {
                         errorText = err

@@ -154,8 +154,8 @@ struct SavedTextSheet: View {
         .background(Color(nsColor: .textBackgroundColor))
         .task(id: previewFingerprint) {
             loading = true
-            let preview = await state.readSubscriptionPreviewAsync(
-                id: subscription.id, context: previewContext)
+            let preview = await ConfigPreviewReader.readSubscriptionPreview(
+                id: subscription.id, state: state, context: previewContext)
             rawText = preview.rawText
             compiledText = preview.compiledText
             loading = false
@@ -323,7 +323,8 @@ struct ProviderInformationSheet: View {
                 "\(activeProvider.id)-\(activeProvider.updatedAt?.timeIntervalSince1970 ?? 0)-\(refreshNonce)"
         ) {
             copyFeedback.cancel()
-            hasFileContent = await state.hasProviderFileAsync(for: activeProvider)
+            hasFileContent = await ConfigPreviewReader.hasProviderFile(
+                for: activeProvider, storage: state.storage, runningInfo: state.coreState.runningInfo)
             if !hasFileContent && tab != 0 {
                 tab = 0
                 return
@@ -343,7 +344,12 @@ struct ProviderInformationSheet: View {
         guard !loadingContent else { return }
         loadingContent = true
         defer { loadingContent = false }
-        if let loaded = await state.readProviderContentAsync(for: activeProvider) {
+        if let loaded = await ConfigPreviewReader.readProviderContent(
+            for: activeProvider,
+            storage: state.storage,
+            runningInfo: state.coreState.runningInfo,
+            language: state.language)
+        {
             contentText = loaded.text
             contentIsMonospaced = loaded.isMonospaced
         } else {

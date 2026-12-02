@@ -49,6 +49,7 @@ struct CoreMaintenancePage: View {
     @State private var confirmingCache: String?
     @State private var confirmingUninstallHelper = false
     @State private var showingRecovery = false
+    @State private var isUpdatingGeo = false
     @State private var geoFeedback = TransientFeedback()
     @State private var dnsFeedback = TransientFeedback()
     @State private var fakeIPFeedback = TransientFeedback()
@@ -147,29 +148,29 @@ struct CoreMaintenancePage: View {
                     title: state.tr("更新 GEO 数据", "Update GEO Data"),
                     symbol: "globe.asia.australia", trailing: "arrow.clockwise",
                     detail: geoCommandDetail,
-                    detailColor: geoSent && !state.isGeoUpdating ? .green : .secondary, first: true
+                    detailColor: geoSent && !isUpdatingGeo ? .green : .secondary, first: true
                 ) { triggerGeoUpdate() }
-                .disabled(!state.coreState.isRunning || state.isCoreLifecycleBusy || state.isGeoUpdating)
+                .disabled(!state.coreState.isRunning || state.isCoreLifecycleBusy || isUpdatingGeo)
 
                 actionRow(
-                    title: state.hasLegacyLocalHelperDaemon
+                    title: state.helperState.hasLegacyLocal
                         ? state.tr("迁移特权助手至正式服务", "Migrate Privileged Helper")
                         : state.tr("授权特权助手", "Authorize Privileged Helper"),
                     symbol: "lock.shield", trailing: "key",
-                    detail: state.isHelperAuthBusy ? state.tr("授权中…", "Authorizing…") : helperStatusText,
-                    detailColor: state.helperAuthStatus == .enabled && !state.hasLegacyLocalHelperDaemon
+                    detail: state.helperState.isBusy ? state.tr("授权中…", "Authorizing…") : helperStatusText,
+                    detailColor: state.helperState.status == .enabled && !state.helperState.hasLegacyLocal
                         ? .green : .secondary
                 ) { Task { await state.authorizeHelperInteractive(anchorWindow: hostWindow.value) } }
-                .disabled(state.isHelperAuthBusy)
+                .disabled(state.helperState.isBusy)
 
-                if state.helperAuthStatus == .enabled || state.helperAuthStatus == .needsApproval
-                    || state.hasInstalledLocalHelper
+                if state.helperState.status == .enabled || state.helperState.status == .needsApproval
+                    || state.helperState.hasInstalledLocal
                 {
                     actionRow(
                         title: state.tr("卸载特权助手…", "Uninstall Privileged Helper…"),
                         symbol: "trash.slash", trailing: "xmark.shield"
                     ) { confirmingUninstallHelper = true }
-                    .disabled(state.isHelperAuthBusy || state.isCoreLifecycleBusy)
+                    .disabled(state.helperState.isBusy || state.isCoreLifecycleBusy)
                 }
 
                 actionRow(
@@ -199,7 +200,7 @@ struct CoreMaintenancePage: View {
             providers.removeAll(keepingCapacity: false)
             resolvableProviderIDs.removeAll(keepingCapacity: false)
             refreshingProviderIDs.removeAll(keepingCapacity: false)
-            state.clearCachedProviderPaths()
+            ConfigPreviewReader.clearCachedProviderPaths()
         }
         .sheet(isPresented: $showingRecovery) { NetworkRecoverySheet(state: state) }
         .sheet(item: $inspectedProvider) { provider in
@@ -297,7 +298,7 @@ struct CoreMaintenancePage: View {
             .buttonStyle(WindowActionStyle(minWidth: 78, height: 28, inset: 5))
             .disabled(
                 inst == nil || state.selectedSubscription == nil || isTransitioning
-                    || state.isNetworkRecoveryBusy
+                    || state.helperState.isRecoveryBusy
             )
             .help(
                 isRunning
@@ -308,8 +309,9 @@ struct CoreMaintenancePage: View {
     }
 
     private var coreUpdateRow: some View {
-        let isChecking = state.isCheckingCoreUpdate
-        let isDownloading = state.isDownloadingCore
+        let upgrader = state.coreUpgrader
+        let isChecking = upgrader.isChecking
+        let isDownloading = upgrader.isDownloading
         return Group {
             if state.selectedInstallation == nil {
                 Button(action: triggerDownloadLatestCore) {
@@ -320,7 +322,7 @@ struct CoreMaintenancePage: View {
                 }
                 .buttonStyle(SettingsActionRowStyle(last: true))
                 .disabled(isChecking || isDownloading)
-            } else if let release = state.availableCoreUpdate, let asset = release.assets.first {
+            } else if let release = upgrader.availableUpdate, let asset = release.assets.first {
                 Button {
                     triggerInstallCoreUpdate(release: release, asset: asset)
                 } label: {
@@ -346,7 +348,7 @@ struct CoreMaintenancePage: View {
     }
 
     private var coreDownloadingText: String {
-        guard let progress = state.coreDownloadProgress else {
+        guard let progress = state.coreUpgrader.downloadProgress else {
             return state.tr("下载中…", "Downloading…")
         }
         let pct = min(100, max(0, Int((progress * 100).rounded())))
@@ -354,24 +356,27 @@ struct CoreMaintenancePage: View {
     }
 
     private var coreDownloadDetail: String? {
-        if state.isDownloadingCore { return coreDownloadingText }
-        return state.isCheckingCoreUpdate ? state.tr("检查中…", "Checking…") : nil
+        if state.coreUpgrader.isDownloading { return coreDownloadingText }
+        return state.coreUpgrader.isChecking ? state.tr("检查中…", "Checking…") : nil
     }
 
     private var coreCheckDetail: String? {
-        if state.isCheckingCoreUpdate { return state.tr("检查中…", "Checking…") }
+        if state.coreUpgrader.isChecking { return state.tr("检查中…", "Checking…") }
         return upToDateFeedback.isActive ? state.tr("已是最新版本", "Up to date") : nil
     }
 
     private func triggerDownloadLatestCore() {
         upToDateFeedback.cancel()
         Task {
-            if let checkErr = await state.checkLatestCoreRelease(showErrorToast: false), !checkErr.isEmpty {
+            if let checkErr = await state.coreUpgrader.checkLatestRelease(showErrorToast: false),
+                !checkErr.isEmpty
+            {
                 onError?(checkErr)
                 return
             }
-            if let release = state.latestRelease, let asset = release.assets.first,
-                let installErr = await state.installCoreRelease(release, asset: asset, showErrorToast: false),
+            if let release = state.coreUpgrader.latestRelease, let asset = release.assets.first,
+                let installErr = await state.coreUpgrader.installRelease(
+                    release, asset: asset, showErrorToast: false),
                 !installErr.isEmpty
             {
                 onError?(installErr)
@@ -382,7 +387,8 @@ struct CoreMaintenancePage: View {
     private func triggerInstallCoreUpdate(release: CoreReleaseInfo, asset: CoreReleaseAsset) {
         upToDateFeedback.cancel()
         Task {
-            if let err = await state.installCoreRelease(release, asset: asset, showErrorToast: false),
+            if let err = await state.coreUpgrader.installRelease(
+                release, asset: asset, showErrorToast: false),
                 !err.isEmpty
             {
                 onError?(err)
@@ -393,11 +399,11 @@ struct CoreMaintenancePage: View {
     private func triggerCheckCoreUpdate() {
         upToDateFeedback.cancel()
         Task {
-            if let err = await state.checkLatestCoreRelease(showErrorToast: false), !err.isEmpty {
+            if let err = await state.coreUpgrader.checkLatestRelease(showErrorToast: false), !err.isEmpty {
                 onError?(err)
                 return
             }
-            if state.availableCoreUpdate == nil {
+            if state.coreUpgrader.availableUpdate == nil {
                 upToDateFeedback.trigger(duration: .milliseconds(2500))
             }
         }
@@ -425,13 +431,16 @@ struct CoreMaintenancePage: View {
     }
 
     private var geoCommandDetail: String? {
-        if state.isGeoUpdating { return state.tr("发送中…", "Sending…") }
+        if isUpdatingGeo { return state.tr("发送中…", "Sending…") }
         return geoFeedback.isActive ? state.tr("指令已发送至内核", "Sent to core") : nil
     }
 
     private func triggerGeoUpdate() {
+        guard !isUpdatingGeo else { return }
         geoFeedback.cancel()
+        isUpdatingGeo = true
         Task {
+            defer { isUpdatingGeo = false }
             if let err = await state.refreshGeo(showErrorToast: false), !err.isEmpty {
                 onError?(err)
             } else {
@@ -441,7 +450,7 @@ struct CoreMaintenancePage: View {
     }
 
     private var helperStatusText: String {
-        switch state.helperAuthStatus {
+        switch state.helperState.status {
         case .enabled: state.tr("已授权", "Authorized")
         case .needsApproval: state.tr("需在系统设置批准", "Needs Approval")
         case .notInstalled: state.tr("未安装", "Not Installed")
@@ -521,8 +530,8 @@ struct CoreMaintenancePage: View {
                             title: state.tr("使用默认程序打开资源文件", "Open Resource File"), size: 26
                         ) {
                             Task {
-                                if let err = await state.openProviderFileAsync(
-                                    provider, showErrorToast: false), !err.isEmpty
+                                if let err = await ConfigPreviewReader.openProviderFile(
+                                    provider, state: state, showErrorToast: false), !err.isEmpty
                                 {
                                     onError?(err)
                                 }
@@ -551,7 +560,10 @@ struct CoreMaintenancePage: View {
         var validIDs: Set<String> = []
         for provider in loaded {
             let vehicle = provider.vehicleType.lowercased()
-            if (vehicle == "file" || vehicle == "http"), await state.hasProviderFileAsync(for: provider) {
+            if (vehicle == "file" || vehicle == "http"),
+                await ConfigPreviewReader.hasProviderFile(
+                    for: provider, storage: state.storage, runningInfo: state.coreState.runningInfo)
+            {
                 validIDs.insert(provider.id)
             }
         }

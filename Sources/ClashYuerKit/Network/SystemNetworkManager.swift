@@ -1,5 +1,9 @@
+import AppKit
 import ClashYuerHelperProtocol
+import Darwin
 import Foundation
+import Network
+import Synchronization
 
 /// Coordinates macOS system proxy (Manual or local PAC server), automatic DNS, TUN FD handoff,
 /// and core crash-cleanup registration via `HelperClient`.
@@ -8,6 +12,7 @@ import Foundation
 /// Auto-DNS, TUN, or a registered TUN core is active so `ClashYuerHelper` immediately restores
 /// `SCPreferences` if `ClashYuer.app` crashes or is force-killed (`[1.1]`).
 actor SystemNetworkManager {
+    nonisolated let reachability = NetworkReachabilityMonitor()
     private let gate = AsyncSerialGate()
     private let helper: HelperClient
     private let pacServer: PACServer
@@ -139,6 +144,29 @@ actor SystemNetworkManager {
                 bypass: bypass,
                 skipValidation: skipValidation,
                 forceCacheBust: forceCacheBust)
+        }
+    }
+
+    func savePACScript(
+        _ template: String,
+        listeners: ListenerSettings,
+        applyLive: Bool
+    ) async throws {
+        let rendered = PACServer.render(template: template, listeners: listeners)
+        try Task.checkCancellation()
+        try PACServer.validate(script: rendered)
+        let previousTemplate = storage.readPACScript()
+        try await storage.writePACScriptAsync(template)
+        if applyLive {
+            do {
+                try await reloadPAC(
+                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+            } catch {
+                try? await storage.writePACScriptAsync(previousTemplate)
+                _ = try? await reloadPAC(
+                    listeners: listeners, bypass: [], skipValidation: true, forceCacheBust: false)
+                throw error
+            }
         }
     }
 
@@ -403,5 +431,228 @@ actor SystemNetworkManager {
                 throw error
             }
         }
+    }
+
+    func restoreResidualIfNeededOnLaunch(hadOrphanPID: Bool) async {
+        let baselinePath = "/Library/Application Support/ClashYuerHelper/baseline.json"
+        guard Darwin.access(baselinePath, F_OK) == 0 || hadOrphanPID,
+            let status = try? await helperStatus(),
+            status.hasActiveProxyOverride || status.hasActiveDNSOverride || status.activeTunDevice != nil
+        else { return }
+        do {
+            try await restoreResidualOnLaunch()
+            onHelperLog?(
+                .warning, "Restored leftover system proxy/DNS/TUN state from an unclean shutdown.")
+        } catch {
+            onHelperLog?(
+                .error, "Failed to restore leftover Helper network state: \(error.localizedDescription)")
+        }
+    }
+
+    func probeHelperProtocolMismatch() async -> Bool {
+        do {
+            _ = try await helperStatus()
+            return false
+        } catch let err as AppError where err.isHelperProtocolMismatch {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func reapplyActiveBindings(for info: RunningCoreInfo, settings: AppSettings) async {
+        if info.tunEnabled { await reapplyActiveTunRoutesIfNeeded() }
+        if settings.systemProxy.enabled && info.listeners.hasProxyListener {
+            try? await applySystemProxy(settings: settings.systemProxy, listeners: info.listeners)
+        }
+        if settings.tun.autoDNS && info.autoDNSAllowed {
+            await applyAutoDNSIfNeeded(enabled: true, allowed: true, dnsServers: info.tunDNSServers)
+        }
+    }
+}
+
+// MARK: - Physical Network Path & System Wake Reachability Monitor
+
+/// Monitors physical interface/gateway changes (`NWPathMonitor` with 1.5s debounce) and macOS sleep/wake
+/// events (`NSWorkspace.didWakeNotification`) using `Mutex`-protected `Sendable` handles so teardown in
+/// `deinit` requires zero `nonisolated(unsafe)` fields.
+@MainActor
+final class NetworkReachabilityMonitor {
+    private struct Handles {
+        var pathMonitor: NWPathMonitor?
+        var pathDebounceTask: Task<Void, Never>?
+        var wakeTask: Task<Void, Never>?
+    }
+
+    private let handles = Mutex(Handles())
+    private var lastNetworkPathFingerprint: String?
+    var lastObservedTunIPv6Available: Bool?
+
+    nonisolated init() {}
+
+    deinit {
+        let current = handles.withLock { h -> Handles in
+            let snap = h
+            h = Handles()
+            return snap
+        }
+        current.pathMonitor?.cancel()
+        current.pathDebounceTask?.cancel()
+        current.wakeTask?.cancel()
+    }
+
+    func startWakeMonitoring(onWake: @escaping @MainActor () async -> Void) {
+        let task = Task { @MainActor in
+            for await _ in NSWorkspace.shared.notificationCenter.notifications(
+                named: NSWorkspace.didWakeNotification)
+            {
+                guard !Task.isCancelled else { break }
+                await onWake()
+            }
+        }
+        let previous = handles.withLock { h -> Task<Void, Never>? in
+            let old = h.wakeTask
+            h.wakeTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func startPathMonitoringIfNeeded(
+        isCoreRunning: @escaping @MainActor () -> Bool,
+        onDebouncedChange: @escaping @MainActor () async -> Void
+    ) {
+        guard handles.withLock({ $0.pathMonitor == nil }) else { return }
+        let monitor = NWPathMonitor()
+        struct PathGateState {
+            var isFirstSatisfiedCallback = true
+            var sawUnsatisfiedTransition = false
+        }
+        let pathGate = Mutex(PathGateState())
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else {
+                pathGate.withLock {
+                    $0.isFirstSatisfiedCallback = false
+                    $0.sawUnsatisfiedTransition = true
+                }
+                Task { @MainActor [weak self] in
+                    self?.cancelDebounceTask()
+                }
+                return
+            }
+            let (isInitial, recoveringFromUnsatisfied) = pathGate.withLock { s -> (Bool, Bool) in
+                let pair = (s.isFirstSatisfiedCallback, s.sawUnsatisfiedTransition)
+                s.isFirstSatisfiedCallback = false
+                s.sawUnsatisfiedTransition = false
+                return pair
+            }
+            let interfaces = path.availableInterfaces
+                .filter { !VirtualInterfaceFilter.isExcludedBSDName($0.name) }
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
+            let fingerprint =
+                "\(path.status)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|if=\(interfaces)|gw=\(gateways)|ip=\(Self.activePhysicalAddressesDigest())"
+            Task { @MainActor [weak self] in
+                guard let self, self.handles.withLock({ $0.pathMonitor != nil }), isCoreRunning() else {
+                    return
+                }
+                if isInitial && self.lastNetworkPathFingerprint == nil {
+                    self.lastNetworkPathFingerprint = fingerprint
+                    return
+                }
+                guard self.lastNetworkPathFingerprint != fingerprint || recoveringFromUnsatisfied else {
+                    return
+                }
+                self.lastNetworkPathFingerprint = fingerprint
+                let debounce = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, self != nil, isCoreRunning() else { return }
+                    await onDebouncedChange()
+                }
+                let prevDebounce = self.handles.withLock { h -> Task<Void, Never>? in
+                    let old = h.pathDebounceTask
+                    h.pathDebounceTask = debounce
+                    return old
+                }
+                prevDebounce?.cancel()
+            }
+        }
+        handles.withLock { $0.pathMonitor = monitor }
+        monitor.start(queue: DispatchQueue(label: "com.clashyuer.netpath", qos: .utility))
+    }
+
+    func stopPathMonitoring() {
+        let removed = handles.withLock { h -> (NWPathMonitor?, Task<Void, Never>?) in
+            let pair = (h.pathMonitor, h.pathDebounceTask)
+            h.pathMonitor = nil
+            h.pathDebounceTask = nil
+            return pair
+        }
+        removed.0?.cancel()
+        removed.1?.cancel()
+        lastNetworkPathFingerprint = nil
+    }
+
+    func stopAll() {
+        let removed = handles.withLock { h -> Handles in
+            let snap = h
+            h = Handles()
+            return snap
+        }
+        removed.pathMonitor?.cancel()
+        removed.pathDebounceTask?.cancel()
+        removed.wakeTask?.cancel()
+        lastNetworkPathFingerprint = nil
+        lastObservedTunIPv6Available = nil
+    }
+
+    private func cancelDebounceTask() {
+        let old = handles.withLock { h -> Task<Void, Never>? in
+            let t = h.pathDebounceTask
+            h.pathDebounceTask = nil
+            return t
+        }
+        old?.cancel()
+    }
+
+    private nonisolated static func activePhysicalAddressesDigest() -> String {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return "" }
+        defer { freeifaddrs(head) }
+        var items: [String] = []
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            let entry = p.pointee
+            cur = entry.ifa_next
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
+                (flags & IFF_LOOPBACK) == 0,
+                (flags & IFF_POINTOPOINT) == 0,
+                let namePtr = entry.ifa_name,
+                let addr = entry.ifa_addr
+            else { continue }
+            let name = String(cString: namePtr)
+            if VirtualInterfaceFilter.isExcludedBSDName(name) { continue }
+            let family = Int32(addr.pointee.sa_family)
+            let saLen = Int(addr.pointee.sa_len)
+            if family == AF_INET, saLen >= MemoryLayout<sockaddr_in>.size {
+                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET_ADDRSTRLEN)) { buf in
+                    guard let base = buf.baseAddress,
+                        inet_ntop(AF_INET, &sin, base, socklen_t(INET_ADDRSTRLEN)) != nil
+                    else { return }
+                    items.append("\(name):v4:\(String(cString: base))")
+                }
+            } else if family == AF_INET6, saLen >= MemoryLayout<sockaddr_in6>.size {
+                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let raw = withUnsafeBytes(of: sin6) { UInt128(bigEndian: $0.loadUnaligned(as: UInt128.self)) }
+                let v6 = TunIPv6Address(raw)
+                if v6.isGlobalUnicast { items.append("\(name):v6:\(v6.text)") }
+            }
+        }
+        items.sort()
+        return items.joined(separator: ",")
     }
 }
