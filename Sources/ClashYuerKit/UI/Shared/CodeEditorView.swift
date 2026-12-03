@@ -58,10 +58,12 @@ struct NativeYAMLEditor: NSViewRepresentable {
     private static let incrementalLineHighlightThreshold = 32_768
 
     @Binding var text: String
+    @Environment(\.isEnabled) private var isEnabled
     var syntax: SyntaxLanguage = .yaml
     var readOnly: Bool = false
     var drawsBackground: Bool = true
     var onEscape: (() -> Void)? = nil
+    private var isEditable: Bool { isEnabled && !readOnly }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -127,10 +129,10 @@ struct NativeYAMLEditor: NSViewRepresentable {
         // have exact, non-drifting vertical coordinates throughout scrolling.
         let textView = CodeEditorTextView(usingTextLayoutManager: false)
         textView.layoutManager?.allowsNonContiguousLayout = false
-        textView.isEditable = !readOnly
+        textView.isEditable = isEditable
         textView.isSelectable = true
         textView.isRichText = false
-        textView.allowsUndo = !readOnly
+        textView.allowsUndo = isEditable
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -151,7 +153,7 @@ struct NativeYAMLEditor: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
         textView.onEscape = onEscape
         textView.onMarkedTextCommitted = { [weak coordinator = context.coordinator, weak textView] in
-            guard let coordinator, let textView, !coordinator.parent.readOnly else { return }
+            guard let coordinator, let textView, textView.isEditable else { return }
             let committed = textView.string
             if coordinator.lastSyncedText != committed {
                 coordinator.lastSyncedText = committed
@@ -178,8 +180,8 @@ struct NativeYAMLEditor: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? CodeEditorTextView else { return }
-        textView.isEditable = !readOnly
-        textView.allowsUndo = !readOnly
+        textView.isEditable = isEditable
+        textView.allowsUndo = isEditable
         textView.drawsBackground = drawsBackground
         textView.backgroundColor = drawsBackground ? .textBackgroundColor : .clear
         textView.onEscape = onEscape
@@ -319,7 +321,7 @@ struct NativeYAMLEditor: NSViewRepresentable {
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let tv = notification.object as? NSTextView, !parent.readOnly else { return }
+            guard let tv = notification.object as? NSTextView, tv.isEditable else { return }
             let editedRange = pendingEditedRange
             pendingEditedRange = nil
             guard !tv.hasMarkedText() else { return }

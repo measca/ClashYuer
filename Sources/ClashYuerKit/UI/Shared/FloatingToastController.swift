@@ -371,20 +371,20 @@ final class FloatingToastController: NSObject {
             ? panel.frame
             : panel.frame.offsetBy(dx: 0, dy: FloatingToastMetrics.exitOffsetY)
 
+        let exitDuration: TimeInterval = 0.14
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.14
+            context.duration = exitDuration
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.0, 1.0, 1.0)
             panel.animator().alphaValue = 0
             if !reduceMotion {
                 panel.animator().setFrame(exitFrame, display: true)
             }
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.transitionGeneration == dismissGen, !self.isPresentingToast else {
-                    return
-                }
-                self.tearDownPanelHierarchy()
-            }
+        }
+        // Window animations can pause when the display sleeps. Release the host on the main queue
+        // after the exit interval even if AppKit has not delivered an animation completion.
+        DispatchQueue.main.asyncAfter(deadline: .now() + exitDuration) { [weak self] in
+            guard let self, self.transitionGeneration == dismissGen, !self.isPresentingToast else { return }
+            self.tearDownPanelHierarchy()
         }
     }
 }

@@ -353,14 +353,9 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         )
 
         // Coalesced zone relief fires asynchronously after ~250ms idle delay.
-        for _ in 0..<20
-        where MemoryReclamation.shared.reliefInvocationCountForTesting <= reliefBefore {
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        XCTAssertGreaterThan(
-            MemoryReclamation.shared.reliefInvocationCountForTesting,
-            reliefBefore,
-            "Idle transition after closing popover must run coalesced malloc_zone_pressure_relief")
+        try await assertEventually(
+            MemoryReclamation.shared.reliefInvocationCountForTesting > reliefBefore, attempts: 20,
+            intervalMS: 30)
     }
 
     // MARK: - 3. FeatureWindow Deterministic Content Teardown & Full Window Lifecycle
@@ -416,19 +411,18 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         }
         defer { MemoryReclamation.shared.unregister(id: "WindowCloseProbe") }
 
-        withMainAutoreleasePool {
-            wm.closeAll()
-        }
-        drainMainRunLoop(iterations: 20, sliceSeconds: 0.025)
+        withMainAutoreleasePool { wm.closeAll() }
+        // Let AppKit and MainActor process queued close callbacks before checking ARC.
+        try await waitUntil(
+            FeatureWindowKind.allCases.allSatisfy {
+                weakControllers[$0]?() == nil && weakWindows[$0]?() == nil
+            },
+            attempts: 50, intervalMS: 10)
 
         XCTAssertTrue(sawAllWindowsClosedEvent)
         for kind in FeatureWindowKind.allCases {
-            XCTAssertNil(
-                weakControllers[kind]?(),
-                "FeatureWindowController for \(kind.rawValue) must deallocate after close")
-            XCTAssertNil(
-                weakWindows[kind]?(),
-                "FeatureWindow for \(kind.rawValue) must deallocate after close")
+            XCTAssertNil(weakControllers[kind]?(), "\(kind.rawValue) controller survived close")
+            XCTAssertNil(weakWindows[kind]?(), "\(kind.rawValue) window survived close")
         }
     }
 
@@ -458,10 +452,13 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             (statusBar.statusButtonWindowFrame?.minY ?? 0) > 100, attempts: 20, intervalMS: 40)
 
         // Warm up one cycle so one-time AppKit/SwiftUI framework caches settle before baseline measurement.
-        state.proxySession.groups = [
-            ProxyGroup(name: "🚀 Select", type: "Selector", selected: heavyNodes[0].name, nodes: heavyNodes)
-        ]
-        statusBar.togglePopover()
+        func showGroup(_ name: String) {
+            state.proxySession.groups = [
+                ProxyGroup(name: name, type: "Selector", selected: heavyNodes[0].name, nodes: heavyNodes)
+            ]
+            statusBar.togglePopover()
+        }
+        showGroup("🚀 Select")
         try await Task.sleep(for: .milliseconds(60))
         statusBar.closePopover()
         wm.show(.settings)
@@ -475,16 +472,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
 
         // Execute 12 full open/close cycles of populated Popover + FeatureWindows.
         for cycle in 0..<12 {
-            withMainAutoreleasePool {
-                state.proxySession.groups = [
-                    ProxyGroup(
-                        name: "🚀 Select-\(cycle)",
-                        type: "Selector",
-                        selected: heavyNodes[0].name,
-                        nodes: heavyNodes)
-                ]
-                statusBar.togglePopover()
-            }
+            withMainAutoreleasePool { showGroup("🚀 Select-\(cycle)") }
             try await Task.sleep(for: .milliseconds(25))
             withMainAutoreleasePool {
                 statusBar.closePopover()

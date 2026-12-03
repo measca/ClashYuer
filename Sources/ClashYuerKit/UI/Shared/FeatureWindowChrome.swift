@@ -137,6 +137,7 @@ final class FeatureWindow: NSWindow {
 final class FeatureWindowActions {
     private(set) var isPinned = false
     var isWindowVisible = true
+    @ObservationIgnored var isSavingSheet = false
     var toggleMaximize: (@MainActor () -> Void)?
     var handleTitlebarDoubleTap: (@MainActor () -> Void)?
     var applyPin: (@MainActor (Bool) -> Void)?
@@ -254,6 +255,7 @@ final class FeatureWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !headerActions.isSavingSheet else { return false }
         if Self.hasUnsavedAttachedSheet(on: sender) {
             guard !isConfirmingSheetDiscard else { return false }
             isConfirmingSheetDiscard = true
@@ -510,7 +512,7 @@ final class WindowManager: NSObject {
         for kind in FeatureWindowKind.allCases {
             guard let controller = controllers[kind], let win = controller.window else { continue }
             if !controller.windowShouldClose(win) {
-                pendingTermination = true
+                pendingTermination = !controller.headerActions.isSavingSheet
                 present(controller)
                 return false
             }
@@ -526,6 +528,7 @@ final class WindowManager: NSObject {
             if controller.windowShouldClose(win) {
                 win.close()
             } else {
+                if controller.headerActions.isSavingSheet { pendingTermination = false }
                 present(controller)
             }
             return

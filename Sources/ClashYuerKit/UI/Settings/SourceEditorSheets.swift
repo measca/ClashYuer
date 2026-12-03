@@ -53,6 +53,7 @@ struct SourceCreationSheet: View {
     let mode: SourceCreateMode
     var previewSettings: AppSettings? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.featureWindowActions) private var windowActions
 
     @State private var name = ""
     @State private var urlText = ""
@@ -261,9 +262,14 @@ struct SourceCreationSheet: View {
     }
 
     private func submit() async {
+        guard !submitting else { return }
         submitting = true
+        windowActions?.isSavingSheet = true
         errorText = nil
-        defer { submitting = false }
+        defer {
+            submitting = false
+            windowActions?.isSavingSheet = false
+        }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedKey = ageKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -330,6 +336,7 @@ struct SourceEditorSheet: View {
     var previewSettings: AppSettings? = nil
     var hasWindowDraftChanges: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.featureWindowActions) private var windowActions
 
     @State private var name = ""
     @State private var urlText = ""
@@ -431,6 +438,7 @@ struct SourceEditorSheet: View {
                 overrideReferencesSection
                 globalOverridesSection
             }
+            .disabled(saving)
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
 
@@ -675,9 +683,14 @@ struct SourceEditorSheet: View {
     }
 
     private func save() async {
+        guard !saving else { return }
         saving = true
+        windowActions?.isSavingSheet = true
         errorText = nil
-        defer { saving = false }
+        defer {
+            saving = false
+            windowActions?.isSavingSheet = false
+        }
 
         var updated = state.subscriptions.first(where: { $0.id == subscription.id }) ?? subscription
         updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -19,8 +19,7 @@ struct LogsWindowView: View {
     @State private var confirmingClear = false
     @State private var availableSources: [String] = ["core", "app", "helper"]
     @State private var filteredLogs: [LogEntry] = []
-    @State private var lastFilterCriteriaSignature: String = ""
-    @State private var lastProcessedTailID: UInt64?
+    @State private var filteredIDsHash = 0
 
     init(state: AppState) { self.state = state }
 
@@ -58,8 +57,9 @@ struct LogsWindowView: View {
         excludedSources: Set<String>,
         selectedLevels: Set<LogLevel>,
         rawQuery: String
-    ) -> ([LogEntry], [String]) {
+    ) -> ([LogEntry], [String], Int) {
         var sourceSet = Set(allKnownSources)
+        var ids = Hasher()
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var matched: [LogEntry] = []
         matched.reserveCapacity(min(entries.count, 256))
@@ -70,10 +70,11 @@ struct LogsWindowView: View {
                 normalizedQuery: q)
             {
                 matched.append(entry)
+                ids.combine(entry.id)
             }
         }
         let nextSources = allKnownSources + sourceSet.subtracting(allKnownSources).sorted()
-        return (matched, nextSources)
+        return (matched, nextSources, ids.finalize())
     }
 
     private var hasFilters: Bool {
@@ -161,7 +162,7 @@ struct LogsWindowView: View {
                 hasher.combine(visible.count)
                 hasher.combine(headID)
                 hasher.combine(tailID)
-                hasher.combine(lastFilterCriteriaSignature)
+                hasher.combine(hasFilters ? filteredIDsHash : 0)
                 hasher.combine(isDark)
                 hasher.combine(isEN)
                 if visible.count > 2 {
@@ -278,60 +279,21 @@ struct LogsWindowView: View {
             id:
                 "\(baseEntries.count)|\(baseEntries.last?.id ?? 0)|\(excludedSources.sorted().joined(separator: ","))|\(selectedLevels.map(\.rawValue).sorted().joined(separator: ","))|\(debouncedSearch)|\(followsLatest)"
         ) {
-            let entries = baseEntries
-            let excluded = excludedSources
-            let levels = selectedLevels
-            let query = debouncedSearch
-            let criteriaSig =
-                "\(excluded.sorted().joined(separator: ","))|\(levels.map(\.rawValue).sorted().joined(separator: ","))|\(query)|\(followsLatest)"
-            let needFiltered =
-                !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !excluded.isEmpty
-                || levels.count < LogLevel.allCases.count
-
-            if !needFiltered {
-                if let latestSource = entries.last?.source, !availableSources.contains(latestSource) {
-                    availableSources = availableSources + [latestSource]
+            guard hasFilters else {
+                if let latestSource = baseEntries.last?.source, !availableSources.contains(latestSource) {
+                    availableSources.append(latestSource)
                 }
                 if !filteredLogs.isEmpty { filteredLogs = [] }
-                lastFilterCriteriaSignature = criteriaSig
-                lastProcessedTailID = entries.last?.id
                 hasCompletedInitialFilter = true
                 return
             }
 
-            if criteriaSig == lastFilterCriteriaSignature,
-                let prevTail = lastProcessedTailID,
-                let currentTail = entries.last?.id,
-                currentTail >= prevTail,
-                hasCompletedInitialFilter
-            {
-                if currentTail == prevTail { return }
-                let firstValidID = entries.first?.id ?? 0
-                let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                let deltaEntries = entries.filter { $0.id > prevTail }
-                var newSources = availableSources
-                for entry in deltaEntries where !newSources.contains(entry.source) {
-                    newSources.append(entry.source)
-                }
-                let deltaMatches = deltaEntries.filter {
-                    Self.matchesFilter(
-                        entry: $0,
-                        excludedSources: excluded,
-                        selectedLevels: levels,
-                        normalizedQuery: normalizedQuery)
-                }
-                var updated = filteredLogs.filter { $0.id >= firstValidID }
-                updated.append(contentsOf: deltaMatches)
-                if newSources != availableSources { availableSources = newSources }
-                filteredLogs = updated
-                lastProcessedTailID = currentTail
-                return
-            }
-
-            let (matched, nextSources) = await Task.detached(priority: .userInitiated) {
+            let excluded = excludedSources
+            let levels = selectedLevels
+            let query = debouncedSearch
+            let (matched, nextSources, idsHash) = await Task.detached(priority: .userInitiated) {
                 Self.filterLogsFull(
-                    entries: entries,
+                    entries: baseEntries,
                     excludedSources: excluded,
                     selectedLevels: levels,
                     rawQuery: query)
@@ -339,8 +301,7 @@ struct LogsWindowView: View {
             if !Task.isCancelled {
                 if nextSources != availableSources { availableSources = nextSources }
                 filteredLogs = matched
-                lastFilterCriteriaSignature = criteriaSig
-                lastProcessedTailID = entries.last?.id
+                filteredIDsHash = idsHash
                 hasCompletedInitialFilter = true
             }
         }
@@ -352,7 +313,6 @@ struct LogsWindowView: View {
                 followsLatest = true
                 frozenLogs = nil
                 filteredLogs = []
-                lastProcessedTailID = nil
                 state.telemetry.clearDisplayedLogs()
             }
             Button(en ? "Cancel" : "取消", role: .cancel) {}

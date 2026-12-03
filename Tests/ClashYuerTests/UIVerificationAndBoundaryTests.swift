@@ -543,32 +543,30 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         weak var weakEditor: CodeEditorTextView?
         weak var weakStorage: NSTextStorage?
         weak var weakUndo: UndoManager?
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                var textBuf = "mode: rule\nrules:\n  - MATCH,DIRECT\n"
-                let binding = Binding(get: { textBuf }, set: { textBuf = $0 })
-                let host = NSHostingView(
-                    rootView: AnyView(NativeYAMLEditor(text: binding, syntax: .yaml, readOnly: false)))
-                let hostWin = NSWindow(
-                    contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
-                    styleMask: [.titled], backing: .buffered, defer: false)
-                hostWin.isReleasedWhenClosed = false
-                hostWin.contentView = host
-                host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        try autoreleasepool {
+            var textBuf = "mode: rule\nrules:\n  - MATCH,DIRECT\n"
+            let binding = Binding(get: { textBuf }, set: { textBuf = $0 })
+            let editor = NativeYAMLEditor(text: binding)
+            let host = NSHostingView(rootView: AnyView(editor.disabled(false)))
+            let hostWin = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            hostWin.isReleasedWhenClosed = false
+            hostWin.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
 
-                if let tv = firstView(CodeEditorTextView.self, in: host) {
-                    XCTAssertNil(tv.textLayoutManager, "Editor must initialize directly in TextKit 1")
-                    XCTAssertEqual(tv.layoutManager?.allowsNonContiguousLayout, false)
-                    tv.undoManager?.registerUndo(withTarget: tv) { $0.string = "undo" }
-                    weakUndo = tv.undoManager
-                    weakEditor = tv
-                    weakStorage = tv.textStorage
-                } else {
-                    XCTFail("Expected mounted CodeEditorTextView")
-                }
-                SwiftUIHostLifecycle.tearDownWindowContent(of: hostWin)
-                hostWin.close()
+            let tv = try XCTUnwrap(firstView(CodeEditorTextView.self, in: host))
+            XCTAssertNil(tv.textLayoutManager, "Editor must initialize directly in TextKit 1")
+            XCTAssertEqual(tv.layoutManager?.allowsNonContiguousLayout, false)
+            tv.undoManager?.registerUndo(withTarget: tv) { $0.string = "undo" }
+            weakUndo = tv.undoManager
+            weakEditor = tv
+            weakStorage = tv.textStorage
+            for disabled in [true, false] {
+                host.rootView = AnyView(editor.disabled(disabled))
+                host.layoutSubtreeIfNeeded()
+                XCTAssertEqual(tv.isEditable, !disabled)
             }
         }
         for _ in 0..<24 where weakEditor != nil || weakStorage != nil || weakUndo != nil {
@@ -629,6 +627,8 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         // 1. Draft edits stay isolated until staged
         let draft = OverridesDraftModel()
+            SwiftUIHostLifecycle.tearDownWindowContent(of: hostWin)
+            hostWin.close()
         draft.loadIfNeeded(from: state)
         XCTAssertFalse(draft.isDirty)
         let originalGlobalYAML = draft.yamlForEditing(id: savedGlobalID, storage: storage)
@@ -892,15 +892,17 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         statusBar.closePopover()
         XCTAssertFalse(statusBar.isPopoverContentMountedForTesting)
         XCTAssertTrue(state.proxySession.groups.isEmpty)
-
-        // Rapid open -> immediate synchronous close must reset optimistic `isRefreshing` flag
+        XCTAssertIdentical(statusBar.localPopoverEventHandler(escape), escape)
         statusBar.togglePopover()
         XCTAssertTrue(state.proxySession.isRefreshing)
-        statusBar.closePopover()
-        XCTAssertFalse(
-            state.proxySession.isRefreshing,
-            "Closing popover before async refresh starts must reset isRefreshing"
-        )
+        let escape = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false, keyCode: 53))
+        XCTAssertNil(statusBar.localPopoverEventHandler(escape))
+        XCTAssertFalse(state.proxySession.isRefreshing)
 
         for _ in 0..<4 {
             statusBar.togglePopover()

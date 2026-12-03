@@ -16,6 +16,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private var popoverOpenedAt: ContinuousClock.Instant?
     private var globalDismissMonitor: Any?
     private var localDismissMonitor: Any?
+    private(set) lazy var localPopoverEventHandler: (NSEvent) -> NSEvent? = { [weak self] event in
+        guard let self else { return event }
+        return self.handleLocalPopoverEvent(event)
+    }
     private var resignActiveObserver: NSObjectProtocol?
     private var resignRecheckTask: Task<Void, Never>?
     private var openPopoverTask: Task<Void, Never>?
@@ -152,11 +156,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             }
         }
 
-        localDismissMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown,
-        ]) { [weak self] event in
-            self?.handleLocalPopoverEvent(event) ?? event
-        }
+        localDismissMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [
+                .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown,
+            ], handler: localPopoverEventHandler)
 
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
@@ -284,7 +287,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     var isPopoverContentMountedForTesting: Bool { popoverShell.isContentMounted }
     var activePopoverHostedViewForTesting: NSView? { popoverShell.activeHostedViewForTesting }
 
-    func handleLocalPopoverEvent(_ event: NSEvent) -> NSEvent? {
+    private func handleLocalPopoverEvent(_ event: NSEvent) -> NSEvent? {
         guard popoverShell.isShown else { return event }
         let auxWins = auxiliaryWindowsProvider?() ?? []
         if let win = event.window, auxWins.contains(where: { $0 === win }) { return event }
