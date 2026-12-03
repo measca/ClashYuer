@@ -336,34 +336,102 @@ enum SystemServices {
             english: en)
     }
 
+    typealias UninstallResult = (status: HelperAuthorizationStatus, cancelled: Bool, error: String?)
+
     @MainActor
-    static func uninstallHelperInteractive(english en: Bool) async -> (
-        status: HelperAuthorizationStatus, cancelled: Bool, error: String?
-    ) {
-        var errMsg: String?
+    static func uninstallHelper(
+        in state: AppState, remove: @MainActor (Bool) async -> UninstallResult = uninstallHelperInteractive
+    ) async -> String? {
+        guard !state.helperState.isBusy else { return nil }
+        state.helperState.isBusy = true
+        defer { state.helperState.isBusy = false }
+        return await state.coreOps.settingsGate.withLockUncancellable {
+            await state.coreOps.waitUntilIdle()
+            guard !state.coreOps.isLocked, !state.isShuttingDown, !Task.isCancelled else {
+                return CoreOperationCoordinator.abortedSyncError
+            }
+            let previous = state.coreState.runningInfo
+            state.coreOps.pushStopRequest()
+            let resumeGeneration = state.coreOps.stopGeneration &+ (previous?.tunEnabled == true ? 1 : 0)
+            @MainActor func removeAfterCleanup() async throws -> Bool {
+                defer { state.coreOps.popStopRequest() }
+                if previous?.tunEnabled == true, let failure = await state.stopCore() {
+                    throw AppError.helper(failure)
+                }
+                if let failure = await state.networkManager.cleanupAll() { throw AppError.helper(failure) }
+                if SystemNetworkManager.hasResidualBaseline {
+                    try await state.networkManager.restoreResidualOnLaunch(timeoutSeconds: 5)
+                }
+                guard !state.isShuttingDown, !Task.isCancelled else { return false }
+                let result = await remove(state.language == .english)
+                state.helperState.applyUpdatedStatus(result.status)
+                if let error = result.error { throw AppError.helper(error) }
+                return !result.cancelled
+            }
+            var failures: [String] = []
+            do {
+                if try await removeAfterCleanup() {
+                    state.settings.systemProxy.enabled = false
+                    state.settings.tunEnabled = false
+                    state.coreOps.lastSyncedSettings.systemProxy.enabled = false
+                    state.coreOps.lastSyncedSettings.tunEnabled = false
+                    do { try await state.storage.saveStateConfirmed(state.persistableData) } catch {
+                        state.saveData()
+                        return state.reportError(error, showToast: false)
+                    }
+                    state.appendLog(.info, "Privileged Helper uninstalled.", source: "helper")
+                    state.showToast(state.tr("特权助手已卸载", "Privileged Helper uninstalled."))
+                    return nil
+                }
+            } catch { failures.append(error.localizedDescription) }
+            if let previous, state.coreOps.stopGeneration == resumeGeneration,
+                !state.isShuttingDown, !state.coreOps.stopRequested, !Task.isCancelled,
+                state.selectedInstallationID == previous.installationID,
+                state.selectedSubscriptionID == previous.subscriptionID
+            {
+                if let running = state.coreState.runningInfo {
+                    do { try await state.syncNetworkBindings(for: running) } catch {
+                        failures.append(error.localizedDescription)
+                    }
+                } else if previous.tunEnabled {
+                    let ready = await state.ensureHelperReady(
+                        featureZh: "TUN", featureEn: "TUN", interactive: false)
+                    if !ready {
+                        failures.append(
+                            state.tr(
+                                "特权助手不可用，未能恢复 TUN。", "The helper is unavailable. TUN could not be restored."))
+                    } else if state.coreOps.stopGeneration == resumeGeneration, !state.coreOps.isLocked,
+                        state.selectedInstallationID == previous.installationID,
+                        state.selectedSubscriptionID == previous.subscriptionID, !state.coreState.isRunning,
+                        let error = await state.startCore(showErrorToast: false)
+                    {
+                        failures.append(error)
+                    }
+                }
+            }
+            guard !failures.isEmpty else { return nil }
+            return state.reportError(AppError.helper(failures.joined(separator: "\n")), showToast: false)
+        }
+    }
+
+    @MainActor
+    private static func uninstallHelperInteractive(english en: Bool) async -> UninstallResult {
+        if hasInstalledLocalHelperFiles() {
+            let local = await uninstallLocalHelperWithAdminPrompt(english: en, isMigrationCleanup: false)
+            if local.cancelled || local.error != nil {
+                return (helperDaemonStatus(), local.cancelled, local.error)
+            }
+        }
         if helperServerSigningRequirement() != nil {
-            let plist = HelperProductIdentity.serviceIdentifier + ".plist"
-            let service = SMAppService.daemon(plistName: plist)
+            let service = SMAppService.daemon(plistName: HelperProductIdentity.serviceIdentifier + ".plist")
             if service.status == .enabled || service.status == .requiresApproval {
-                do {
-                    try await service.unregister()
-                } catch {
-                    errMsg = error.localizedDescription
+                do { try await service.unregister() } catch {
+                    return (helperDaemonStatus(), false, error.localizedDescription)
                 }
             }
         }
-        if hasInstalledLocalHelperFiles() {
-            let localResult = await uninstallLocalHelperWithAdminPrompt(
-                english: en, isMigrationCleanup: false)
-            if localResult.cancelled {
-                return (helperDaemonStatus(), true, nil)
-            }
-            if let localErr = localResult.error {
-                errMsg = errMsg ?? localErr
-            }
-        }
         installedHelperCache.withLock { $0 = nil }
-        return (helperDaemonStatus(), false, errMsg)
+        return (helperDaemonStatus(), false, nil)
     }
 
     @MainActor

@@ -337,42 +337,42 @@ struct DarwinHelperTunNetworkSystemCalls: HelperTunNetworkSystemCalls {
 
         try withRouteSocket(family: AF_UNSPEC) { routeFD in
             for change in changes {
-                switch change {
-                case .address, .ipv6(.address):
-                    try add(change, on: interface)
-                case .route(let r4):
-                    try Self.writeRoute(
-                        r4, on: interface, type: RTM_ADD, seq: seq, descriptor: routeFD, ignoreExists: true)
-                    seq &+= 1
-                case .ipv6(.route(let r6)):
-                    try Self.writeIPv6Route(
-                        r6, on: interface, type: RTM_ADD, seq: seq, descriptor: routeFD, ignoreExists: true)
-                    seq &+= 1
+                try recordAdd(change, on: interface, written: &written) {
+                    switch change {
+                    case .address, .ipv6(.address):
+                        try add(change, on: interface)
+                    case .route(let r4):
+                        try Self.writeRoute(r4, on: interface, type: RTM_ADD, seq: seq, descriptor: routeFD)
+                    case .ipv6(.route(let r6)):
+                        try Self.writeIPv6Route(
+                            r6, on: interface, type: RTM_ADD, seq: seq, descriptor: routeFD)
+                    }
                 }
-                written.append(change)
+                seq &+= 1
             }
         }
         try ensureInterfaceUp(on: interface.name)
     }
 
     func rollbackBatch(
-        _ changes: [HelperTunNetworkChange],
+        _ changes: inout [HelperTunNetworkChange],
         on interface: HelperTunInterfaceIdentity
-    ) {
+    ) throws {
         var seq: Int32 = 1
-        try? withRouteSocket(family: AF_UNSPEC) { routeFD in
-            for item in changes {
+        try withRouteSocket(family: AF_UNSPEC) { routeFD in
+            while let item = changes.last {
                 switch item {
                 case .address, .ipv6(.address):
-                    try? delete(item, on: interface)
+                    try delete(item, on: interface)
                 case .route(let r4):
-                    try? Self.writeRoute(r4, on: interface, type: RTM_DELETE, seq: seq, descriptor: routeFD)
+                    try Self.writeRoute(r4, on: interface, type: RTM_DELETE, seq: seq, descriptor: routeFD)
                     seq &+= 1
                 case .ipv6(.route(let r6)):
-                    try? Self.writeIPv6Route(
+                    try Self.writeIPv6Route(
                         r6, on: interface, type: RTM_DELETE, seq: seq, descriptor: routeFD)
                     seq &+= 1
                 }
+                changes.removeLast()
             }
         }
     }
@@ -382,8 +382,7 @@ struct DarwinHelperTunNetworkSystemCalls: HelperTunNetworkSystemCalls {
         on interface: HelperTunInterfaceIdentity,
         type: Int32,
         seq: Int32,
-        descriptor: Int32,
-        ignoreExists: Bool = false
+        descriptor: Int32
     ) throws {
         let (count, expectedCount) = HelperTunRouteMessages.withEncodedRequest(
             route, index: UInt16(interface.index), type: type, seq: seq
@@ -393,7 +392,6 @@ struct DarwinHelperTunNetworkSystemCalls: HelperTunNetworkSystemCalls {
         guard count >= 0 else {
             let failure = errno
             if type == RTM_ADD && failure == EEXIST {
-                if ignoreExists { return }
                 throw tunNetworkFault(.resourceOccupied, "The IPv4 route already exists")
             }
             if type == RTM_DELETE && failure == ESRCH { return }
@@ -410,8 +408,7 @@ struct DarwinHelperTunNetworkSystemCalls: HelperTunNetworkSystemCalls {
         on interface: HelperTunInterfaceIdentity,
         type: Int32,
         seq: Int32,
-        descriptor: Int32,
-        ignoreExists: Bool = false
+        descriptor: Int32
     ) throws {
         let (count, expectedCount) = HelperTunRouteMessages.withEncodedIPv6Request(
             route, index: UInt16(interface.index), type: type, seq: seq
@@ -421,7 +418,6 @@ struct DarwinHelperTunNetworkSystemCalls: HelperTunNetworkSystemCalls {
         guard count >= 0 else {
             let failure = errno
             if type == RTM_ADD {
-                if failure == EEXIST && ignoreExists { return }
                 throw ipv6AddFault("write(RTM_ADD IPv6)", errno: failure)
             }
             if type == RTM_DELETE && failure == ESRCH { return }
@@ -558,18 +554,33 @@ enum HelperTunRouteMessages {
         withEncodedIPv6Request(route, index: index, type: type, seq: seq) { Array($0) }
     }
 
+    /// The first requested address at or above a network is sufficient to test containment.
+    /// Keep one address per request instead of materializing every possible IPv6 ancestor.
+    private static func containsTarget<Address: FixedWidthInteger>(
+        network: Address, mask: Address, sorted: [Address]
+    ) -> Bool {
+        var low = 0
+        var high = sorted.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if sorted[middle] < network { low = middle + 1 } else { high = middle }
+        }
+        return low < sorted.count && (sorted[low] & mask) == network
+    }
+
     static func index(
         in bytes: ArraySlice<UInt8>,
         onlyPrefixes: Set<TunIPv4Prefix>? = nil,
-        includeBroadCaptureRoutes: Bool = false
+        includeConflictingRoutes: Bool = false
     ) throws -> [TunIPv4Prefix: [HelperTunRouteEntry]] {
         try bytes.withUnsafeBytes { raw in
             var offset = 0
             var table: [TunIPv4Prefix: [HelperTunRouteEntry]] = [:]
-            if let onlyPrefixes {
-                table.reserveCapacity(onlyPrefixes.count + 4)
-            }
+            let targets = includeConflictingRoutes ? onlyPrefixes?.map(\.rawAddress).sorted() ?? [] : []
             let headerLength = MemoryLayout<rt_msghdr2>.size
+            if let onlyPrefixes {
+                table.reserveCapacity(min(onlyPrefixes.count + 4, raw.count / headerLength))
+            }
             while offset < raw.count {
                 guard raw.count - offset >= headerLength else { throw invalidRouteSnapshot("IPv4") }
                 let header = raw.loadUnaligned(fromByteOffset: offset, as: rt_msghdr2.self)
@@ -606,6 +617,9 @@ enum HelperTunRouteMessages {
                     switch slot {
                     case RTAX_DST: destination = address(in: raw, offset: cursor, size: size)
                     case RTAX_GATEWAY: gateway = address(in: raw, offset: cursor, size: size)
+                    case RTAX_IFA where gateway == nil && header.rtm_flags & RTF_STATIC != 0:
+                        // Direct static routes use AF_LINK for the gateway and carry the bound IP in RTA_IFA.
+                        gateway = address(in: raw, offset: cursor, size: size)
                     case RTAX_NETMASK: mask = readNetmask(in: raw, offset: cursor, size: size)
                     default: break
                     }
@@ -620,7 +634,8 @@ enum HelperTunRouteMessages {
                     let prefix = TunIPv4Prefix(rawAddress: destination & mask, length: prefixLen),
                     onlyPrefixes == nil
                         || onlyPrefixes!.contains(prefix)
-                        || (includeBroadCaptureRoutes && prefixLen <= 4)
+                        || (includeConflictingRoutes && prefixLen <= 4)
+                        || containsTarget(network: prefix.rawAddress, mask: mask, sorted: targets)
                 {
                     table[prefix, default: []].append(
                         .init(interfaceIndex: header.rtm_index, gateway: gateway, flags: header.rtm_flags))
@@ -641,15 +656,16 @@ enum HelperTunRouteMessages {
         in bytes: ArraySlice<UInt8>,
         interfaceIndex: UInt16? = nil,
         onlyKeys: Set<HelperTunIPv6RouteKey>? = nil,
-        includeBroadCaptureRoutes: Bool = false
+        includeConflictingRoutes: Bool = false
     ) throws -> [HelperTunIPv6RouteKey: [HelperTunIPv6RouteEntry]] {
         try bytes.withUnsafeBytes { raw in
             var offset = 0
             var table: [HelperTunIPv6RouteKey: [HelperTunIPv6RouteEntry]] = [:]
-            if let onlyKeys {
-                table.reserveCapacity(onlyKeys.count + 4)
-            }
+            let targets = includeConflictingRoutes ? onlyKeys?.map(\.network.value).sorted() ?? [] : []
             let headerLength = MemoryLayout<rt_msghdr2>.size
+            if let onlyKeys {
+                table.reserveCapacity(min(onlyKeys.count + 4, raw.count / headerLength))
+            }
             while offset < raw.count {
                 guard raw.count - offset >= headerLength else { throw invalidRouteSnapshot("IPv6") }
                 let header = raw.loadUnaligned(fromByteOffset: offset, as: rt_msghdr2.self)
@@ -677,7 +693,10 @@ enum HelperTunRouteMessages {
                         network: entry.destination, prefixLength: entry.prefixLength)
                     if onlyKeys == nil
                         || onlyKeys!.contains(key)
-                        || (includeBroadCaptureRoutes && entry.prefixLength <= 4)
+                        || (includeConflictingRoutes && entry.prefixLength <= 4)
+                        || containsTarget(
+                            network: key.network.value,
+                            mask: HelperTunIPv6Value.netmask(entry.prefixLength).value, sorted: targets)
                     {
                         table[key, default: []].append(entry.route)
                     }
@@ -717,6 +736,8 @@ enum HelperTunRouteMessages {
                 destination = HelperTunIPv6Sockaddr.endpoint(
                     in: address, defaultScope: UInt32(header.rtm_index))
             case RTAX_GATEWAY:
+                gateway = HelperTunIPv6Sockaddr.address(in: address, on: UInt32(header.rtm_index))
+            case RTAX_IFA where gateway == nil && header.rtm_flags & RTF_STATIC != 0:
                 gateway = HelperTunIPv6Sockaddr.address(in: address, on: UInt32(header.rtm_index))
             case RTAX_NETMASK:
                 guard let length = HelperTunIPv6Sockaddr.prefixLength(in: address) else { return nil }

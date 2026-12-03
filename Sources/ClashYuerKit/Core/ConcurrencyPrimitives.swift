@@ -92,6 +92,8 @@ final class AsyncSerialGate: Sendable {
 
     private let state = Mutex(State())
 
+    var hasWaitersForTesting: Bool { state.withLock { !$0.waiters.isEmpty } }
+
     func withLock<T: Sendable>(
         isolation: isolated (any Actor)? = #isolation,
         _ operation: () async throws -> T
@@ -275,6 +277,7 @@ struct CoreRecoveryPoint {
     private let subscriptionID: UUID?
     private let installationID: UUID?
     private let compiledSHA256: String?
+    private let observedConfig: CoreObservedConfig?
     private let stopGeneration: UInt64
     private let completedStopGeneration: UInt64
 
@@ -282,6 +285,7 @@ struct CoreRecoveryPoint {
         subscriptionID = state.coreState.runningInfo?.subscriptionID
         installationID = state.coreState.runningInfo?.installationID
         compiledSHA256 = state.coreState.runningInfo?.compiledSHA256
+        observedConfig = state.coreState.runningInfo?.observedConfig
         stopGeneration = state.coreOps.stopGeneration
         completedStopGeneration = state.coreOps.completedStopGeneration
     }
@@ -300,8 +304,10 @@ struct CoreRecoveryPoint {
         switch state.coreState {
         case .failed where stopGeneration == state.coreOps.stopGeneration: break
         case .running(let info)
-        where restoreChangedConfig && info.compiledSHA256 != compiledSHA256
-            && canRestoreRunningService(in: state):
+        where restoreChangedConfig && completedStopGeneration == state.coreOps.completedStopGeneration
+            && (info.compiledSHA256 != compiledSHA256 || info.subscriptionID != subscriptionID
+                || info.installationID != installationID || info.observedConfig.mode != observedConfig?.mode
+                || info.observedConfig.logLevel != observedConfig?.logLevel):
             break
         default: return failure
         }
@@ -329,6 +335,7 @@ struct CoreRecoveryPoint {
 @MainActor
 final class SettingsProxyTransaction {
     var needsSync = false
+    var attemptedDNSSync = false
     private(set) var attemptedWrite = false
 
     func commit(
@@ -351,6 +358,13 @@ final class SettingsProxyTransaction {
                 restoring
                 ? info != nil && !state.isShuttingDown && !state.coreOps.stopRequested
                 : info != nil || !target.enabled
+            if restoring, attemptedDNSSync, canApply, let info {
+                do {
+                    try await state.networkManager.applyAutoDNSIfNeeded(
+                        enabled: state.settings.tun.autoDNS, allowed: info.autoDNSAllowed,
+                        dnsServers: info.tunDNSServers)
+                } catch { errors.append(error.localizedDescription) }
+            }
             if shouldApply && canApply {
                 attemptedWrite = true
                 do {
@@ -405,6 +419,8 @@ final class CoreOperationCoordinator {
     private var settingsWindowSave: Task<Void, Never>?
     private(set) var discardSettingsWindowSaveRequested = false
     var settingsForBackgroundSaves: AppSettings?
+    enum BackgroundSaveState { case idle, deferred, requested }
+    var backgroundSaveState: BackgroundSaveState = .idle
     var settingsProxyTransaction: SettingsProxyTransaction?
     private(set) var isShuttingDown = false
     var lastStateSequence: UInt64 = 0

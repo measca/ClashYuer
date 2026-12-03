@@ -67,6 +67,7 @@ struct RoutingWindowView: View {
     @State private var hasCompletedInitialFilter = false
     @State private var loadError: String?
     @State private var loadGeneration: UInt64 = 0
+    @State private var rulesIdentity: CoreRunState.RoutingIdentity?
 
     init(state: AppState) { self.state = state }
 
@@ -255,6 +256,7 @@ struct RoutingWindowView: View {
             let buildGroups = groupByPolicy
             let collapsed = collapsedPolicies
             let snapshot = allRules
+            let identity = rulesIdentity
             if !query.isEmpty {
                 try? await Task.sleep(for: .milliseconds(120))
                 if Task.isCancelled { return }
@@ -303,7 +305,7 @@ struct RoutingWindowView: View {
                 }
                 return (isUnfiltered ? nil : matched, rows, groupOrder.count, counts)
             }.value
-            if !Task.isCancelled {
+            if !Task.isCancelled, rulesIdentity == identity {
                 filteredSubset = computed.0
                 displayRows = computed.1
                 groupCount = computed.2
@@ -372,20 +374,26 @@ struct RoutingWindowView: View {
     private func reloadRules() async {
         loadGeneration &+= 1
         let gen = loadGeneration
-        guard let session = await state.coreManager.session() else {
-            guard loadGeneration == gen else { return }
+        let identity = state.coreState.routingIdentity
+        if rulesIdentity != identity {
+            rulesIdentity = identity
+            loading = false
             allRules = []
             filteredSubset = nil
             displayRows = []
             groupCount = 0
             policies = []
+            categoryCounts = [:]
+            collapsedPolicies = []
             selectedPolicy = nil
             loadError = nil
             hasCompletedInitialFilter = true
             rulesRevision &+= 1
             displayRevision &+= 1
-            return
         }
+        guard let identity, let session = await state.coreManager.session(),
+            loadGeneration == gen, state.coreState.routingIdentity == identity, !Task.isCancelled
+        else { return }
         loading = true
         loadError = nil
         defer {
@@ -395,7 +403,9 @@ struct RoutingWindowView: View {
         }
         do {
             let fetched = try await session.routingRules()
-            guard loadGeneration == gen else { return }
+            guard loadGeneration == gen, state.coreState.routingIdentity == identity, !Task.isCancelled else {
+                return
+            }
             allRules = fetched
             if fetched.isEmpty {
                 filteredSubset = nil
@@ -412,7 +422,9 @@ struct RoutingWindowView: View {
             }
             rulesRevision &+= 1
         } catch {
-            guard loadGeneration == gen else { return }
+            guard loadGeneration == gen, state.coreState.routingIdentity == identity, !Task.isCancelled else {
+                return
+            }
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             loadError = msg
             if !allRules.isEmpty {

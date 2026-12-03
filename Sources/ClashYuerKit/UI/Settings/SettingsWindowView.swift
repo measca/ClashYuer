@@ -185,11 +185,10 @@ struct SettingsWindowView: View {
             loadLazyTabStateIfNeeded(for: newTab)
             showingValidationPopover = false
         }
-        .onChange(of: draft.proxy.ipv6) { _, ipv6On in
-            let minMTU = ipv6On ? 1280 : 576
+        .onChange(of: draft.tunMTURange) { _, range in
             let candidateText = rawFieldTexts[.tunMTU] ?? String(draft.tun.mtu)
             if let parsed = Int(candidateText.trimmingCharacters(in: .whitespaces)),
-                (minMTU...65535).contains(parsed)
+                range.contains(parsed)
             {
                 draft.tun.mtu = parsed
                 rawFieldTexts.removeValue(forKey: .tunMTU)
@@ -197,7 +196,7 @@ struct SettingsWindowView: View {
             } else {
                 rawFieldTexts[.tunMTU] = candidateText
                 rawFieldErrors[.tunMTU] = state.tr(
-                    "MTU 范围需为 \(minMTU)–65535", "MTU must be \(minMTU)–65535")
+                    "MTU 范围需为 \(range.lowerBound)–65535", "MTU must be \(range.lowerBound)–65535")
             }
         }
         .onChange(of: issues.isEmpty) { _, isEmpty in
@@ -316,7 +315,7 @@ struct SettingsWindowView: View {
             TunSettingsPage(
                 state: state,
                 draft: $draft.tun,
-                ipv6Enabled: draft.proxy.ipv6,
+                mtuRange: draft.tunMTURange,
                 rawFieldTexts: $rawFieldTexts,
                 rawFieldErrors: $rawFieldErrors,
                 onPendingInputChange: { setPendingAddressInput(id: $0, tab: .tun, pending: $1) })

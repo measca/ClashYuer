@@ -4,7 +4,7 @@ public enum HelperProductIdentity {
     public static let name = "ClashYuerHelper"
     public static let serviceIdentifier = "com.clashyuer.helper"
     public static let clientIdentifier = "com.clashyuer"
-    public static let protocolVersion = 11
+    public static let protocolVersion = 13
 }
 
 // MARK: - Faults
@@ -175,7 +175,7 @@ public enum HelperCommand: Codable, Sendable {
     case activateTun(sessionID: UUID)
     case closeTun(sessionID: UUID)
     case cleanupShutdown(corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool)
-    case restoreAll
+    case recoverNetwork(id: UUID, proxyOnly: Bool, sweepProxy: Bool, sweepDNS: Bool)
 }
 
 public enum HelperReply: Codable, Sendable {

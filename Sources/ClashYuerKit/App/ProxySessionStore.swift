@@ -1,3 +1,4 @@
+import ClashYuerHelperProtocol
 import Foundation
 import Observation
 
@@ -14,6 +15,12 @@ final class ProxySessionStore {
     @ObservationIgnored private weak var state: AppState?
     @ObservationIgnored var releaseWhenHidden = false
     @ObservationIgnored private(set) var replayingSubscriptionID: UUID?
+    // nil retries all persisted choices, an empty set accepts the live selections.
+    @ObservationIgnored private var pendingReplayGroups: Set<String>? = []
+    @ObservationIgnored private var checkedMissingChoices = false
+    @ObservationIgnored private var replayRetryTask: Task<Void, Never>?
+    private let selectionGate = AsyncSerialGate()
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
     @ObservationIgnored private var latencyGeneration: UInt64 = 0
     @ObservationIgnored private var sessionTimedOutNodes: Set<String> = []
     @ObservationIgnored private var testingProxyCounts: [String: Int] = [:]
@@ -32,6 +39,7 @@ final class ProxySessionStore {
     }
 
     func markReplaying(subscriptionID: UUID?) {
+        refreshGeneration &+= 1
         replayingSubscriptionID = subscriptionID
     }
 
@@ -41,22 +49,39 @@ final class ProxySessionStore {
         }
     }
 
-    func resetSessionTimeouts() {
+    func resetSession() {
+        cancelActiveTasks()
+        if !groups.isEmpty { groups.removeAll() }
+        replayRetryTask?.cancel()
+        replayRetryTask = nil
+        pendingReplayGroups = []
+        checkedMissingChoices = false
+        refreshGeneration &+= 1
+        isRefreshing = false
         sessionTimedOutNodes.removeAll()
         cachedRuleGroupCount = 0
         cachedHasGlobalGroup = false
     }
 
     func releaseTransientData() {
-        cancelActiveTasks()
-        if isRefreshing { isRefreshing = false }
-        if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
+        if state?.isShuttingDown == true {
+            resetSession()
+        } else {
+            cancelActiveTasks()
+            refreshGeneration &+= 1
+            if isRefreshing { isRefreshing = false }
+            if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
+            if pendingReplayGroups?.isEmpty == false { pendingReplayGroups = nil }
+        }
         GroupIconCache.shared.purgeMemoryCache()
     }
 
     // MARK: - Selection & Replay
 
     func triggerSelectProxy(group: String, proxy: String) {
+        guard let state else { return }
+        let sequence = state.coreOps.lastStateSequence
+        let identity = state.coreState.sessionIdentity
         let optimisticSnapshot: (previous: String?, applied: Bool, knownUnchanged: Bool) = {
             guard let idx = groups.firstIndex(where: { $0.name == group }) else {
                 return (nil, false, false)
@@ -68,58 +93,69 @@ final class ProxySessionStore {
         }()
         Task { @MainActor [weak self] in
             await self?.performSelectProxy(
-                group: group, proxy: proxy, optimisticSnapshot: optimisticSnapshot)
+                group: group, proxy: proxy, sequence: sequence, identity: identity,
+                optimisticSnapshot: optimisticSnapshot)
         }
     }
 
     func selectProxy(group: String, proxy: String) async {
+        guard let state else { return }
         let currentSelected =
             groups.first(where: { $0.name == group })?.selected
-            ?? state?.selectedSubscription?.selectedNodes[group]
+            ?? state.selectedSubscription?.selectedNodes[group]
         await performSelectProxy(
-            group: group, proxy: proxy,
+            group: group, proxy: proxy, sequence: state.coreOps.lastStateSequence,
+            identity: state.coreState.sessionIdentity,
             optimisticSnapshot: (previous: nil, applied: false, knownUnchanged: currentSelected == proxy))
     }
 
     private func performSelectProxy(
         group: String,
         proxy: String,
+        sequence: UInt64,
+        identity: CoreRunState.SessionIdentity?,
         optimisticSnapshot: (previous: String?, applied: Bool, knownUnchanged: Bool)
     ) async {
         func rollbackOptimisticSelectionIfNeeded() {
-            guard optimisticSnapshot.applied,
+            guard state?.coreState.sessionIdentity == identity, optimisticSnapshot.applied,
                 let idx = groups.firstIndex(where: { $0.name == group }),
                 groups[idx].selected == proxy
             else { return }
             groups[idx].selected = optimisticSnapshot.previous
         }
 
-        guard let state else {
-            rollbackOptimisticSelectionIfNeeded()
-            return
-        }
-        let targetSubID = state.coreState.runningInfo?.subscriptionID ?? state.selectedSubscriptionID
-        guard let session = await state.coreManager.session() else {
+        guard let state, !state.isShuttingDown, let identity, state.coreState.sessionIdentity == identity,
+            sequence == state.coreOps.lastStateSequence
+        else {
             rollbackOptimisticSelectionIfNeeded()
             return
         }
         do {
-            try await session.selectProxy(group: group, proxy: proxy)
-            if !optimisticSnapshot.knownUnchanged && state.settings.general.autoCloseConnections {
-                let targetGroup = state.settings.general.autoCloseGroupConnectionsOnly ? group : nil
-                try? await session.closeConnections(inGroup: targetGroup)
-            }
-            if let subID = targetSubID,
-                let idx = state.subscriptions.firstIndex(where: { $0.id == subID }),
-                state.subscriptions[idx].selectedNodes[group] != proxy
-            {
-                state.subscriptions[idx].selectedNodes[group] = proxy
-                state.saveData()
+            try await selectionGate.withLock {
+                let cleanupError = try await state.coreManager.selectProxy(
+                    group: group, proxy: proxy, expectedSequence: sequence,
+                    closeConnections: !optimisticSnapshot.knownUnchanged
+                        && state.settings.general.autoCloseConnections,
+                    closeGroupOnly: state.settings.general.autoCloseGroupConnectionsOnly)
+                guard !state.isShuttingDown, state.coreState.sessionIdentity == identity,
+                    sequence == state.coreOps.lastStateSequence
+                else { return }
+                // Invalidate any refresh that read the selection before this user action committed.
+                refreshGeneration &+= 1
+                isRefreshing = false
+                pendingReplayGroups?.remove(group)
+                if let idx = state.subscriptions.firstIndex(where: { $0.id == identity.subscriptionID }),
+                    state.subscriptions[idx].selectedNodes[group] != proxy
+                {
+                    state.subscriptions[idx].selectedNodes[group] = proxy
+                    state.saveData()
+                }
+                if let cleanupError { state.reportError(AppError.network(cleanupError)) }
             }
             await refresh()
         } catch {
             rollbackOptimisticSelectionIfNeeded()
-            state.reportError(error)
+            if (error as? AppError) != .cancelled { state.reportError(error) }
         }
     }
 
@@ -134,6 +170,7 @@ final class ProxySessionStore {
         }
         let isPopoverVisible = state?.isPopoverVisible ?? false
         if releaseWhenHidden && !isPopoverVisible {
+            if pendingReplayGroups?.isEmpty == false { pendingReplayGroups = nil }
             if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
         } else {
             groups = nextGroups
@@ -141,67 +178,150 @@ final class ProxySessionStore {
     }
 
     func loadAndReplay(for subscriptionID: UUID) async {
+        guard let state, !state.isShuttingDown, state.coreState.runningInfo?.subscriptionID == subscriptionID
+        else { return }
+        replayRetryTask?.cancel()
+        replayRetryTask = nil
+        markReplaying(subscriptionID: subscriptionID)
         defer { clearReplayingIfMatching(subscriptionID) }
-        guard let state, let session = await state.coreManager.session() else {
-            groups = []
-            return
-        }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        do {
-            var fetchedGroups = try await session.proxyGroups()
-            if let sub = state.subscriptions.first(where: { $0.id == subscriptionID }) {
-                let pendingSelections: [(group: String, proxy: String)] = fetchedGroups.compactMap { group in
-                    guard group.isSelectable, let desired = sub.selectedNodes[group.name],
-                        desired != group.selected,
-                        group.nodes.contains(where: { $0.name == desired })
-                    else { return nil }
-                    return (group.name, desired)
-                }
-                if !pendingSelections.isEmpty {
-                    let replayedAny = await withTaskGroup(of: Bool.self) { taskGroup in
-                        for item in pendingSelections {
-                            taskGroup.addTask {
-                                (try? await session.selectProxy(group: item.group, proxy: item.proxy)) != nil
-                            }
-                        }
-                        var anySucceeded = false
-                        for await ok in taskGroup where ok { anySucceeded = true }
-                        return anySucceeded
-                    }
-                    if replayedAny, let postReplay = try? await session.proxyGroups() {
-                        fetchedGroups = postReplay
-                    }
-                }
+        pendingReplayGroups = nil
+        checkedMissingChoices = false
+        await loadGroups()
+        guard pendingReplayGroups?.isEmpty != true, !state.isShuttingDown,
+            state.subscriptions.first(where: { $0.id == subscriptionID })?.selectedNodes.isEmpty == false
+        else { return }
+        // Providers can become ready after startup without any further popover interaction.
+        replayRetryTask = Task { @MainActor [weak self] in
+            var delay = 1
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, self.pendingReplayGroups?.isEmpty != true,
+                    self.state?.coreState.runningInfo?.subscriptionID == subscriptionID
+                else { return }
+                await self.refresh()
+                if self.pendingReplayGroups?.isEmpty == true { return }
+                delay = min(delay * 2, 300)
             }
-            let merged = mergeSessionLatencyState(into: fetchedGroups)
-            syncLiveSelectedNodes(from: merged, subscriptionID: subscriptionID)
-            publishOrDropGroups(merged)
-        } catch {
-            state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
         }
     }
 
-    func refresh(syncSelectionRecord: Bool = true) async {
-        guard let state, let session = await state.coreManager.session() else {
-            isRefreshing = false
-            groups = []
+    func refresh() async {
+        guard replayingSubscriptionID == nil else { return }
+        await loadGroups()
+    }
+
+    func retryPendingSelections() async {
+        guard pendingReplayGroups?.isEmpty != true else { return }
+        await refresh()
+    }
+
+    private func loadGroups() async {
+        guard let state, !state.isShuttingDown else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        defer { if generation == refreshGeneration { isRefreshing = false } }
+        let sequence = state.coreOps.lastStateSequence
+        guard let identity = state.coreState.sessionIdentity, let session = await state.coreManager.session()
+        else {
+            if generation == refreshGeneration { groups = [] }
             return
         }
+        func current() -> Bool {
+            generation == refreshGeneration && state.coreState.sessionIdentity == identity
+                && !Task.isCancelled
+        }
+        guard current() else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
         do {
-            let merged = mergeSessionLatencyState(into: try await session.proxyGroups())
-            if syncSelectionRecord,
-                let runningSubID = state.coreState.runningInfo?.subscriptionID,
-                replayingSubscriptionID != runningSubID
+            var fetched = try await session.proxyGroups()
+            guard current() else { return }
+            if !fetched.isEmpty, pendingReplayGroups?.isEmpty != true,
+                let sub = state.subscriptions.first(where: { $0.id == identity.subscriptionID })
             {
-                syncLiveSelectedNodes(from: merged, subscriptionID: runningSubID)
+                var requested: [(String, String)] = []
+                var missing: [String: String] = [:]
+                for group in fetched {
+                    guard group.isSelectable, pendingReplayGroups?.contains(group.name) != false,
+                        let desired = sub.selectedNodes[group.name],
+                        desired != group.selected || group.nodes.isEmpty
+                    else { continue }
+                    if group.nodes.contains(where: { $0.name == desired }) {
+                        requested.append((group.name, desired))
+                    } else {
+                        missing[group.name] = desired
+                    }
+                }
+                var waiting = Set(missing.keys)
+                var checked = checkedMissingChoices
+                if !missing.isEmpty, !checkedMissingChoices {
+                    let configURL = state.storage.runtimeConfigURL
+                    let configured = await Task.detached(priority: .utility) {
+                        Self.pendingConfiguredChoices(missing, configURL: configURL)
+                    }.value
+                    guard current() else { return }
+                    if let configured {
+                        waiting = configured
+                        // Hidden sessions release the group names. Their saved choices have already
+                        // been reconciled with this config, so retries only need the live catalog.
+                        checked = true
+                    }
+                }
+                let failed = try await selectionGate.withLock {
+                    guard current() else { throw AppError.cancelled }
+                    return try await state.coreManager.replaySelections(requested, expectedSequence: sequence)
+                }
+                guard current() else { return }
+                if requested.count > failed.count {
+                    fetched = try await session.proxyGroups()
+                    guard current() else { return }
+                }
+                if !fetched.isEmpty {
+                    pendingReplayGroups = failed.union(waiting)
+                    checkedMissingChoices = checked
+                }
             }
+            let merged = mergeSessionLatencyState(into: fetched)
+            syncLiveSelectedNodes(from: merged, subscriptionID: identity.subscriptionID)
             publishOrDropGroups(merged)
         } catch {
-            state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
+            if current() {
+                state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
+            }
         }
+    }
+
+    // A provider-backed group can expose only its static fallback for an arbitrarily long time.
+    private nonisolated static func pendingConfiguredChoices(_ missing: [String: String], configURL: URL)
+        -> Set<String>?
+    {
+        guard
+            case .success(let data) = SafeFileIO.readRegularFile(
+                atPath: configURL.path, maxBytes: YAMLCodec.maxBytes),
+            let yaml = String(data: data, encoding: .utf8), let config = try? YAMLCodec.parseMapping(yaml)
+        else { return nil }
+        guard case .sequence(let groups) = config["proxy-groups"] else { return [] }
+        let hasProviders: Bool =
+            if case .mapping(let providers) = config["proxy-providers"] { !providers.isEmpty } else { false }
+        var waiting = Set<String>()
+        for case .mapping(let group) in groups {
+            guard case .scalar(.string(let name)) = group["name"], let desired = missing[name] else {
+                continue
+            }
+            let usesProviders: Bool =
+                if case .sequence(let sources) = group["use"] { !sources.isEmpty } else { false }
+            let explicit: Bool =
+                if case .sequence(let proxies) = group["proxies"] {
+                    proxies.contains(.scalar(.string(desired)))
+                } else { false }
+            let includesProviders =
+                hasProviders
+                && (group["include-all"] == .scalar(.boolean(true))
+                    || group["include-all-providers"] == .scalar(.boolean(true)))
+            if explicit || usesProviders || includesProviders {
+                waiting.insert(name)
+            }
+        }
+        return waiting
     }
 
     private func mergeSessionLatencyState(into fetchedGroups: [ProxyGroup]) -> [ProxyGroup] {
@@ -238,17 +358,10 @@ final class ProxySessionStore {
             updatedMap = updatedMap.filter { validSelectableNames.contains($0.key) }
             if updatedMap.count != beforeCount { changed = true }
         }
-        for group in liveGroups where group.isSelectable {
+        for group in liveGroups where group.isSelectable && pendingReplayGroups?.contains(group.name) != true
+        {
             guard let liveSelected = group.selected, !liveSelected.isEmpty else { continue }
             if liveSelected == "COMPATIBLE", updatedMap[group.name] != nil { continue }
-            if let existing = updatedMap[group.name],
-                existing != liveSelected,
-                !group.nodes.contains(where: { $0.name == existing }),
-                group.nodes.count == 1,
-                group.nodes[0].name == "COMPATIBLE" || group.nodes[0].name == "DIRECT"
-            {
-                continue
-            }
             if updatedMap[group.name] != liveSelected {
                 updatedMap[group.name] = liveSelected
                 changed = true

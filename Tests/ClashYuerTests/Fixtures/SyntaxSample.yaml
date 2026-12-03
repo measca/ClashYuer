@@ -1,0 +1,9 @@
+# 顶部注释 🚀
++rules:
+  - DOMAIN-SUFFIX,google.com,🚀 节点选择
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - MATCH,REJECT
+dns!:
+  enable: true
+  port: 1053
+  note: "hello"

@@ -5,13 +5,20 @@ import Foundation
 typealias HelperTunIPv4Prefix = TunIPv4Prefix
 typealias HelperTunIPv6Value = TunIPv6Address
 
-struct HelperTunIPv4InterfaceAddress: Equatable, Sendable {
+private extension TunIPv4Prefix {
+    var splitTunnelParent: Self? {
+        guard length > 0 else { return nil }
+        return Self(rawAddress: rawAddress & TunIPv4.netmask(length - 1), length: length - 1)
+    }
+}
+
+struct HelperTunIPv4InterfaceAddress: Hashable, Sendable {
     let local: UInt32
     let peer: UInt32
     let netmask: UInt32
 }
 
-struct HelperTunIPv4Route: Equatable, Sendable {
+struct HelperTunIPv4Route: Hashable, Sendable {
     let destination: TunIPv4Prefix
     let gateway: UInt32
 
@@ -33,7 +40,7 @@ struct HelperTunIPv4Route: Equatable, Sendable {
     }
 }
 
-struct HelperTunIPv6InterfaceAddress: Equatable, Sendable {
+struct HelperTunIPv6InterfaceAddress: Hashable, Sendable {
     let local: HelperTunIPv6Value
     let prefixLength: UInt8
     let peer: HelperTunIPv6Value?
@@ -60,6 +67,11 @@ struct HelperTunIPv6RouteKey: Hashable, Sendable {
     let network: HelperTunIPv6Value
     let prefixLength: UInt8
 
+    fileprivate var splitTunnelParent: Self? {
+        guard prefixLength > 0 else { return nil }
+        return Self(network: network.masked(to: prefixLength - 1), prefixLength: prefixLength - 1)
+    }
+
     func overlaps(_ other: HelperTunIPv6RouteKey) -> Bool {
         let common = min(prefixLength, other.prefixLength)
         if common == 0 { return true }
@@ -67,7 +79,7 @@ struct HelperTunIPv6RouteKey: Hashable, Sendable {
     }
 }
 
-struct HelperTunIPv6Route: Equatable, Sendable {
+struct HelperTunIPv6Route: Hashable, Sendable {
     let network: HelperTunIPv6Value
     let prefixLength: UInt8
     let nextHop: HelperTunIPv6Value
@@ -119,12 +131,12 @@ struct HelperTunIPv6Route: Equatable, Sendable {
     }
 }
 
-enum HelperTunIPv6Change: Equatable, Sendable {
+enum HelperTunIPv6Change: Hashable, Sendable {
     case address(HelperTunIPv6InterfaceAddress)
     case route(HelperTunIPv6Route)
 }
 
-enum HelperTunNetworkChange: Equatable, Sendable {
+enum HelperTunNetworkChange: Hashable, Sendable {
     case address(HelperTunIPv4InterfaceAddress)
     case route(HelperTunIPv4Route)
     case ipv6(HelperTunIPv6Change)
@@ -203,18 +215,21 @@ struct HelperTunNetworkProfile: Sendable {
 }
 
 enum HelperTunNetworkObservation: Equatable, Sendable {
-    case absent, matches, changed
+    case absent, matches, compatibleDirectRoute, changed
 }
 
 protocol HelperTunNetworkApplying: Sendable {
     func setMTU(_ mtu: UInt16, on interface: HelperTunInterfaceIdentity) throws
     func observe(_ change: HelperTunNetworkChange, on interface: HelperTunInterfaceIdentity) throws
         -> HelperTunNetworkObservation
-    func addBatch(_ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity) throws
-    @discardableResult
-    func reconcileRoutes(_ routes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity) throws
-        -> [HelperTunNetworkChange]
-    func removeBatchIfUnchanged(_ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity)
+    func addBatch(
+        _ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity,
+        owned: inout [HelperTunNetworkChange]) throws
+    func reconcileRoutes(
+        _ routes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity,
+        owned: inout [HelperTunNetworkChange]) throws
+    func removeBatchIfUnchanged(
+        _ changes: inout [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity) throws
 }
 
 /// Consolidated Darwin IPv4 + IPv6 TUN route & address manager (`[5.3]`, `[6.2]`) with `AF_LINK` direct routes (`[1.6]`),
@@ -288,9 +303,10 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                     try calls.routes(matching: expected.destination)
                 }
             guard let entry = entries.first else { return .absent }
-            let requiredFlags = expected.flags
+            let requiredFlags = expected.flags & ~RTF_STATIC
             let forbiddenFlags =
-                RTF_REJECT | RTF_BLACKHOLE | (expected.destination.length < 32 ? RTF_HOST : 0)
+                RTF_GATEWAY | RTF_REJECT | RTF_BLACKHOLE | RTF_DYNAMIC | RTF_MODIFIED
+                | (expected.destination.length < 32 ? RTF_HOST : 0)
             guard entries.count == 1,
                 entry.interfaceIndex == UInt16(interface.index),
                 entry.gateway == nil || entry.gateway == expected.gateway,
@@ -300,7 +316,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             if !interfaceVerified {
                 guard try calls.interface(named: interface.name) == interface else { return .changed }
             }
-            return .matches
+            return entry.flags & RTF_STATIC != 0 ? .matches : .compatibleDirectRoute
 
         case .ipv6(.address(let address)):
             if !interfaceVerified {
@@ -326,9 +342,10 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                     in: snapshot[...], matching: route, interfaceIndex: UInt16(interface.index))
             }
             guard let entry = entries.first else { return .absent }
-            let requiredFlags = route.flags
+            let requiredFlags = route.reject ? route.flags : route.flags & ~RTF_STATIC
             let forbiddenFlags =
-                (route.reject ? 0 : RTF_REJECT) | RTF_BLACKHOLE | (route.prefixLength < 128 ? RTF_HOST : 0)
+                RTF_GATEWAY | RTF_BLACKHOLE | RTF_DYNAMIC | RTF_MODIFIED | (route.reject ? 0 : RTF_REJECT)
+                | (route.network.isScoped ? 0 : RTF_IFSCOPE) | (route.prefixLength < 128 ? RTF_HOST : 0)
             guard entries.count == 1,
                 entry.interfaceIndex == UInt16(interface.index),
                 entry.gateway == nil || entry.gateway == route.nextHop,
@@ -338,7 +355,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             if !interfaceVerified && ipv6RouteIndex == nil {
                 guard try calls.interface(named: interface.name) == interface else { return .changed }
             }
-            return .matches
+            return entry.flags & RTF_STATIC != 0 ? .matches : .compatibleDirectRoute
         }
     }
 
@@ -372,106 +389,76 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
         return (v4, v6)
     }
 
-    private func cachedInterfaceName(
-        forIndex index: UInt16,
-        cache: inout [UInt16: String?]
-    ) -> String? {
-        if let existing = cache[index] {
-            return existing
+    private struct ForeignTunnelRoutes {
+        let ipv4: [TunIPv4Prefix: String]
+        let ipv6: [HelperTunIPv6RouteKey: String]
+        let broadIPv4: [TunIPv4Prefix: String]
+        let broadIPv6: [HelperTunIPv6RouteKey: String]
+
+        init(
+            ipv4: [TunIPv4Prefix: [HelperTunRouteEntry]]?,
+            ipv6: [HelperTunIPv6RouteKey: [HelperTunIPv6RouteEntry]]?,
+            ownIndex: UInt16, calls: any HelperTunNetworkSystemCalls
+        ) {
+            var names: [UInt16: String] = [:]
+            func foreignNames<Key, Entry>(_ table: [Key: [Entry]]?, index: KeyPath<Entry, UInt16>) -> [Key:
+                String]
+            {
+                table?.compactMapValues { entries in
+                    for entry in entries {
+                        let id = entry[keyPath: index]
+                        guard id != ownIndex else { continue }
+                        let name = names[id] ?? calls.interfaceName(forIndex: id) ?? ""
+                        names[id] = name
+                        if DarwinHelperTunNetworkApplying.isTunnelBSDName(name) { return name }
+                    }
+                    return nil
+                } ?? [:]
+            }
+            self.ipv4 = foreignNames(ipv4, index: \.interfaceIndex)
+            self.ipv6 = foreignNames(ipv6, index: \.interfaceIndex)
+            broadIPv4 = self.ipv4.filter { $0.key.length <= 4 }
+            broadIPv6 = self.ipv6.filter { $0.key.prefixLength <= 4 }
         }
-        let resolved = calls.interfaceName(forIndex: index)
-        cache[index] = resolved
-        return resolved
-    }
 
-    private enum ForeignTunnelDisposition {
-        case clear
-        case skipNarrowSplitTunnel
-    }
+        func coveringRoute(_ change: HelperTunNetworkChange) -> (name: String, narrow: Bool)? {
+            func covering<Key>(
+                _ target: Key, in foreign: [Key: String], parent: (Key) -> Key?, isNarrow: (Key) -> Bool
+            ) -> (String, Bool)? {
+                guard !foreign.isEmpty else { return nil }
+                var prefix: Key? = target
+                while let key = prefix {
+                    if let name = foreign[key] { return (name, isNarrow(key)) }
+                    prefix = parent(key)
+                }
+                return nil
+            }
+            switch change {
+            case .route(let route):
+                return covering(route.destination, in: ipv4, parent: \.splitTunnelParent) { $0.length >= 8 }
+            case .ipv6(.route(let route)):
+                return covering(route.key, in: ipv6, parent: \.splitTunnelParent) { $0.prefixLength >= 16 }
+            default: return nil
+            }
+        }
 
-    /// O(1) ancestor + exact-prefix lookup against indexed routes with memoized `if_indextoname`.
-    /// Broad capture tunnels (`<= /4`, or `< /8` IPv4 / `< /16` IPv6) throw `.resourceOccupied`;
-    /// narrow split-tunnel VPN subnets (`>= /8` IPv4, `>= /16` IPv6, e.g. Tailscale) are skipped cleanly.
-    private func evaluateForeignTunnelConflict(
-        _ change: HelperTunNetworkChange,
-        utunIndex: UInt16,
-        v4Index: [TunIPv4Prefix: [HelperTunRouteEntry]]?,
-        v6Index: [HelperTunIPv6RouteKey: [HelperTunIPv6RouteEntry]]?,
-        nameCache: inout [UInt16: String?]
-    ) throws -> ForeignTunnelDisposition {
-        switch change {
-        case .route(let r):
-            guard let v4Index else { return .clear }
-            let maxBroadLen = min(4, Int(r.destination.length))
-            for len in 0...maxBroadLen {
-                let uLen = UInt8(len)
-                guard
-                    let ancestor = TunIPv4Prefix(
-                        rawAddress: r.destination.rawAddress & TunIPv4.netmask(uLen), length: uLen),
-                    let entries = v4Index[ancestor]
-                else { continue }
-                for entry in entries where entry.interfaceIndex != utunIndex {
-                    let foreignName = cachedInterfaceName(forIndex: entry.interfaceIndex, cache: &nameCache)
-                    if Self.isTunnelBSDName(foreignName) {
-                        throw tunNetworkFault(
-                            .resourceOccupied,
-                            "TUN route \(r.destination.address)/\(r.destination.length) conflicts with tunnel interface \(foreignName ?? "#\(entry.interfaceIndex)") (\(ancestor.address)/\(ancestor.length))"
-                        )
-                    }
+        func shouldYield(_ change: HelperTunNetworkChange) throws -> Bool {
+            let broad: String? =
+                switch change {
+                case .route(let route):
+                    broadIPv4.first {
+                        DarwinHelperTunNetworkApplying.ipv4Overlaps($0.key, route.destination)
+                    }?.value
+                case .ipv6(.route(let route)):
+                    broadIPv6.first { $0.key.overlaps(route.key) }?.value
+                default: nil
                 }
+            let covering = coveringRoute(change)
+            if let name = broad ?? covering.flatMap({ $0.narrow ? nil : $0.name }) {
+                throw tunNetworkFault(
+                    .resourceOccupied, "A requested TUN route overlaps another tunnel (\(name))")
             }
-            if r.destination.length > 4, let exactEntries = v4Index[r.destination] {
-                for entry in exactEntries where entry.interfaceIndex != utunIndex {
-                    let foreignName = cachedInterfaceName(forIndex: entry.interfaceIndex, cache: &nameCache)
-                    if Self.isTunnelBSDName(foreignName) {
-                        if r.destination.length >= 8 {
-                            return .skipNarrowSplitTunnel
-                        }
-                        throw tunNetworkFault(
-                            .resourceOccupied,
-                            "TUN route \(r.destination.address)/\(r.destination.length) conflicts with tunnel interface \(foreignName ?? "#\(entry.interfaceIndex)") (\(r.destination.address)/\(r.destination.length))"
-                        )
-                    }
-                }
-            }
-            return .clear
-
-        case .ipv6(.route(let r)):
-            guard let v6Index else { return .clear }
-            let maxBroadLen = min(4, Int(r.prefixLength))
-            for len in 0...maxBroadLen {
-                let uLen = UInt8(len)
-                let ancestorKey = HelperTunIPv6RouteKey(
-                    network: r.network.masked(to: uLen), prefixLength: uLen)
-                guard let entries = v6Index[ancestorKey] else { continue }
-                for entry in entries where entry.interfaceIndex != utunIndex {
-                    let foreignName = cachedInterfaceName(forIndex: entry.interfaceIndex, cache: &nameCache)
-                    if Self.isTunnelBSDName(foreignName) {
-                        throw tunNetworkFault(
-                            .resourceOccupied,
-                            "IPv6 TUN route \(r.destination)/\(r.prefixLength) conflicts with tunnel interface \(foreignName ?? "#\(entry.interfaceIndex)")"
-                        )
-                    }
-                }
-            }
-            if r.prefixLength > 4, let exactEntries = v6Index[r.key] {
-                for entry in exactEntries where entry.interfaceIndex != utunIndex {
-                    let foreignName = cachedInterfaceName(forIndex: entry.interfaceIndex, cache: &nameCache)
-                    if Self.isTunnelBSDName(foreignName) {
-                        if r.prefixLength >= 16 {
-                            return .skipNarrowSplitTunnel
-                        }
-                        throw tunNetworkFault(
-                            .resourceOccupied,
-                            "IPv6 TUN route \(r.destination)/\(r.prefixLength) conflicts with tunnel interface \(foreignName ?? "#\(entry.interfaceIndex)")"
-                        )
-                    }
-                }
-            }
-            return .clear
-
-        case .address, .ipv6(.address):
-            return .clear
+            return covering != nil
         }
     }
 
@@ -496,20 +483,12 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
         utunIndex: UInt16,
         preV4Index: [TunIPv4Prefix: [HelperTunRouteEntry]]?,
         preV6Index: [HelperTunIPv6RouteKey: [HelperTunIPv6RouteEntry]]?,
-        nameCache: inout [UInt16: String?],
+        foreignRoutes: ForeignTunnelRoutes,
         allowExistingMatch: Bool,
         surviving: inout [HelperTunNetworkChange],
         toAdd: inout [HelperTunNetworkChange]
     ) throws {
-        let disposition = try evaluateForeignTunnelConflict(
-            change,
-            utunIndex: utunIndex,
-            v4Index: preV4Index,
-            v6Index: preV6Index,
-            nameCache: &nameCache)
-        if disposition == .skipNarrowSplitTunnel {
-            return
-        }
+        if try foreignRoutes.shouldYield(change) { return }
 
         let obs = try observe(
             change,
@@ -519,6 +498,9 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             ipv6RouteIndex: preV6Index,
             interfaceVerified: true)
         switch obs {
+        case .compatibleDirectRoute:
+            // A directly connected subnet or point-to-point peer can already be routed by the kernel.
+            return
         case .matches:
             if allowExistingMatch {
                 surviving.append(change)
@@ -533,21 +515,18 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
         case .absent:
             toAdd.append(change)
         case .changed:
+            let onTunnel: Bool
             switch change {
             case .route(let r):
-                if preV4Index?[r.destination]?.contains(where: { $0.interfaceIndex == utunIndex }) == true {
-                    try? calls.delete(change, on: interface)
-                    toAdd.append(change)
-                    return
-                }
+                onTunnel = preV4Index?[r.destination]?.contains { $0.interfaceIndex == utunIndex } == true
             case .ipv6(.route(let r)):
-                if preV6Index?[r.key]?.contains(where: { $0.interfaceIndex == utunIndex }) == true {
-                    try? calls.delete(change, on: interface)
-                    toAdd.append(change)
-                    return
-                }
+                onTunnel = preV6Index?[r.key]?.contains { $0.interfaceIndex == utunIndex } == true
             default:
-                break
+                return
+            }
+            if onTunnel {
+                throw tunNetworkFault(
+                    .resourceOccupied, "An incompatible route already exists on \(interface.name)")
             }
             if let subroutes = Self.splitBroadPhysicalConflict(change) {
                 for sub in subroutes {
@@ -557,7 +536,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                         utunIndex: utunIndex,
                         preV4Index: preV4Index,
                         preV6Index: preV6Index,
-                        nameCache: &nameCache,
+                        foreignRoutes: foreignRoutes,
                         allowExistingMatch: allowExistingMatch,
                         surviving: &surviving,
                         toAdd: &toAdd)
@@ -566,7 +545,10 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
         }
     }
 
-    func addBatch(_ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity) throws {
+    func addBatch(
+        _ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity,
+        owned: inout [HelperTunNetworkChange]
+    ) throws {
         guard !changes.isEmpty else { return }
         try validate(interface)
         for change in changes { try validate(change) }
@@ -584,7 +566,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             ? try HelperTunRouteMessages.index(
                 in: calls.dumpRouteTable()[...],
                 onlyPrefixes: targetV4,
-                includeBroadCaptureRoutes: true)
+                includeConflictingRoutes: true)
             : nil
         let preV6Index =
             hasV6Route
@@ -592,10 +574,11 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                 in: calls.dumpIPv6RouteTable()[...],
                 interfaceIndex: utunIndex,
                 onlyKeys: targetV6,
-                includeBroadCaptureRoutes: true)
+                includeConflictingRoutes: true)
             : nil
 
-        var nameCache: [UInt16: String?] = [:]
+        let foreignRoutes = ForeignTunnelRoutes(
+            ipv4: preV4Index, ipv6: preV6Index, ownIndex: utunIndex, calls: calls)
         var surviving: [HelperTunNetworkChange] = []
         var actionableChanges: [HelperTunNetworkChange] = []
         actionableChanges.reserveCapacity(changes.count)
@@ -626,36 +609,47 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                     utunIndex: utunIndex,
                     preV4Index: preV4Index,
                     preV6Index: preV6Index,
-                    nameCache: &nameCache,
+                    foreignRoutes: foreignRoutes,
                     allowExistingMatch: false,
                     surviving: &surviving,
                     toAdd: &actionableChanges)
             }
         }
-        guard !actionableChanges.isEmpty else { return }
+        try apply(actionableChanges, on: interface, owned: &owned)
+    }
 
+    private func apply(
+        _ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity,
+        owned: inout [HelperTunNetworkChange]
+    ) throws {
+        guard !changes.isEmpty else { return }
         var written: [HelperTunNetworkChange] = []
-        written.reserveCapacity(actionableChanges.count)
+        defer { owned.append(contentsOf: written) }
         do {
-            try calls.applyBatch(actionableChanges, on: interface, written: &written)
+            try calls.applyBatch(changes, on: interface, written: &written)
             try requireCurrent(interface)
-        } catch {
-            calls.rollbackBatch(written.reversed(), on: interface)
-            throw error
+        } catch let failure {
+            do { try removeBatchIfUnchanged(&written, on: interface) } catch {
+                throw tunNetworkFault(
+                    .recoveryBlocked, "\(failure.localizedDescription)\n\(error.localizedDescription)")
+            }
+            throw failure
         }
     }
 
-    @discardableResult
     func reconcileRoutes(
-        _ routes: [HelperTunNetworkChange],
-        on interface: HelperTunInterfaceIdentity
-    ) throws -> [HelperTunNetworkChange] {
-        guard !routes.isEmpty else { return [] }
+        _ routes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity,
+        owned: inout [HelperTunNetworkChange]
+    ) throws {
+        guard !routes.isEmpty else {
+            try removeBatchIfUnchanged(&owned, on: interface)
+            return
+        }
         try validate(interface)
         for change in routes { try validate(change) }
         try requireCurrent(interface)
 
-        let (targetV4, targetV6) = Self.targetRouteSets(in: routes)
+        let (targetV4, targetV6) = Self.targetRouteSets(in: routes + owned)
         let hasV4Route = !targetV4.isEmpty
         let hasV6Route = !targetV6.isEmpty
         let utunIndex = UInt16(interface.index)
@@ -665,7 +659,7 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
             ? try HelperTunRouteMessages.index(
                 in: calls.dumpRouteTable()[...],
                 onlyPrefixes: targetV4,
-                includeBroadCaptureRoutes: true)
+                includeConflictingRoutes: true)
             : nil
         let preV6Index =
             hasV6Route
@@ -673,13 +667,32 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                 in: calls.dumpIPv6RouteTable()[...],
                 interfaceIndex: utunIndex,
                 onlyKeys: targetV6,
-                includeBroadCaptureRoutes: true)
+                includeConflictingRoutes: true)
             : nil
 
-        var nameCache: [UInt16: String?] = [:]
+        // Relinquish entries that disappeared or changed before applying the new batch.
+        // Even a later failure cannot give this session ownership of their replacements.
+        owned = try owned.filter {
+            try observe(
+                $0, on: interface, ipv4Addrs: nil, ipv4RouteIndex: preV4Index,
+                ipv6RouteIndex: preV6Index, interfaceVerified: true) == .matches
+        }
+        let foreignRoutes = ForeignTunnelRoutes(
+            ipv4: preV4Index, ipv6: preV6Index, ownIndex: utunIndex, calls: calls)
         var surviving: [HelperTunNetworkChange] = []
         var missingToAdd: [HelperTunNetworkChange] = []
 
+        func removeOwned(_ entries: [HelperTunNetworkChange]) throws {
+            guard !entries.isEmpty else { return }
+            let retiring = Set(entries)
+            var pending = entries
+            owned.removeAll { retiring.contains($0) }
+            defer { owned.append(contentsOf: pending) }
+            try removeBatchIfUnchanged(&pending, on: interface)
+        }
+        // A foreign VPN may have started since activation. Yield our more specific routes
+        // even if a broad conflict will reject the requested plan below.
+        try removeOwned(owned.filter { foreignRoutes.coveringRoute($0) != nil })
         for change in routes {
             try classifyRouteRecursive(
                 change,
@@ -687,69 +700,52 @@ struct DarwinHelperTunNetworkApplying: HelperTunNetworkApplying {
                 utunIndex: utunIndex,
                 preV4Index: preV4Index,
                 preV6Index: preV6Index,
-                nameCache: &nameCache,
+                foreignRoutes: foreignRoutes,
                 allowExistingMatch: true,
                 surviving: &surviving,
                 toAdd: &missingToAdd)
         }
 
-        if !missingToAdd.isEmpty {
-            var written: [HelperTunNetworkChange] = []
-            written.reserveCapacity(missingToAdd.count)
-            do {
-                try calls.applyBatch(missingToAdd, on: interface, written: &written)
-                try requireCurrent(interface)
-                surviving.append(contentsOf: written)
-            } catch {
-                calls.rollbackBatch(written.reversed(), on: interface)
-                throw error
-            }
-        }
-        return surviving
+        let matching = Set(surviving)
+        let obsolete = owned.filter { !matching.contains($0) }
+        try apply(missingToAdd, on: interface, owned: &owned)
+        try removeOwned(obsolete)
     }
 
-    func removeBatchIfUnchanged(_ changes: [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity)
-    {
+    func removeBatchIfUnchanged(
+        _ changes: inout [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity
+    ) throws {
         guard !changes.isEmpty else { return }
-        guard (try? validate(interface)) != nil else { return }
-        guard (try? calls.interface(named: interface.name)) == interface else { return }
-
-        let hasV4Addr = changes.contains { if case .address = $0 { true } else { false } }
-        let (targetV4, targetV6) = Self.targetRouteSets(in: changes)
-        let hasV4Route = !targetV4.isEmpty
-        let hasV6Route = !targetV6.isEmpty
-        let utunIndex = UInt16(interface.index)
-
-        let snapV4Addrs = hasV4Addr ? (try? calls.addresses(on: interface.name)) : nil
-        let snapV4Index =
-            hasV4Route
-            ? (try? calls.dumpRouteTable()).flatMap {
-                try? HelperTunRouteMessages.index(in: $0[...], onlyPrefixes: targetV4)
-            }
-            : nil
-        let snapV6Index =
-            hasV6Route
-            ? (try? calls.dumpIPv6RouteTable()).flatMap {
-                try? HelperTunRouteMessages.ipv6Index(
-                    in: $0[...], interfaceIndex: utunIndex, onlyKeys: targetV6)
-            }
-            : nil
-
-        var toDelete: [HelperTunNetworkChange] = []
-        toDelete.reserveCapacity(changes.count)
-        for change in changes {
-            let obs = try? observe(
-                change,
-                on: interface,
-                ipv4Addrs: snapV4Addrs,
-                ipv4RouteIndex: snapV4Index,
-                ipv6RouteIndex: snapV6Index,
-                interfaceVerified: true)
-            if obs == .matches {
-                toDelete.append(change)
+        try validate(interface)
+        guard try calls.interface(named: interface.name) == interface else {
+            changes.removeAll()
+            return
+        }
+        let (v4, v6) = Self.targetRouteSets(in: changes)
+        let v4Index =
+            v4.isEmpty
+            ? nil
+            : try HelperTunRouteMessages.index(
+                in: calls.dumpRouteTable()[...], onlyPrefixes: v4)
+        let v6Index =
+            v6.isEmpty
+            ? nil
+            : try HelperTunRouteMessages.ipv6Index(
+                in: calls.dumpIPv6RouteTable()[...], interfaceIndex: UInt16(interface.index), onlyKeys: v6)
+        let addresses =
+            changes.contains { if case .address = $0 { true } else { false } }
+            ? try calls.addresses(on: interface.name) : nil
+        do {
+            var relinquished = Set<HelperTunNetworkChange>()
+            defer { changes.removeAll { relinquished.contains($0) } }
+            for change in changes {
+                let observation = try observe(
+                    change, on: interface, ipv4Addrs: addresses,
+                    ipv4RouteIndex: v4Index, ipv6RouteIndex: v6Index, interfaceVerified: true)
+                if observation != .matches { relinquished.insert(change) }
             }
         }
-        calls.rollbackBatch(toDelete, on: interface)
+        if !changes.isEmpty { try calls.rollbackBatch(&changes, on: interface) }
     }
 
     private func validate(_ interface: HelperTunInterfaceIdentity) throws {
@@ -819,9 +815,9 @@ protocol HelperTunNetworkSystemCalls: Sendable {
         written: inout [HelperTunNetworkChange]
     ) throws
     func rollbackBatch(
-        _ changes: [HelperTunNetworkChange],
+        _ changes: inout [HelperTunNetworkChange],
         on interface: HelperTunInterfaceIdentity
-    )
+    ) throws
 }
 
 extension HelperTunNetworkSystemCalls {
@@ -840,23 +836,41 @@ extension HelperTunNetworkSystemCalls {
         return try HelperTunRouteMessages.entries(in: snapshot[...], matching: prefix)
     }
 
+    func recordAdd(
+        _ change: HelperTunNetworkChange, on interface: HelperTunInterfaceIdentity,
+        written: inout [HelperTunNetworkChange], add: () throws -> Void
+    ) throws {
+        do {
+            try add()
+            written.append(change)
+        } catch let fault as HelperFault where fault.code == .resourceOccupied {
+            switch change {
+            case .route, .ipv6(.route):
+                // A concurrent matching route satisfies the plan, but belongs outside this batch's rollback.
+                let observation = try DarwinHelperTunNetworkApplying(calls: self).observe(
+                    change, on: interface)
+                guard observation == .matches || observation == .compatibleDirectRoute else { throw fault }
+            default: throw fault
+            }
+        }
+    }
+
     func applyBatch(
         _ changes: [HelperTunNetworkChange],
         on interface: HelperTunInterfaceIdentity,
         written: inout [HelperTunNetworkChange]
     ) throws {
         for change in changes {
-            try add(change, on: interface)
-            written.append(change)
+            try recordAdd(change, on: interface, written: &written) { try add(change, on: interface) }
         }
     }
 
     func rollbackBatch(
-        _ changes: [HelperTunNetworkChange],
-        on interface: HelperTunInterfaceIdentity
-    ) {
-        for item in changes {
-            try? delete(item, on: interface)
+        _ changes: inout [HelperTunNetworkChange], on interface: HelperTunInterfaceIdentity
+    ) throws {
+        while let change = changes.last {
+            try delete(change, on: interface)
+            changes.removeLast()
         }
     }
 }

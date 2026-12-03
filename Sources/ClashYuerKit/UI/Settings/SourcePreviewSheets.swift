@@ -177,7 +177,8 @@ struct SavedTextSheet: View {
 struct ProviderInformationSheet: View {
     let state: AppState
     let provider: ProviderInfo
-    let onRefreshed: () async -> Void
+    let identity: CoreRunState.RoutingIdentity
+    let refresh: () async throws -> ProviderInfo?
     @State private var currentProvider: ProviderInfo?
     @State private var tab = 0
     @State private var hasFileContent = false
@@ -313,73 +314,56 @@ struct ProviderInformationSheet: View {
             width: NativeSheetGeometry.catalogDetail.width, height: NativeSheetGeometry.catalogDetail.height
         )
         .background(Color(nsColor: .textBackgroundColor))
-        .onAppear { currentProvider = provider }
         .onDisappear {
             copyFeedback.cancel()
+            refreshNonce &+= 1
         }
         .onChange(of: tab) { _, _ in
             copyFeedback.cancel()
         }
         .task(
             id:
-                "\(activeProvider.id)-\(activeProvider.updatedAt?.timeIntervalSince1970 ?? 0)-\(refreshNonce)"
+                "\(activeProvider.id)-\(tab)-\(refreshNonce)"
         ) {
             copyFeedback.cancel()
-            hasFileContent = await ConfigPreviewReader.hasProviderFile(
-                for: activeProvider, storage: state.storage, runningInfo: state.coreState.runningInfo)
+            guard state.coreState.routingIdentity == identity, let running = state.coreState.runningInfo
+            else { return }
+            let available = await ConfigPreviewReader.hasProviderFile(
+                for: activeProvider, storage: state.storage, runningInfo: running)
+            guard !Task.isCancelled, state.coreState.routingIdentity == identity else { return }
+            hasFileContent = available
+            loadingContent = false
             if !hasFileContent && tab != 0 {
                 tab = 0
                 return
             }
-            if tab == 1 && contentText == nil {
-                await loadProviderContentIfNeeded()
-            }
-        }
-        .task(id: tab) {
-            if tab == 1 && contentText == nil && hasFileContent {
-                await loadProviderContentIfNeeded()
-            }
-        }
-    }
-
-    private func loadProviderContentIfNeeded() async {
-        guard !loadingContent else { return }
-        loadingContent = true
-        defer { loadingContent = false }
-        if let loaded = await ConfigPreviewReader.readProviderContent(
-            for: activeProvider,
-            storage: state.storage,
-            runningInfo: state.coreState.runningInfo,
-            language: state.language)
-        {
-            contentText = loaded.text
-            contentIsMonospaced = loaded.isMonospaced
-        } else {
-            contentText = nil
-            contentIsMonospaced = false
+            guard tab == 1, contentText == nil else { return }
+            loadingContent = true
+            let loaded = await ConfigPreviewReader.readProviderContent(
+                for: activeProvider, storage: state.storage, runningInfo: running, language: state.language)
+            guard !Task.isCancelled, state.coreState.routingIdentity == identity else { return }
+            contentText = loaded?.text
+            contentIsMonospaced = loaded?.isMonospaced ?? false
+            loadingContent = false
         }
     }
 
     private func refreshProvider() async {
+        guard !refreshing, state.coreState.routingIdentity == identity else { return }
         refreshing = true
         refreshError = nil
         defer { refreshing = false }
-        guard let session = await state.coreManager.session() else { return }
+        let nonce = refreshNonce
         do {
-            if activeProvider.kind == .proxy {
-                try await session.refreshProxyProvider(name: activeProvider.name)
-            } else {
-                try await session.refreshRuleProvider(name: activeProvider.name)
-            }
-            if let fresh = try? await session.providers(),
-                let updated = fresh.first(where: { $0.id == activeProvider.id })
-            {
-                currentProvider = updated
-            }
-            await onRefreshed()
+            let updated = try await refresh()
+            guard nonce == refreshNonce, state.coreState.routingIdentity == identity else { return }
+            currentProvider = updated
             contentText = nil
             refreshNonce &+= 1
         } catch {
+            guard nonce == refreshNonce, state.coreState.routingIdentity == identity,
+                (error as? AppError) != .cancelled, !Task.isCancelled
+            else { return }
             refreshError = error.localizedDescription
         }
     }

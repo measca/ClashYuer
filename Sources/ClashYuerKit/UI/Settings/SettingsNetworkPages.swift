@@ -325,12 +325,10 @@ struct HelpInfoPopoverContent: View {
 struct TunSettingsPage: View {
     let state: AppState
     @Binding var draft: TunSettings
-    var ipv6Enabled: Bool = false
+    let mtuRange: ClosedRange<Int>
     @Binding var rawFieldTexts: [SettingsValidationField: String]
     @Binding var rawFieldErrors: [SettingsValidationField: String]
     var onPendingInputChange: ((String, Bool) -> Void)? = nil
-
-    private var minMTU: Int { ipv6Enabled ? 1280 : 576 }
 
     private var deviceInvalid: Bool {
         let trimmed = draft.device.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -373,7 +371,7 @@ struct TunSettingsPage: View {
                 .onChange(of: draft.device) { _, _ in syncDeviceError() }
 
                 ValidatedIntTextField(
-                    title: "MTU", value: $draft.mtu, range: minMTU...65535,
+                    title: "MTU", value: $draft.mtu, range: mtuRange,
                     rawText: $rawFieldTexts.optionalValue(for: .tunMTU),
                     errorMessage: { r in
                         state.tr(
@@ -382,6 +380,10 @@ struct TunSettingsPage: View {
                     onErrorChange: { $rawFieldErrors.setOptional($0, for: .tunMTU) }
                 )
                 .frame(height: SettingsFormMetrics.rowContentHeight)
+                if mtuRange.lowerBound < 1280, draft.mtu < 1280, draft.strictRoute, draft.autoRoute {
+                    Text(TunSettings.strictIPv6MTURequirement(state.language))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
 
             Section(state.tr("路由", "Routing")) {

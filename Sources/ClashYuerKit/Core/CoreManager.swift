@@ -102,6 +102,7 @@ actor CoreManager {
     private var exitSource: DispatchSourceProcess?
     private var startupSession: MihomoSession?
     private var activeSession: MihomoSession?
+    private var replayTask: Task<Set<String>, Never>?
     private var activeTunPlan: HelperTunNetworkPlan?
     private var activeTunSection: YAMLMapping?
     private var activeValidations: [UUID: @Sendable () -> Void] = [:]
@@ -135,13 +136,14 @@ actor CoreManager {
     func currentStateSequence() -> UInt64 { stateSequence }
     func session() -> MihomoSession? { activeSession }
 
-    static func decodeWaitStatus(_ rawStatus: Int32) -> Int32 {
-        POSIXSpawn.decodeWaitStatus(rawStatus)
-    }
-
     private static func isProcessAlive(_ pid: pid_t) -> Bool {
-        var status: Int32 = 0
-        return POSIXSpawn.waitpidNoEINTR(pid, &status, WNOHANG) == 0 && kill(pid, 0) == 0
+        // Preserve the exit status for the process monitor, including exits during a controller request.
+        var status = siginfo_t()
+        var result: Int32
+        repeat {
+            result = waitid(P_PID, id_t(pid), &status, WEXITED | WNOHANG | WNOWAIT)
+        } while result < 0 && errno == EINTR
+        return result == 0 && status.si_pid == 0
     }
 
     func requestPreemptiveStop() {
@@ -149,6 +151,7 @@ actor CoreManager {
         lifecycleGeneration &+= 1
         startupSession?.close()
         startupSession = nil
+        replayTask?.cancel()
         let validations = Array(activeValidations.values)
         activeValidations.removeAll()
         for cancel in validations { cancel() }
@@ -157,6 +160,7 @@ actor CoreManager {
     func markShuttingDown() {
         isShuttingDown = true
         requestPreemptiveStop()
+        activeSession?.close()
     }
 
     private func registerValidation(_ id: UUID, cancel: @escaping @Sendable () -> Void) {
@@ -258,10 +262,10 @@ actor CoreManager {
     ) -> Bool {
         running.installationID == installation.id
             && running.subscriptionID == subscriptionID
+            && running.observedConfig.mode == compiled.effectiveMode
+            && running.observedConfig.logLevel == compiled.effectiveLogLevel
             && (running.compiledSHA256 == compiled.sha256
-                || (running.hotPatchBaseSHA256 == compiled.hotPatchBaseSHA256
-                    && running.observedConfig.mode == compiled.effectiveMode
-                    && running.observedConfig.logLevel == compiled.effectiveLogLevel))
+                || running.hotPatchBaseSHA256 == compiled.hotPatchBaseSHA256)
     }
 
     func reuseRunningIfUnchanged(
@@ -293,7 +297,8 @@ actor CoreManager {
                 running, compiled: compiled, installation: installation, subscriptionID: subscription.id)
         else { return nil }
         if running.compiledSHA256 != compiled.sha256 {
-            _ = updateActiveCompiledSHA(compiled.sha256)
+            stateSequence &+= 1
+            stateStorage = .running(running.with(compiledSHA256: compiled.sha256))
         }
         return CoreStartOutcome(
             info: state.runningInfo ?? running, reusedRunning: true, sequence: stateSequence)
@@ -396,7 +401,7 @@ actor CoreManager {
 
             if preferHotReload,
                 let running = self.state.runningInfo,
-                let pid = self.currentProcess,
+                let pid = self.currentProcess, Self.isProcessAlive(pid),
                 let session = self.activeSession,
                 running.installationID == installation.id,
                 running.endpoint == compiled.controllerEndpoint,
@@ -408,58 +413,61 @@ actor CoreManager {
                         && self.activeTunPlan == compiled.tunPlan
                         && self.activeTunSection == compiled.tunSection)
             {
-                if Self.isProcessAlive(pid) {
-                    let configURL = self.storage.runtimeConfigURL
-                    let previousRuntimeYAML = try? String(contentsOf: configURL, encoding: .utf8)
-                    let launchSpec = try engineDriver.launchSpec(
-                        binaryURL: binaryURL,
-                        configURL: configURL,
-                        workDir: self.storage.runtimeDir,
-                        compiled: compiled,
-                        inheritedTunFD: compiled.tunEnabled ? Self.inheritedTunFD : nil,
-                        tunDeviceName: compiled.tunEnabled ? running.tunDeviceName : nil)
-                    let finalYAML = launchSpec.configOverrideYAML ?? compiled.yaml
-                    try AppStorage.writePrivateStringAtomically(finalYAML, to: configURL, durable: false)
+                let configURL = self.storage.runtimeConfigURL
+                let previousYAML = try String(contentsOf: configURL, encoding: .utf8)
+                let launchSpec = try engineDriver.launchSpec(
+                    binaryURL: binaryURL, configURL: configURL, workDir: self.storage.runtimeDir,
+                    compiled: compiled, inheritedTunFD: compiled.tunEnabled ? Self.inheritedTunFD : nil,
+                    tunDeviceName: compiled.tunEnabled ? running.tunDeviceName : nil)
+                try AppStorage.writePrivateStringAtomically(
+                    launchSpec.configOverrideYAML ?? compiled.yaml, to: configURL, durable: false)
+                let reloadGeneration = self.lifecycleGeneration
+                var accepted = false
+                do {
+                    try await session.reloadConfig(path: configURL.path)
+                    accepted = true
+                    let observed = try await self.waitForReady(
+                        session, listeners: compiled.listeners, pid: pid, generation: reloadGeneration)
+                    let info = self.makeRunningInfo(
+                        pid: pid, installation: installation, subscription: subscription, compiled: compiled,
+                        version: running.version, tunDeviceName: running.tunDeviceName, observed: observed)
+                    self.state = .running(info)
+                    return CoreStartOutcome(
+                        info: info, reusedRunning: false, hotReloaded: true, sequence: self.stateSequence)
+                } catch {
+                    let failure = error
+                    let mayHaveApplied = accepted || (failure as? AppError)?.httpStatusCode == nil
+                    // A rejected PUT supports the cold-restart fallback. An accepted or indeterminate
+                    // PUT may already have removed live listeners, so restore and verify the prior service.
                     do {
-                        try await session.reloadConfig(path: configURL.path, force: true)
-                        let observed =
-                            (try? await session.config(timeoutSeconds: 3.0))
-                            ?? CoreObservedConfig(
-                                mode: compiled.effectiveMode,
-                                tunEnabled: compiled.tunEnabled,
-                                allowLAN: compiled.listeners.hasProxyListener
-                                    ? settings.proxy.allowLAN : false,
-                                ipv6: compiled.effectiveIPv6,
-                                logLevel: compiled.effectiveLogLevel,
-                                mixedPort: compiled.listeners.mixed.enabled
-                                    ? compiled.listeners.mixed.number : 0,
-                                httpPort: compiled.listeners.http.enabled
-                                    ? compiled.listeners.http.number : 0,
-                                socksPort: compiled.listeners.socks.enabled
-                                    ? compiled.listeners.socks.number : 0)
-                        if Self.isProcessAlive(pid) {
-                            let info = self.makeRunningInfo(
-                                pid: pid, installation: installation, subscription: subscription,
-                                compiled: compiled, version: running.version,
-                                tunDeviceName: running.tunDeviceName, observed: observed)
-                            self.activeTunPlan = compiled.tunEnabled ? compiled.tunPlan : nil
-                            self.activeTunSection = compiled.tunEnabled ? compiled.tunSection : nil
-                            self.state = .running(info)
-                            return CoreStartOutcome(
-                                info: info, reusedRunning: false, hotReloaded: true,
-                                sequence: self.stateSequence)
+                        try AppStorage.writePrivateStringAtomically(
+                            previousYAML, to: configURL, durable: false)
+                        if mayHaveApplied {
+                            try await Task {
+                                try await session.reloadConfig(path: configURL.path)
+                                let restored = try await self.waitForReady(
+                                    session, listeners: running.listeners, pid: pid, generation: nil)
+                                if restored.mode != running.observedConfig.mode {
+                                    try await session.setMode(running.observedConfig.mode)
+                                }
+                                if restored.logLevel != running.observedConfig.logLevel {
+                                    try await session.setLogLevel(running.observedConfig.logLevel)
+                                }
+                            }.value
                         }
                     } catch {
-                        if error is CancellationError || (error as? AppError) == .cancelled
-                            || self.isShuttingDown || self.preemptEpoch != entryPreemptEpoch
-                        {
-                            if let previousRuntimeYAML {
-                                try? AppStorage.writePrivateStringAtomically(
-                                    previousRuntimeYAML, to: configURL, durable: false)
-                            }
-                            throw AppError.cancelled
-                        }
+                        let message =
+                            "\(failure.localizedDescription)\nFailed to restore core configuration: \(error.localizedDescription)"
+                        self.state = .failed(message)
+                        throw AppError.coreProcessFailed(message)
                     }
+                    let interrupted = self.isShuttingDown || self.preemptEpoch != entryPreemptEpoch
+                    if mayHaveApplied {
+                        throw RestoredReload(
+                            subscriptionID: running.subscriptionID,
+                            cause: interrupted ? AppError.cancelled : failure)
+                    }
+                    if interrupted { throw AppError.cancelled }
                 }
             }
 
@@ -520,8 +528,13 @@ actor CoreManager {
                 let observed: CoreObservedConfig
                 do {
                     observed = try await self.waitForReady(
-                        session: session, pid: pid, generation: gen,
-                        capture: capture, reapedFlag: &spawnedPIDReaped)
+                        session, listeners: compiled.listeners, pid: pid, generation: gen
+                    ) {
+                        await self.reapDeadStartupProcess(
+                            pid: pid, capture: capture, reapedFlag: &spawnedPIDReaped,
+                            defaultMessage: "Core process exited unexpectedly during startup.",
+                            prefixWithStartup: true)
+                    }
                     self.startupSession = nil
                 } catch {
                     self.startupSession = nil
@@ -617,34 +630,140 @@ actor CoreManager {
         observed: CoreObservedConfig
     ) -> RunningCoreInfo {
         RunningCoreInfo(
-            pid: pid,
-            engineID: installation.engineID,
-            installationID: installation.id,
-            subscriptionID: subscription.id,
-            compiledSHA256: compiled.sha256,
-            hotPatchBaseSHA256: compiled.hotPatchBaseSHA256,
-            version: version,
+            pid: pid, engineID: installation.engineID, installationID: installation.id,
+            subscriptionID: subscription.id, compiledSHA256: compiled.sha256,
+            hotPatchBaseSHA256: compiled.hotPatchBaseSHA256, version: version,
             endpoint: compiled.controllerEndpoint,
             controllerAllowLAN: compiled.controllerAllowLAN,
             controllerAllowedOrigins: compiled.controllerAllowedOrigins,
-            listeners: compiled.listeners,
-            tunEnabled: compiled.tunEnabled,
-            tunDeviceName: tunDeviceName,
-            autoDNSAllowed: compiled.autoDNSAllowed,
-            tunDNSServers: compiled.tunDNSServers,
-            providerPaths: compiled.providerPaths,
-            observedConfig: observed)
+            listeners: compiled.listeners, tunEnabled: compiled.tunEnabled, tunDeviceName: tunDeviceName,
+            autoDNSAllowed: compiled.autoDNSAllowed, tunDNSServers: compiled.tunDNSServers,
+            providerPaths: compiled.providerPaths, observedConfig: observed)
     }
 
-    @discardableResult
-    func updateActiveCompiledSHA(
-        _ sha256: String? = nil, observedConfig: CoreObservedConfig? = nil
-    ) -> (sequence: UInt64, info: RunningCoreInfo)? {
-        guard let info = stateStorage.runningInfo else { return nil }
-        let updated = info.with(compiledSHA256: sha256, observedConfig: observedConfig)
-        stateSequence &+= 1
-        stateStorage = .running(updated)
-        return (stateSequence, updated)
+    struct RestoredReload: LocalizedError {
+        let subscriptionID: UUID
+        let cause: any Error
+        var errorDescription: String? { cause.localizedDescription }
+    }
+
+    enum LivePatch: Sendable {
+        case mode(CoreMode)
+        case logLevel(LogLevel)
+    }
+
+    func patchRunningConfig(_ patch: LivePatch, expectedSequence: UInt64) async throws
+        -> (sequence: UInt64, info: RunningCoreInfo)
+    {
+        try await lifecycleGate.withLock {
+            guard !isShuttingDown, stateSequence == expectedSequence,
+                let info = stateStorage.runningInfo, let session = activeSession
+            else { throw AppError.cancelled }
+            var fallback = info.observedConfig
+            switch patch {
+            case .mode(let mode):
+                try await session.setMode(mode)
+                fallback.mode = mode
+            case .logLevel(let level):
+                try await session.setLogLevel(level)
+                fallback.logLevel = level
+            }
+            let observed = (try? await session.config()) ?? fallback
+            // A stop request can still fail its system proxy cleanup. Report a committed PATCH
+            // on this process so the settings transaction can compensate if it was interrupted.
+            guard !isShuttingDown, Self.isProcessAlive(info.pid) else {
+                throw AppError.cancelled
+            }
+            let updated = info.with(observedConfig: observed)
+            stateSequence &+= 1
+            stateStorage = .running(updated)
+            return (stateSequence, updated)
+        }
+    }
+
+    func replaySelections(_ selections: [(String, String)], expectedSequence: UInt64) async throws -> Set<
+        String
+    > {
+        guard !selections.isEmpty else { return [] }
+        let epoch = preemptEpoch
+        return try await lifecycleGate.withLock {
+            let session = try checkedSession(sequence: expectedSequence, epoch: epoch)
+            let replay = Task {
+                await withTaskGroup(of: String?.self) { tasks in
+                    for (group, proxy) in selections {
+                        tasks.addTask {
+                            do {
+                                try await session.selectProxy(group: group, proxy: proxy)
+                                return nil
+                            } catch { return group }
+                        }
+                    }
+                    var failures = Set<String>()
+                    for await group in tasks { if let group { failures.insert(group) } }
+                    return failures
+                }
+            }
+            replayTask = replay
+            defer { replayTask = nil }
+            let failed = await withTaskCancellationHandler {
+                await replay.value
+            } onCancel: {
+                replay.cancel()
+            }
+            guard !replay.isCancelled else { throw AppError.cancelled }
+            return failed
+        }
+    }
+
+    func providers(
+        for identity: CoreRunState.RoutingIdentity, refreshing provider: ProviderInfo? = nil,
+        expectedSequence: UInt64? = nil
+    ) async throws -> [ProviderInfo] {
+        try await lifecycleGate.withLock {
+            guard !isShuttingDown, stateStorage.routingIdentity == identity, let session = activeSession
+            else { throw AppError.cancelled }
+            if let provider {
+                guard stateSequence == expectedSequence else { throw AppError.cancelled }
+                switch provider.kind {
+                case .proxy: try await session.refreshProxyProvider(name: provider.name)
+                case .rule: try await session.refreshRuleProvider(name: provider.name)
+                }
+            }
+            return try await session.providers()
+        }
+    }
+
+    func selectProxy(
+        group: String, proxy: String, expectedSequence: UInt64, closeConnections: Bool, closeGroupOnly: Bool
+    ) async throws -> String? {
+        let epoch = preemptEpoch
+        return try await lifecycleGate.withLock {
+            let session = try checkedSession(sequence: expectedSequence, epoch: epoch)
+            try await session.selectProxy(group: group, proxy: proxy)
+            guard closeConnections, epoch == preemptEpoch else { return nil }
+            do { try await session.closeConnections(inGroup: closeGroupOnly ? group : nil) } catch {
+                return error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    func closeConnectionsIfCurrent(expectedSequence: UInt64, id: String? = nil) async throws {
+        let epoch = preemptEpoch
+        try await lifecycleGate.withLock {
+            let session = try checkedSession(sequence: expectedSequence, epoch: epoch)
+            if let id {
+                try await session.closeConnection(id: id)
+            } else {
+                try await session.closeAllConnections()
+            }
+        }
+    }
+
+    private func checkedSession(sequence: UInt64, epoch: UInt64) throws -> MihomoSession {
+        guard !isShuttingDown, preemptEpoch == epoch, stateSequence == sequence, let activeSession
+        else { throw AppError.cancelled }
+        return activeSession
     }
 
     func stop() async {
@@ -707,32 +826,27 @@ actor CoreManager {
     // MARK: - Process Management
 
     private func waitForReady(
-        session: MihomoSession,
-        pid: pid_t,
-        generation: UInt64,
-        capture: CoreOutputRingCapture?,
-        reapedFlag: inout Bool
+        _ session: MihomoSession, listeners: ListenerSettings, pid: pid_t, generation: UInt64?,
+        startupExit: (() async -> AppError?)? = nil
     ) async throws -> CoreObservedConfig {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(startupExit == nil ? 3 : 8)
         var sleepMs = 15
+        func current() -> Bool { !isShuttingDown && (generation == nil || lifecycleGeneration == generation) }
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
-            guard !isShuttingDown, lifecycleGeneration == generation else { throw AppError.cancelled }
-            if let crash = await reapDeadStartupProcess(
-                pid: pid, capture: capture, reapedFlag: &reapedFlag,
-                defaultMessage: "Core process exited unexpectedly during startup.", prefixWithStartup: true)
-            {
-                throw crash
+            guard current() else { throw AppError.cancelled }
+            if !Self.isProcessAlive(pid) {
+                throw await startupExit?()
+                    ?? AppError.coreProcessFailed("Core exited while binding proxy listeners.")
             }
             do {
                 let config = try await session.config(timeoutSeconds: 1.5)
-                if Self.isProcessAlive(pid) { return config }
-                if let crash = await reapDeadStartupProcess(
-                    pid: pid, capture: capture, reapedFlag: &reapedFlag,
-                    defaultMessage: "Core process exited unexpectedly during startup.",
-                    prefixWithStartup: true)
+                if config.mixedPort == (listeners.mixed.enabled ? listeners.mixed.number : 0),
+                    config.httpPort == (listeners.http.enabled ? listeners.http.number : 0),
+                    config.socksPort == (listeners.socks.enabled ? listeners.socks.number : 0),
+                    Self.isProcessAlive(pid), current()
                 {
-                    throw crash
+                    return config
                 }
             } catch let appErr as AppError where appErr.httpStatusCode == 401 {
                 throw AppError.coreProcessFailed(
@@ -743,10 +857,11 @@ actor CoreManager {
             try await Task.sleep(for: .milliseconds(sleepMs))
             sleepMs = min(120, sleepMs * 2)
         }
-        let detail = collectAndPersistCrashTail(from: capture)
+        let detail = collectAndPersistCrashTail(from: outputCapture)
         throw AppError.coreProcessFailed(
             detail.isEmpty
-                ? "Timed out waiting for core controller API." : "Timed out waiting for core API: \(detail)")
+                ? "Timed out waiting for the core controller and configured proxy listeners."
+                : "Timed out waiting for the core controller and configured proxy listeners: \(detail)")
     }
 
     private func installExitMonitor(pid: pid_t) {
@@ -773,7 +888,7 @@ actor CoreManager {
                     if reaped != 0 { break }
                 }
             }
-            let decodedStatus = reaped == pid ? Self.decodeWaitStatus(rawStatus) : -1
+            let decodedStatus = reaped == pid ? POSIXSpawn.decodeWaitStatus(rawStatus) : -1
             self.clearCurrentProcessRecord()
             self.activeSession?.close()
             self.activeSession = nil

@@ -35,8 +35,10 @@ actor SystemNetworkManager {
     private var mayHaveProxyOverride = false
     private var appliedProxyMode: ProxyMode?
     private var mayHaveDNSOverride = false
+    private var confirmedDNS: [String]?
     private var lastLeaseEpoch: UInt64 = 0
     private var cleanupUnconfirmed = false
+    private var manualRecovery: (id: UUID, sweepProxy: Bool, sweepDNS: Bool)?
 
     init(
         helper: HelperClient = HelperClient(),
@@ -69,6 +71,7 @@ actor SystemNetworkManager {
             throw AppError.notConfigured(
                 "Enable at least one HTTP, SOCKS, or Mixed port before enabling System Proxy.")
         }
+        manualRecovery?.sweepProxy = false
         let fields: HelperProxyFields
         switch settings.mode {
         case .manual:
@@ -114,7 +117,14 @@ actor SystemNetworkManager {
 
     func clearSystemProxyBeforeStoppingCore(forNetworkRecovery: Bool = false) async throws {
         try await gate.withLock {
-            try await self.clearAppliedSystemProxy(force: forNetworkRecovery)
+            if forNetworkRecovery {
+                try await self.recoverNetwork(proxyOnly: true, timeoutSeconds: 10)
+                await self.pacServer.stop()
+                self.mayHaveProxyOverride = false
+                self.appliedProxyMode = nil
+            } else {
+                try await self.clearAppliedSystemProxy()
+            }
         }
     }
 
@@ -216,34 +226,37 @@ actor SystemNetworkManager {
         }
     }
 
-    func applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async {
-        await gate.withLockUncancellable {
-            await self._applyAutoDNSIfNeeded(enabled: enabled, allowed: allowed, dnsServers: dnsServers)
+    func applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async throws {
+        let target = enabled && allowed ? (dnsServers.isEmpty ? ["198.18.0.2"] : dnsServers) : nil
+        try await gate.withLock {
+            let previous = self.confirmedDNS
+            do {
+                try await self.writeDNS(target)
+            } catch {
+                let failure = error
+                // A missing acknowledgement can follow a committed change. Restore the last confirmed binding.
+                do { try await Task { try await self.writeDNS(previous) }.value } catch {
+                    throw AppError.helper(
+                        "\(failure.localizedDescription)\nFailed to restore Auto-DNS: \(error.localizedDescription)"
+                    )
+                }
+                throw failure
+            }
         }
     }
 
-    private func _applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async {
-        let effective = dnsServers.isEmpty ? ["198.18.0.2"] : dnsServers
-        if enabled && allowed {
-            do {
-                try await helper.setDNS(effective)
-                lastLeaseEpoch = await helper.activeConnectionEpoch()
-                mayHaveDNSOverride = true
-            } catch {
-                mayHaveDNSOverride = true
-                onHelperLog?(.warning, "Failed to apply Auto-DNS: \(error.localizedDescription)")
-            }
-        } else if mayHaveDNSOverride {
-            do {
-                try await helper.clearDNS(force: false)
-                mayHaveDNSOverride = false
-                await disconnectHelperIfIdle()
-            } catch {
-                onHelperLog?(.warning, "Failed to clear Auto-DNS: \(error.localizedDescription)")
-            }
+    private func writeDNS(_ servers: [String]?) async throws {
+        if let servers {
+            manualRecovery?.sweepDNS = false
+            mayHaveDNSOverride = true
+            try await helper.setDNS(servers)
+            lastLeaseEpoch = await helper.activeConnectionEpoch()
         } else {
+            if mayHaveDNSOverride { try await helper.clearDNS(force: false) }
+            mayHaveDNSOverride = false
             await disconnectHelperIfIdle()
         }
+        confirmedDNS = servers
     }
 
     func registerTunCoreProcess(pid: Int32, binaryPath: String) async {
@@ -372,11 +385,34 @@ actor SystemNetworkManager {
         }
     }
 
-    func restoreAll(timeoutSeconds: Double = 10) async throws {
+    func restoreAll(timeoutSeconds: Double = 10, retryingPreferenceSave: Bool = false) async throws {
+        if retryingPreferenceSave {
+            // Clear any leases reacquired since recovery, including writes with uncertain replies.
+            if let failure = await cleanupAll() { throw AppError.helper(failure) }
+            return
+        }
         try await gate.withLock {
-            try await self.helper.restoreAll(timeoutSeconds: timeoutSeconds)
+            try await self.recoverNetwork(proxyOnly: false, timeoutSeconds: timeoutSeconds)
             await self.finishNetworkCleanup()
         }
+    }
+
+    private func recoverNetwork(proxyOnly: Bool, timeoutSeconds: Double) async throws {
+        if manualRecovery == nil {
+            // Snapshot both kinds before stopping the core. A disconnect can restore a
+            // baseline before our next request, even if its acknowledgement was lost.
+            let status = try await helper.ping(timeoutSeconds: timeoutSeconds)
+            let epoch = await helper.activeConnectionEpoch()
+            let leaseWasLost = lastLeaseEpoch != epoch
+            manualRecovery = (
+                UUID(), !status.hasActiveProxyOverride && !(leaseWasLost && mayHaveProxyOverride),
+                !status.hasActiveDNSOverride && !(leaseWasLost && mayHaveDNSOverride)
+            )
+        }
+        guard let recovery = manualRecovery else { throw AppError.cancelled }
+        try await helper.recoverNetwork(
+            id: recovery.id, proxyOnly: proxyOnly,
+            sweepProxy: recovery.sweepProxy, sweepDNS: recovery.sweepDNS, timeoutSeconds: timeoutSeconds)
     }
 
     @discardableResult
@@ -423,7 +459,9 @@ actor SystemNetworkManager {
         mayHaveProxyOverride = false
         appliedProxyMode = nil
         mayHaveDNSOverride = false
+        confirmedDNS = nil
         cleanupUnconfirmed = false
+        manualRecovery = nil
         lastLeaseEpoch = 0
     }
 
@@ -440,9 +478,12 @@ actor SystemNetworkManager {
         }
     }
 
+    static var hasResidualBaseline: Bool {
+        Darwin.access("/Library/Application Support/ClashYuerHelper/baseline.json", F_OK) == 0
+    }
+
     func restoreResidualIfNeededOnLaunch(hadOrphanPID: Bool) async {
-        let baselinePath = "/Library/Application Support/ClashYuerHelper/baseline.json"
-        guard Darwin.access(baselinePath, F_OK) == 0 || hadOrphanPID,
+        guard Self.hasResidualBaseline || hadOrphanPID,
             let status = try? await helperStatus(),
             status.hasActiveProxyOverride || status.hasActiveDNSOverride || status.activeTunDevice != nil
         else { return }
@@ -472,9 +513,10 @@ actor SystemNetworkManager {
         if settings.systemProxy.enabled && info.listeners.hasProxyListener {
             try? await applySystemProxy(settings: settings.systemProxy, listeners: info.listeners)
         }
-        if settings.tun.autoDNS && info.autoDNSAllowed {
-            await applyAutoDNSIfNeeded(enabled: true, allowed: true, dnsServers: info.tunDNSServers)
-        }
+        do {
+            try await applyAutoDNSIfNeeded(
+                enabled: settings.tun.autoDNS, allowed: info.autoDNSAllowed, dnsServers: info.tunDNSServers)
+        } catch { onHelperLog?(.warning, "Failed to reapply Auto-DNS: \(error.localizedDescription)") }
     }
 }
 
@@ -493,6 +535,16 @@ final class NetworkReachabilityMonitor {
 
     private let handles = Mutex(Handles())
     private var lastNetworkPathFingerprint: String?
+    func updateTunIPv6(_ info: RunningCoreInfo, probed: Bool?) async {
+        if info.tunEnabled, probed == nil {
+            lastObservedTunIPv6Available = await Task.detached(priority: .utility) {
+                MihomoTunIPv6.available()
+            }.value
+        } else {
+            lastObservedTunIPv6Available = info.tunEnabled ? probed : nil
+        }
+    }
+
     var lastObservedTunIPv6Available: Bool?
 
     nonisolated init() {}

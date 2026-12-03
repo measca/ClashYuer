@@ -30,7 +30,11 @@ extension AppState {
             }
         }
         coreOps.pendingValidatedCompile = nil
-        defer { coreOps.release() }
+        let pendingReplay = proxySession.replayingSubscriptionID
+        defer {
+            if let pendingReplay { proxySession.clearReplayingIfMatching(pendingReplay) }
+            coreOps.release()
+        }
 
         return await runCoreBusy {
             if self.coreState.isRunning {
@@ -38,6 +42,9 @@ extension AppState {
                     try await self.networkManager.clearSystemProxyBeforeStoppingCore(
                         forNetworkRecovery: forNetworkRecovery)
                 } catch {
+                    if let pendingReplay {
+                        await Task { await self.proxySession.loadAndReplay(for: pendingReplay) }.value
+                    }
                     let message = self.tr(
                         "系统代理恢复待确认，可重试停止内核。",
                         "System proxy restoration is unconfirmed. Retry stopping the core.")
@@ -255,12 +262,14 @@ extension AppState {
             return true
         }
 
+        func abortIfRequested() -> Bool {
+            guard coreOps.stopRequested || isShuttingDown || Task.isCancelled else { return false }
+            coreOps.pendingValidatedCompile = nil
+            coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
+            return true
+        }
         while true {
-            if coreOps.stopRequested || isShuttingDown || Task.isCancelled {
-                coreOps.pendingValidatedCompile = nil
-                coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
-                return
-            }
+            if abortIfRequested() { return }
             if currentSkip && !isFirstIteration && !coreState.isRunning {
                 coreOps.pendingValidatedCompile = nil
                 coreOps.completeActiveBatch(with: nil)
@@ -291,39 +300,30 @@ extension AppState {
                     subscription: subscription, installation: installation,
                     cached: cached, compileForReuse: true)
             {
-                if coreOps.stopRequested || isShuttingDown || Task.isCancelled {
-                    coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
-                    return
-                }
+                if abortIfRequested() { return }
                 if let candidate = loaded.candidateForReuse,
                     settings == loaded.loadedSettings,
                     let reusedInfo = try? await coreManager.reuseRunningIfUnchanged(
                         compiled: candidate, installation: installation, subscription: subscription)
                 {
-                    if coreOps.stopRequested || isShuttingDown || Task.isCancelled {
-                        coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
-                        return
-                    }
+                    if abortIfRequested() { return }
                     if !currentSilent { lastError = nil }
                     let settingsChanged = coreOps.lastSyncedSettings != loaded.loadedSettings
                     coreOps.lastSyncedSettings = loaded.loadedSettings
-                    if reusedInfo.tunEnabled {
-                        if let ipv6 = loaded.probedIPv6 {
-                            networkManager.reachability.lastObservedTunIPv6Available = ipv6
-                        }
-                    } else {
-                        networkManager.reachability.lastObservedTunIPv6Available = nil
-                    }
+                    await networkManager.reachability.updateTunIPv6(reusedInfo, probed: loaded.probedIPv6)
                     if coreState != .running(reusedInfo) {
                         let curSeq = await coreManager.currentStateSequence()
                         coreOps.lastStateSequence = max(coreOps.lastStateSequence, curSeq)
                         handleCoreStateChange(.running(reusedInfo))
                     }
+                    var bindingError: String?
                     if settingsChanged {
                         if reusedInfo.tunEnabled { await networkManager.reapplyActiveTunRoutesIfNeeded() }
-                        await syncNetworkBindings(for: reusedInfo)
+                        do { try await syncNetworkBindings(for: reusedInfo) } catch {
+                            bindingError = reportError(error, showToast: !currentSilent && currentShowToast)
+                        }
                     }
-                    coreOps.completeActiveBatch(with: nil)
+                    coreOps.completeActiveBatch(with: bindingError)
                     if advanceToNextPending() { continue }
                     return
                 }
@@ -362,6 +362,9 @@ extension AppState {
 
                     let net = self.networkManager
                     let binaryPath = installation.binaryPath
+                    let previous = currentAllowHotReload ? self.coreState.runningInfo?.subscriptionID : nil
+                    if let previous { self.proxySession.markReplaying(subscriptionID: previous) }
+                    defer { if let previous { self.proxySession.clearReplayingIfMatching(previous) } }
                     let outcome = try await self.coreManager.start(
                         installation: installation,
                         subscription: subscription,
@@ -390,18 +393,7 @@ extension AppState {
                     let info = outcome.info
                     if !info.tunEnabled { await net.unregisterTunCoreProcess() }
                     self.coreOps.lastSyncedSettings = self.settings
-                    if info.tunEnabled {
-                        if let probed = candidate.probedIPv6 {
-                            self.networkManager.reachability.lastObservedTunIPv6Available = probed
-                        } else {
-                            self.networkManager.reachability.lastObservedTunIPv6Available =
-                                await Task.detached(priority: .utility) {
-                                    MihomoTunIPv6.available()
-                                }.value
-                        }
-                    } else {
-                        self.networkManager.reachability.lastObservedTunIPv6Available = nil
-                    }
+                    await net.reachability.updateTunIPv6(info, probed: candidate.probedIPv6)
                     if outcome.sequence > 0 {
                         self.coreOps.lastStateSequence = max(
                             self.coreOps.lastStateSequence, outcome.sequence)
@@ -413,12 +405,15 @@ extension AppState {
 
                     if outcome.reusedRunning {
                         if info.tunEnabled { await net.reapplyActiveTunRoutesIfNeeded() }
-                        await self.syncNetworkBindings(for: info)
+                        try await self.syncNetworkBindings(for: info)
                         return
                     }
 
                     defer { self.proxySession.clearReplayingIfMatching(subscription.id) }
-                    await self.syncNetworkBindings(for: info)
+                    do { try await self.syncNetworkBindings(for: info) } catch {
+                        await self.proxySession.loadAndReplay(for: subscription.id)
+                        throw error
+                    }
                     self.appendLog(
                         .info,
                         outcome.hotReloaded
@@ -434,6 +429,16 @@ extension AppState {
                         await net.cleanupAll()
                     }
                 } catch {
+                    let restored = error as? CoreManager.RestoredReload
+                    if let restored, !self.isShuttingDown {
+                        if self.coreOps.stopRequested {
+                            self.proxySession.markReplaying(subscriptionID: restored.subscriptionID)
+                        } else {
+                            await Task { await self.proxySession.loadAndReplay(for: restored.subscriptionID) }
+                                .value
+                        }
+                    }
+                    let error = restored?.cause ?? error
                     let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                     let managerState = await self.coreManager.currentState()
                     if currentStopOnFail || !managerState.isRunning {
@@ -487,18 +492,18 @@ extension AppState {
                 || previousInfo?.hotPatchBaseSHA256 != newInfo.hotPatchBaseSHA256
             if configBaseChanged {
                 coreOps.modePatchGeneration &+= 1
-                proxySession.resetSessionTimeouts()
+                proxySession.resetSession()
             }
             updateTelemetryStreams(forceRestart: !sameProcess)
         case .starting:
             coreOps.modePatchGeneration &+= 1
-            proxySession.resetSessionTimeouts()
+            proxySession.resetSession()
             networkManager.reachability.stopPathMonitoring()
             telemetry.stopAllStreams()
         case .stopped, .stopping, .failed:
             GroupIconCache.shared.updateActiveLocalHTTPPort(nil)
             coreOps.modePatchGeneration &+= 1
-            proxySession.resetSessionTimeouts()
+            proxySession.resetSession()
             networkManager.reachability.stopPathMonitoring()
             telemetry.stopAllStreams()
             telemetry.resetLiveMetrics()
@@ -583,44 +588,37 @@ extension AppState {
                     coreOps.modePatchGeneration == generation
                 else { throw AppError.cancelled }
             }
-            let session = await coreManager.session()
-            guard coreOps.modePatchGeneration == generation, previousRunning == nil || session != nil else {
-                return
-            }
-            var patched = false
+            let expectedSequence = coreOps.lastStateSequence
+            var patchedSequence: UInt64?
             coreOps.settingsForBackgroundSaves = previous
             defer { coreOps.settingsForBackgroundSaves = nil }
             do {
                 settings.mode = mode
-                if let info = previousRunning, let session {
-                    coreState = .running(info.with(observedConfig: info.observedConfig.with(mode: mode)))
-                    try await session.setMode(mode)
-                    patched = true
-                    try checkGeneration()
-                    await syncHotPatchedRunningConfig(session: session)
+                if let info = previousRunning {
+                    var observed = info.observedConfig
+                    observed.mode = mode
+                    coreState = .running(info.with(observedConfig: observed))
+                    patchedSequence = try await applyHotPatch(.mode(mode), expectedSequence: expectedSequence)
                 }
                 try checkGeneration()
                 try await confirmSettingsSave()
                 try checkGeneration()
                 coreOps.lastSyncedSettings.mode = mode
-                if let session, effectiveMode != mode, settings.general.autoCloseConnections {
-                    try? await session.closeAllConnections()
+                if let patchedSequence, effectiveMode != mode, settings.general.autoCloseConnections {
+                    try? await coreManager.closeConnectionsIfCurrent(expectedSequence: patchedSequence)
                 }
             } catch {
                 settings.mode = previous.mode
                 coreOps.settingsForBackgroundSaves = settings
                 var message = error.localizedDescription
-                if coreOps.modePatchGeneration == generation, let info = previousRunning,
-                    coreState.runningInfo?.pid == info.pid
+                if let patchedSequence, patchedSequence == coreOps.lastStateSequence {
+                    do {
+                        _ = try await applyHotPatch(.mode(effectiveMode), expectedSequence: patchedSequence)
+                    } catch { message += "\n" + error.localizedDescription }
+                } else if patchedSequence == nil, expectedSequence == coreOps.lastStateSequence,
+                    let previousRunning
                 {
-                    if patched, let session {
-                        do {
-                            try await session.setMode(effectiveMode)
-                            await syncHotPatchedRunningConfig(session: session)
-                        } catch { message += "\n" + error.localizedDescription }
-                    } else {
-                        coreState = .running(info)
-                    }
+                    coreState = .running(previousRunning)
                 }
                 do { try await confirmSettingsSave() } catch {
                     if message != error.localizedDescription { message += "\n" + error.localizedDescription }
@@ -632,25 +630,22 @@ extension AppState {
         }
     }
 
-    func syncHotPatchedRunningConfig(session: MihomoSession) async {
-        guard let info = coreState.runningInfo else { return }
-        let observed = (try? await session.config()) ?? info.observedConfig
-        if let updated = await coreManager.updateActiveCompiledSHA(observedConfig: observed),
-            updated.info.pid == info.pid
-        {
-            coreOps.lastStateSequence = max(coreOps.lastStateSequence, updated.sequence)
-            coreState = .running(updated.info)
-        }
+    @discardableResult
+    func applyHotPatch(_ patch: CoreManager.LivePatch, expectedSequence: UInt64) async throws -> UInt64 {
+        let updated = try await coreManager.patchRunningConfig(patch, expectedSequence: expectedSequence)
+        guard updated.sequence >= coreOps.lastStateSequence else { throw AppError.cancelled }
+        coreOps.lastStateSequence = updated.sequence
+        coreState = .running(updated.info)
+        return updated.sequence
     }
 
     @discardableResult
     func updateLogLevel(_ level: LogLevel, showErrorToast: Bool = true) async -> String? {
         let previousLevel = settings.proxy.logLevel
         settings.proxy.logLevel = level
-        if let session = await coreManager.session() {
+        if coreState.isRunning {
             do {
-                try await session.setLogLevel(level)
-                await syncHotPatchedRunningConfig(session: session)
+                try await applyHotPatch(.logLevel(level), expectedSequence: coreOps.lastStateSequence)
                 coreOps.lastSyncedSettings.proxy.logLevel = level
                 saveData()
                 syncLogStream(forceRestart: true)

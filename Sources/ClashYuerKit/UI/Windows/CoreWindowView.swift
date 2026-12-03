@@ -37,13 +37,44 @@ struct CoreWindowView: View {
 
 // MARK: - Core & Maintenance Content Page
 
+struct ProviderListState {
+    private(set) var session: CoreRunState.RoutingIdentity?
+    private(set) var providers: [ProviderInfo] = []
+    private(set) var resolvableIDs: Set<String> = []
+    private var generation: UInt64 = 0
+
+    mutating func reset(for session: CoreRunState.RoutingIdentity?) {
+        generation &+= 1
+        self.session = session
+        providers = []
+        resolvableIDs = []
+    }
+
+    mutating func beginLoad() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    func accepts(_ request: UInt64, liveSession: CoreRunState.RoutingIdentity?) -> Bool {
+        !Task.isCancelled && session != nil && session == liveSession && generation == request
+    }
+
+    mutating func publish(
+        _ entries: [ProviderInfo], resolvable: Set<String>, request: UInt64,
+        liveSession: CoreRunState.RoutingIdentity?
+    ) {
+        guard accepts(request, liveSession: liveSession) else { return }
+        providers = entries
+        resolvableIDs = resolvable
+    }
+}
+
 @MainActor
 struct CoreMaintenancePage: View {
     let state: AppState
     var onError: (@MainActor (String) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
-    @State private var providers: [ProviderInfo] = []
-    @State private var resolvableProviderIDs: Set<String> = []
+    @State private var providerList = ProviderListState()
     @State private var refreshingProviderIDs: Set<String> = []
     @State private var inspectedProvider: ProviderInfo?
     @State private var confirmingCache: String?
@@ -181,30 +212,41 @@ struct CoreMaintenancePage: View {
 
             providerSection(
                 title: state.tr("代理集合", "Proxy Providers"),
-                items: providers.filter { $0.kind == .proxy })
+                items: providerList.providers.filter { $0.kind == .proxy })
             providerSection(
                 title: state.tr("规则集合", "Rule Providers"),
-                items: providers.filter { $0.kind == .rule })
+                items: providerList.providers.filter { $0.kind == .rule })
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .background(HostWindowReader(box: hostWindow))
-        .task(id: state.coreState) { await loadProviders() }
+        .task(id: state.coreState.routingIdentity) {
+            guard !Task.isCancelled else { return }
+            providerList.reset(for: state.coreState.routingIdentity)
+            inspectedProvider = nil
+            refreshingProviderIDs = []
+            if let identity = providerList.session { _ = try? await loadProviders(for: identity) }
+        }
         .onAppear { state.refreshHelperStatus() }
         .onDisappear {
+            providerList.reset(for: nil)
             geoFeedback.cancel()
             dnsFeedback.cancel()
             fakeIPFeedback.cancel()
             upToDateFeedback.cancel()
             inspectedProvider = nil
-            providers.removeAll(keepingCapacity: false)
-            resolvableProviderIDs.removeAll(keepingCapacity: false)
             refreshingProviderIDs.removeAll(keepingCapacity: false)
             ConfigPreviewReader.clearCachedProviderPaths()
         }
         .sheet(isPresented: $showingRecovery) { NetworkRecoverySheet(state: state) }
         .sheet(item: $inspectedProvider) { provider in
-            ProviderInformationSheet(state: state, provider: provider) { await loadProviders() }
+            if let identity = providerList.session {
+                ProviderInformationSheet(state: state, provider: provider, identity: identity) {
+                    try await loadProviders(for: identity, refreshing: provider).first {
+                        $0.id == provider.id
+                    }
+                }
+            }
         }
         .confirmationDialog(
             state.tr("确认卸载特权助手？", "Uninstall Privileged Helper?"),
@@ -212,7 +254,7 @@ struct CoreMaintenancePage: View {
         ) {
             Button(state.tr("卸载", "Uninstall"), role: .destructive) {
                 Task {
-                    if let err = await state.uninstallHelperInteractive(), !err.isEmpty {
+                    if let err = await SystemServices.uninstallHelper(in: state), !err.isEmpty {
                         onError?(err)
                     }
                 }
@@ -516,9 +558,9 @@ struct CoreMaintenancePage: View {
                             .font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
                             .layoutPriority(1).help(provider.name)
                         Spacer(minLength: 4)
-                        if vehicle == "http" {
+                        if vehicle == "http", let identity = providerList.session {
                             Button {
-                                Task { await refreshProvider(provider) }
+                                Task { await refreshProvider(provider, for: identity) }
                             } label: {
                                 if isRefreshing {
                                     ProgressView().controlSize(.mini)
@@ -542,7 +584,7 @@ struct CoreMaintenancePage: View {
                                 }
                             }
                         }
-                        .disabled(!resolvableProviderIDs.contains(provider.id))
+                        .disabled(!providerList.resolvableIDs.contains(provider.id))
 
                         WindowIconButton(
                             symbol: "info.circle",
@@ -555,41 +597,49 @@ struct CoreMaintenancePage: View {
         }
     }
 
-    private func loadProviders() async {
-        guard let session = await state.coreManager.session() else {
-            providers = []
-            resolvableProviderIDs = []
-            return
-        }
-        let loaded = (try? await session.providers()) ?? []
+    private func loadProviders(
+        for identity: CoreRunState.RoutingIdentity, refreshing provider: ProviderInfo? = nil
+    )
+        async throws -> [ProviderInfo]
+    {
+        guard !Task.isCancelled, providerList.session == identity,
+            state.coreState.routingIdentity == identity,
+            let running = state.coreState.runningInfo
+        else { throw AppError.cancelled }
+        let request = providerList.beginLoad()
+        let loaded = try await state.coreManager.providers(
+            for: identity, refreshing: provider, expectedSequence: state.coreOps.lastStateSequence)
         var validIDs: Set<String> = []
         for provider in loaded {
+            guard providerList.accepts(request, liveSession: state.coreState.routingIdentity) else {
+                throw AppError.cancelled
+            }
             let vehicle = provider.vehicleType.lowercased()
             if (vehicle == "file" || vehicle == "http"),
                 await ConfigPreviewReader.hasProviderFile(
-                    for: provider, storage: state.storage, runningInfo: state.coreState.runningInfo)
+                    for: provider, storage: state.storage, runningInfo: running)
             {
                 validIDs.insert(provider.id)
             }
         }
-        providers = loaded
-        resolvableProviderIDs = validIDs
+        guard await state.coreManager.currentState().routingIdentity == identity,
+            providerList.accepts(request, liveSession: state.coreState.routingIdentity)
+        else { throw AppError.cancelled }
+        providerList.publish(
+            loaded, resolvable: validIDs, request: request, liveSession: state.coreState.routingIdentity)
+        return loaded
     }
 
-    private func refreshProvider(_ provider: ProviderInfo) async {
-        guard !refreshingProviderIDs.contains(provider.id),
-            let session = await state.coreManager.session()
-        else { return }
+    private func refreshProvider(_ provider: ProviderInfo, for identity: CoreRunState.RoutingIdentity) async {
+        guard providerList.session == identity, !refreshingProviderIDs.contains(provider.id) else { return }
         refreshingProviderIDs.insert(provider.id)
-        defer { refreshingProviderIDs.remove(provider.id) }
+        defer { if providerList.session == identity { refreshingProviderIDs.remove(provider.id) } }
         do {
-            if provider.kind == .proxy {
-                try await session.refreshProxyProvider(name: provider.name)
-            } else {
-                try await session.refreshRuleProvider(name: provider.name)
-            }
-            await loadProviders()
+            _ = try await loadProviders(for: identity, refreshing: provider)
         } catch {
+            guard providerList.session == identity, state.coreState.routingIdentity == identity,
+                (error as? AppError) != .cancelled, !Task.isCancelled
+            else { return }
             state.reportError(error, showToast: false)
             onError?((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }

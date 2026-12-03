@@ -7,5 +7,5 @@
   "version": "1.0.0",
   "build": "1",
   "schema": 1,
-  "helperProtocol": 11
+  "helperProtocol": 13
 }

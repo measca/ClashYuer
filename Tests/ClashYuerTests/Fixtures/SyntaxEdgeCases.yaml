@@ -1,0 +1,6 @@
+- DOMAIN-SUFFIX,example.com,"🇺🇸 US #1"
+url: https://example.com/true/DIRECT/8080
+cidr: 192.168.1.0/24
+escaped: 'it''s #1'
+typing: "hello # world
+plainBrace: foo: bar "{baz}"

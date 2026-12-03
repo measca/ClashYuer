@@ -86,6 +86,7 @@ struct HelperInstallState: Equatable, Sendable {
     var hasInstalledLocal = false
     var isBusy = false
     var isRecoveryBusy = false
+    var recoveryNeedsSave = false
     var lastPrompt: HelperPrompt?
     var testingReadyOverride: Bool?
 

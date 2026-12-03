@@ -1,0 +1,10 @@
+external-ui: /etc/passwd
+listeners: [{name: evil, type: socks, port: 9999}]
+rule-providers:
+  escaped: {type: file, behavior: domain, path: ../../state.json}
+  remoteA: {type: http, behavior: domain, url: https://a.example/rules.yaml}
+dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 172.19.0.1/16}
+tun: {inet4-address: [172.19.5.1/30], route-exclude-address: [172.16.0.0/12]}
+proxies: []
+proxy-groups: []
+rules: ["MATCH,DIRECT"]

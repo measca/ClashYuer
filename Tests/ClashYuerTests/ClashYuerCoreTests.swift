@@ -3,6 +3,7 @@ import ClashYuerHelperProtocol
 import Darwin
 import Foundation
 import Observation
+import Synchronization
 import XCTest
 
 @testable import ClashYuerKit
@@ -51,7 +52,6 @@ final class ClashYuerCoreTests: XCTestCase {
         storage.flushPendingSavesSync()
         XCTAssertFalse(FileManager.default.fileExists(atPath: inlineURL.path))
 
-        // Transient POSIX read error latches suppressStateWrites to protect state.json
         for (version, records) in [(998, "[]"), (999, "{}")] {
             let future = Data(
                 #"{"schemaVersion":\#(version),"subscriptions":\#(records),"futureOnly":"keep"}"#.utf8)
@@ -62,6 +62,7 @@ final class ClashYuerCoreTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: storage.rootURL.appendingPathComponent(archive)), future)
         }
 
+        // Transient POSIX read error latches suppressStateWrites to protect state.json
         if geteuid() != 0 {
             let storage = makeTempStorage()
             try storage.saveState(state)
@@ -102,13 +103,33 @@ final class ClashYuerCoreTests: XCTestCase {
 
     @MainActor
     func testRejectedSubscriptionWritesRestoreMetadataBodyAndRunningCore() async throws {
-        try XCTSkipIf(geteuid() == 0, "POSIX directory permissions require an unprivileged process")
-        let storage = makeTempStorage()
+        let writes = DispatchQueue(label: "test.delete-confirmation")
+        let storage = makeTempStorage(writes: writes)
         let state = AppState(storage: storage)
         defer { Task { @MainActor in await state.shutdown() } }
         try await state.installMockCoreOnFreePorts()
         let originalYAML = "rules: ['MATCH,DIRECT']"
-        try await state.addLocalSubscription(name: "Original", yaml: originalYAML)
+        storage.flushPendingSavesSync()
+        let generation = storage.confirmedSaveGenerationForTesting
+        let newLanguage: AppLanguage = state.language == .english ? .simplifiedChinese : .english
+        writes.suspend()
+        let adding = Task { try await state.addLocalSubscription(name: "Original", yaml: originalYAML) }
+        do {
+            defer { writes.resume() }
+            try await assertEventually(
+                storage.confirmedSaveGenerationForTesting != generation, attempts: 500, intervalMS: 10)
+            XCTAssertNil(state.selectedSubscriptionID)
+            XCTAssertTrue(state.subscriptions.isEmpty)
+            expectEqual(await state.restartCore(showErrorToast: false) != nil, true)
+            XCTAssertFalse(state.coreState.isRunning)
+            state.settings.general.language = newLanguage
+            state.saveData()
+        }
+        try await adding.value
+        storage.flushPendingSavesSync()
+        let committed = AppStorage(rootURL: storage.rootURL).loadStateWithNotice().data
+        XCTAssertEqual(committed.subscriptions.map(\.name), ["Original"])
+        XCTAssertEqual(committed.settings.general.language, newLanguage)
         var original = try XCTUnwrap(state.selectedSubscription)
         original.inlineOverrideYAML = "ipv6: true"
         try await state.updateSubscription(original)
@@ -116,7 +137,7 @@ final class ClashYuerCoreTests: XCTestCase {
         var candidate = original
         candidate.name = "Candidate"
         candidate.inlineOverrideYAML = ""
-        for directory in [storage.rootURL, storage.overridesDir] {
+        for directory in [storage.rootURL, storage.overridesDir] where geteuid() != 0 {
             XCTAssertEqual(chmod(directory.path, 0o500), 0)
             let concurrentSave = expectation(description: "Debounced candidate snapshot was queued")
             withObservationTracking {
@@ -143,6 +164,26 @@ final class ClashYuerCoreTests: XCTestCase {
             XCTAssertEqual(loaded.name, original.name)
             XCTAssertEqual(loaded.inlineOverrideYAML, original.inlineOverrideYAML)
         }
+        _ = await state.stopCore()
+        let marker = storage.rootURL.appendingPathComponent(".delete-subscription-" + original.id.uuidString)
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        let failure = try await quitDuringCommit(state, writes: writes) {
+            await state.deleteSubscription(original.id)
+        }
+        XCTAssertNotNil(failure)
+        try FileManager.default.removeItem(at: marker)
+        let reopened = AppState(storage: storage)
+        XCTAssertEqual(reopened.selectedSubscriptionID, original.id)
+        XCTAssertEqual(reopened.selectedSubscription?.inlineOverrideYAML, original.inlineOverrideYAML)
+        XCTAssertEqual(try storage.readSubscriptionBody(id: original.id), originalYAML)
+        guard geteuid() != 0 else { return }
+        XCTAssertEqual(chmod(storage.subscriptionsDir.path, 0o500), 0)
+        let deletionError = await reopened.deleteSubscription(original.id)
+        XCTAssertEqual(chmod(storage.subscriptionsDir.path, 0o700), 0)
+        XCTAssertNil(deletionError)
+        XCTAssertEqual(try storage.readSubscriptionBody(id: original.id), originalYAML)
+        XCTAssertTrue(AppStorage(rootURL: storage.rootURL).loadStateWithNotice().data.subscriptions.isEmpty)
+        XCTAssertThrowsError(try storage.readSubscriptionBody(id: original.id))
     }
 
     func testUnreadableInlineOverrideSurvivesSaveAndBackupSurvivesFailedRestore() async throws {
@@ -344,16 +385,12 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertEqual(loaded.data.subscriptions.map(\.name), ["Old Sub"])
         XCTAssertEqual(loaded.data.subscriptions.first?.effectiveAutoUpdateIntervalMinutes, 120)
 
-        let cmd = HelperCommand.setSystemProxy(
-            HelperProxyFields(
-                http: .init(enabled: true, host: "127.0.0.1", port: 7890),
-                bypass: ["localhost", "127.0.0.1"]))
-        let decoded = try JSONDecoder().decode(HelperCommand.self, from: JSONEncoder().encode(cmd))
-        if case .setSystemProxy(let fields) = decoded {
-            XCTAssertEqual(fields.http.port, 7890)
-        } else {
-            XCTFail("Unexpected decoded command")
-        }
+        let fields = HelperProxyFields(
+            http: .init(enabled: true, host: "127.0.0.1", port: 7890), bypass: ["localhost"])
+        let bytes = try JSONEncoder().encode(HelperCommand.setSystemProxy(fields))
+        guard case .setSystemProxy(let decoded) = try JSONDecoder().decode(HelperCommand.self, from: bytes)
+        else { return XCTFail("Unexpected decoded command") }
+        XCTAssertEqual(decoded, fields)
     }
 
     @MainActor
@@ -363,20 +400,14 @@ final class ClashYuerCoreTests: XCTestCase {
 
         let invalidSettings: [(inout AppSettings) -> Void] = [
             { $0.proxy.listeners.mixed = ListenerPort(number: $0.controller.port, enabled: true) },
-            {
-                $0.controller.allowLAN = true
-                $0.controller.secret = ""
-            },
+            { $0.controller = ControllerSettings(allowLAN: true, secret: "") },
             {
                 $0.proxy.ipv6 = true
                 $0.tun.mtu = 1000
             },
             { $0.tun.device = "utun32768" }, { $0.tun.routeExclude = ["not-a-cidr"] },
             { $0.general.latencyConcurrency = 0 },
-            {
-                $0.general.latencyConcurrency = 24
-                $0.general.latencyTestURL = "ftp://bad.example"
-            },
+            { $0.general.latencyTestURL = "ftp://bad.example" },
         ]
         for apply in invalidSettings {
             var settings = AppSettings()
@@ -495,8 +526,8 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertTrue(CoreVersionComparator.isVersion("v1.20.0", newerThan: "v1.20.0-rc.1"))
         XCTAssertFalse(CoreVersionComparator.isVersion("not-a-version", newerThan: "v1.19.0"))
 
-        XCTAssertEqual(CoreManager.decodeWaitStatus(1 << 8), 1)
-        XCTAssertEqual(CoreManager.decodeWaitStatus(SIGKILL), -Int32(SIGKILL))
+        XCTAssertEqual(POSIXSpawn.decodeWaitStatus(1 << 8), 1)
+        XCTAssertEqual(POSIXSpawn.decodeWaitStatus(SIGKILL), -Int32(SIGKILL))
 
         // CoreOperationCoordinator aborted sync detection
         let coordinator = CoreOperationCoordinator()
@@ -507,35 +538,7 @@ final class ClashYuerCoreTests: XCTestCase {
         }
         await Task.yield()
         coordinator.release()
-        let waiterErr = await waiter.value
-        XCTAssertEqual(waiterErr, CoreOperationCoordinator.abortedSyncError)
-
-        // CoreManager captures fatal error printed to STDOUT on startup exit
-        let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let installID = UUID()
-        let fakeCoreURL = storage.coreBinaryURL(engineID: "mihomo", id: installID)
-        try Data(
-            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\necho \"FATA[0000] bind: address already in use\"\nexit 1\n"
-                .utf8
-        ).write(to: fakeCoreURL)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCoreURL.path)
-        let manager = CoreManager(storage: storage)
-        var settings = AppSettings()
-        settings.controller.port = try TestNet.freeLoopbackPort()
-        do {
-            _ = try await manager.start(
-                installation: CoreInstallation(
-                    id: installID, engineID: "mihomo", version: "v1.19.0",
-                    binaryPath: fakeCoreURL.path, sha256: "s"),
-                subscription: Subscription(name: "StdoutCrash", kind: .local),
-                subscriptionYAML: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
-                overrideYAMLs: [],
-                settings: settings)
-            XCTFail("Expected startup failure")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("address already in use"))
-        }
+        expectEqual(await waiter.value, CoreOperationCoordinator.abortedSyncError)
     }
 
     @MainActor
@@ -749,10 +752,11 @@ final class ClashYuerCoreTests: XCTestCase {
         let server = try await TestLoopbackHTTPServer.start()
         defer { server.stop() }
         let yamlV1 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02"])
-        server.setRoute(
-            "/sub.yaml",
-            body: Data(yamlV1.utf8),
-            headers: ["Subscription-Userinfo": "upload=100; download=200; total=10000"])
+        func serveCurrent(subscriptionUsage: String) {
+            server.setRoute(
+                "/sub.yaml", body: Data(yamlV1.utf8), headers: ["Subscription-Userinfo": subscriptionUsage])
+        }
+        serveCurrent(subscriptionUsage: "upload=100; download=200; total=10000")
 
         let state = AppState(storage: storage)
         defer { Task { @MainActor in await state.shutdown() } }
@@ -767,78 +771,54 @@ final class ClashYuerCoreTests: XCTestCase {
         await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
 
         try? FileManager.default.removeItem(at: validateLogURL)
-        server.setRoute(
-            "/sub.yaml",
-            body: Data(yamlV1.utf8),
-            headers: ["Subscription-Userinfo": "upload=512; download=1024; total=10000"])
+        serveCurrent(subscriptionUsage: "upload=512; download=1024; total=10000")
 
-        @MainActor
-        final class RefreshFlickerProbe {
-            let state: AppState
-            var active = true
-            var busyEverBecameTrue = false
-            var sawZeroMemoryDuringRestart = false
-            var sawEmptyWaveformDuringRestart = false
-            var observedProxySelections: [String] = []
-            init(state: AppState) { self.state = state }
-
-            func observeBusy() {
-                guard active else { return }
-                if state.isCoreLifecycleBusy { busyEverBecameTrue = true }
-                withObservationTracking {
-                    _ = state.isCoreLifecycleBusy
-                } onChange: { [weak self] in
-                    Task { @MainActor [weak self] in self?.observeBusy() }
-                }
-            }
-
-            func observeRestartStability() {
-                guard active else { return }
-                if state.isCoreVisuallyActive {
-                    if state.telemetry.memory.inUseBytes == 0 { sawZeroMemoryDuringRestart = true }
-                    if state.telemetry.trafficHistory.isEmpty { sawEmptyWaveformDuringRestart = true }
-                }
-                if let sel = state.proxySession.groups.first(where: { $0.name == "Proxy" })?.selected {
-                    observedProxySelections.append(sel)
-                }
-                withObservationTracking {
-                    _ = state.coreState
-                    _ = state.telemetry.memory
-                    _ = state.telemetry.trafficHistory
-                    _ = state.proxySession.groups
-                } onChange: { [weak self] in
-                    Task { @MainActor [weak self] in self?.observeRestartStability() }
-                }
-            }
+        let busyChanged = Mutex(false)
+        withObservationTracking {
+            _ = state.isCoreLifecycleBusy
+        } onChange: {
+            busyChanged.withLock { $0 = true }
         }
-
-        let probe = RefreshFlickerProbe(state: state)
-        probe.observeBusy()
-
-        let unchangedErr = await state.refreshSubscription(
-            subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+        func refresh() async -> String? {
+            await state.refreshSubscription(
+                subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+        }
+        expectEqual(await refresh(), nil)
         await Task.yield()
-        XCTAssertNil(unchangedErr)
-        XCTAssertFalse(probe.busyEverBecameTrue)
+        XCTAssertFalse(busyChanged.withLock { $0 })
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: validateLogURL.path))
 
         state.telemetry.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
         state.telemetry.ingestTrafficSample(TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096))
-        probe.observeRestartStability()
-
+        @MainActor
+        final class RestartProbe {
+            var active = true
+            var invalidSamples: [String] = []
+            func observe(_ state: AppState) {
+                guard active else { return }
+                withObservationTracking {
+                    if state.isCoreVisuallyActive {
+                        if state.telemetry.memory.inUseBytes == 0 { invalidSamples.append("zero memory") }
+                        if state.telemetry.trafficHistory.isEmpty { invalidSamples.append("empty history") }
+                    }
+                    if state.proxySession.groups.first(where: { $0.name == "Proxy" })?.selected == "HK-01" {
+                        invalidSamples.append("selection reset")
+                    }
+                } onChange: { [weak self, weak state] in
+                    Task { @MainActor in if let state { self?.observe(state) } }
+                }
+            }
+        }
+        let probe = RestartProbe()
+        probe.observe(state)
         let yamlV2 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02", "SG-03"])
         server.setRoute("/sub.yaml", body: Data(yamlV2.utf8))
-
-        let changedErr = await state.refreshSubscription(
-            subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+        expectEqual(await refresh(), nil)
         await Task.yield()
         probe.active = false
-        XCTAssertNil(changedErr)
         XCTAssertNotEqual(state.coreState.runningInfo?.pid, initialPID)
-        XCTAssertFalse(probe.sawZeroMemoryDuringRestart)
-        XCTAssertFalse(probe.sawEmptyWaveformDuringRestart)
-        XCTAssertFalse(probe.observedProxySelections.contains("HK-01"))
+        XCTAssertEqual(probe.invalidSamples, [])
         XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
     }
 }

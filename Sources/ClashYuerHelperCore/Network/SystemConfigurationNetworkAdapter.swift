@@ -13,18 +13,18 @@ protocol HelperSystemNetworkAdapting: Sendable {
     var hasProxyBackup: Bool { get }
     var hasDNSBackup: Bool { get }
     func setSystemProxy(_ fields: HelperProxyFields) throws
-    func clearSystemProxy(force: Bool) throws
+    func clearSystemProxy(force: Bool, sweep: Bool) throws
     func setDNS(_ servers: [String]) throws
-    func clearDNS(force: Bool) throws
+    func clearDNS(force: Bool, sweep: Bool) throws
 }
 
 extension HelperSystemNetworkAdapting {
-    func clearSystemProxy() throws {
-        try clearSystemProxy(force: false)
+    func clearSystemProxy(force: Bool = false) throws {
+        try clearSystemProxy(force: force, sweep: force)
     }
 
-    func clearDNS() throws {
-        try clearDNS(force: false)
+    func clearDNS(force: Bool = false) throws {
+        try clearDNS(force: force, sweep: force)
     }
 }
 
@@ -61,6 +61,9 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         var appliedProxiesByService: [String: SavedProxyState]?
         var dnsByService: [String: [String]]?
         var appliedDNSByService: [String: [String]]?
+        // Before a commit the preferences on disk may still contain the preceding override.
+        var previousProxiesByService: [String: SavedProxyState]?
+        var previousDNSByService: [String: [String]]?
         var pendingApply: Set<PreferenceKind>?
     }
 
@@ -178,190 +181,192 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
     func setSystemProxy(_ fields: HelperProxyFields) throws {
         try Self.validateProxyFields(fields)
-        try withBaselineLock { cachedBaseline in
-            let originalBaseline = try loadBaselineForMutationLocked(
-                &cachedBaseline, resetIfCorrupt: false)
-            var precomputedBaseline: Baseline?
-            if let unlockedPrefs = try? makePreferences() {
-                SCPreferencesSynchronize(unlockedPrefs)
-                if let activeIDs = try? activeServiceIDs(in: unlockedPrefs) {
-                    let allIDs = candidateServiceIDs(
-                        active: activeIDs,
-                        previouslyTracked: originalBaseline.proxiesByService?.keys)
-                    var snap = originalBaseline.proxiesByService ?? [:]
-                    var appliedSnap = originalBaseline.appliedProxiesByService ?? [:]
-                    var anyDiff = false
-                    var baselineMutated = false
-                    for id in allIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeProxies, in: unlockedPrefs)
-                        else { continue }
-                        let currentDecoded = Self.decodeProxyState(entry.values)
-                        if let orig = snap[id] {
-                            let stillOwnedOrReset =
-                                currentDecoded == orig
-                                || (appliedSnap[id].map { Self.hasSameProxyRouting(currentDecoded, $0) }
-                                    ?? true)
-                            if !stillOwnedOrReset {
-                                continue
-                            }
-                        }
-                        let updated = Self.encodeProxy(
-                            fields,
-                            rawPACURLOverride: fields.pacURL?.absoluteString,
-                            autoDiscoveryOverride: false,
-                            preserving: entry.values,
-                            preserveDisabledEndpoints: false)
-                        if !(entry.values as NSDictionary).isEqual(to: updated) {
-                            anyDiff = true
-                        }
-                        if snap[id] == nil {
-                            snap[id] = Self.decodeProxyState(entry.values)
-                            baselineMutated = true
-                        }
-                        let expectedApplied = Self.decodeProxyState(updated)
-                        if appliedSnap[id] != expectedApplied {
-                            appliedSnap[id] = expectedApplied
-                            baselineMutated = true
-                        }
-                    }
-                    if anyDiff && (baselineMutated || originalBaseline.proxiesByService == nil) {
-                        var draft = originalBaseline
-                        draft.proxiesByService = snap
-                        draft.appliedProxiesByService = appliedSnap
-                        try saveBaselineLocked(&cachedBaseline, draft)
-                        precomputedBaseline = draft
-                    }
+        try setPreference(
+            .proxy, type: kSCNetworkProtocolTypeProxies, original: \.proxiesByService,
+            applied: \.appliedProxiesByService, previous: \.previousProxiesByService,
+            stillApplied: Self.hasSameProxyRouting,
+            checkSkipped: { id, current, last, previous in
+                if Self.skippedProxyNeedsUpdate(current, target: fields, last: last, previous: previous) {
+                    throw self.fault(
+                        .resourceOccupied,
+                        "Service \(id) still uses an active proxy endpoint and has externally modified settings."
+                    )
                 }
-            }
+            },
+            rebaseOriginal: { current, original, applied, previous in
+                Self.restoredProxy(
+                    current: current, original: original, applied: applied, previous: previous, force: false)
+            }, read: Self.decodeProxyState
+        ) { existing in
+            Self.encodeProxy(
+                fields, rawPACURLOverride: fields.pacURL?.absoluteString, autoDiscoveryOverride: false,
+                preserving: existing)
+        }
+    }
 
-            var wroteNewBaseline = precomputedBaseline != nil
-            var committed = false
-            do {
-                try withLockedPreferences { prefs in
-                    let activeIDs = try activeServiceIDs(in: prefs)
-                    let serviceIDs = candidateServiceIDs(
-                        active: activeIDs,
-                        previouslyTracked: originalBaseline.proxiesByService?.keys)
-                    var targetEntries:
-                        [(
-                            id: String, proto: SCNetworkProtocol, existing: [String: Any],
-                            updated: [String: Any]
-                        )] =
-                            []
-                    var anyChanged = false
+    func setDNS(_ servers: [String]) throws {
+        try Self.validateDNSServers(servers)
+        try setPreference(
+            .dns, type: kSCNetworkProtocolTypeDNS, original: \.dnsByService,
+            applied: \.appliedDNSByService, previous: \.previousDNSByService,
+            read: { $0[kSCPropNetDNSServerAddresses as String] as? [String] ?? [] }
+        ) { existing in
+            var updated = existing
+            updated[kSCPropNetDNSServerAddresses as String] = servers
+            return updated
+        }
+    }
 
-                    for id in serviceIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeProxies, in: prefs)
-                        else {
-                            continue
-                        }
-                        let currentDecoded = Self.decodeProxyState(entry.values)
-                        if let orig = originalBaseline.proxiesByService?[id] {
-                            let stillOwnedOrReset =
-                                currentDecoded == orig
-                                || (originalBaseline.appliedProxiesByService?[id].map {
-                                    Self.hasSameProxyRouting(currentDecoded, $0)
-                                } ?? true)
-                            if !stillOwnedOrReset {
-                                continue
-                            }
-                        }
-                        let updated = Self.encodeProxy(
-                            fields,
-                            rawPACURLOverride: fields.pacURL?.absoluteString,
-                            autoDiscoveryOverride: false,
-                            preserving: entry.values,
-                            preserveDisabledEndpoints: false)
-                        if !(entry.values as NSDictionary).isEqual(to: updated) {
-                            anyChanged = true
-                        }
-                        targetEntries.append((id, entry.proto, entry.values, updated))
+    private func setPreference<Value: Equatable>(
+        _ kind: PreferenceKind, type: CFString, original: WritableKeyPath<Baseline, [String: Value]?>,
+        applied: WritableKeyPath<Baseline, [String: Value]?>,
+        previous: WritableKeyPath<Baseline, [String: Value]?>,
+        stillApplied: (Value, Value) -> Bool = (==),
+        checkSkipped: (String, Value, Value, Value?) throws -> Void = { _, _, _, _ in },
+        rebaseOriginal: (Value, Value, Value?, Value?) -> Value = { _, original, _, _ in original },
+        read: ([String: Any]) -> Value, update: ([String: Any]) -> [String: Any]
+    ) throws {
+        try withBaselineLock { cached in
+            let initial = try loadBaselineForMutationLocked(&cached, resetIfCorrupt: false)
+            try withLockedPreferences { prefs in
+                var journal = initial
+                var originals = initial[keyPath: original] ?? [:]
+                var appliedValues = initial[keyPath: applied] ?? [:]
+                var preceding = initial[keyPath: previous] ?? [:]
+                var confirmed = Set<String>()
+                var changed = false
+                for id in candidateServiceIDs(
+                    active: try activeServiceIDs(in: prefs), previouslyTracked: originals.keys)
+                {
+                    guard let entry = try? protocolEntry(serviceID: id, type: type, in: prefs) else {
+                        continue
                     }
-
-                    guard anyChanged else {
-                        if wroteNewBaseline {
-                            try saveBaselineLocked(&cachedBaseline, originalBaseline)
-                            wroteNewBaseline = false
-                        }
-                        try commitAndApply(
-                            prefs, .proxy, changed: false, baseline: &cachedBaseline, committed: &committed)
-                        return
+                    let current = read(entry.values)
+                    if let saved = originals[id], let last = appliedValues[id],
+                        current != saved, !stillApplied(current, last),
+                        preceding[id].map({ stillApplied(current, $0) }) != true
+                    {
+                        // Staged SCPreferences changes are discarded if any service blocks this transition.
+                        try checkSkipped(id, current, last, preceding[id])
+                        continue
                     }
-
-                    var baseline = originalBaseline
-                    var snapshot = baseline.proxiesByService ?? [:]
-                    var appliedSnapshot = baseline.appliedProxiesByService ?? [:]
-                    for item in targetEntries {
-                        if snapshot[item.id] == nil {
-                            snapshot[item.id] = Self.decodeProxyState(item.existing)
+                    let updated = update(entry.values)
+                    let candidate = read(updated)
+                    if !(entry.values as NSDictionary).isEqual(to: updated) {
+                        guard SCNetworkProtocolSetConfiguration(entry.proto, updated as CFDictionary) else {
+                            throw fault(
+                                .io, "Failed to set \(kind.rawValue) configuration for service \(id).")
                         }
-                        let expectedApplied = Self.decodeProxyState(item.updated)
-                        if appliedSnapshot[item.id] != expectedApplied {
-                            appliedSnapshot[item.id] = expectedApplied
-                        }
+                        changed = true
+                        originals[id] =
+                            originals[id].map {
+                                rebaseOriginal(current, $0, appliedValues[id], preceding[id])
+                            } ?? current
+                        preceding[id] = current != originals[id] && current != candidate ? current : nil
                     }
-                    baseline.proxiesByService = snapshot
-                    baseline.appliedProxiesByService = appliedSnapshot
-                    if baseline != cachedBaseline {
-                        try saveBaselineLocked(&cachedBaseline, baseline)
-                        wroteNewBaseline = true
-                    }
-
-                    for item in targetEntries {
-                        guard !(item.existing as NSDictionary).isEqual(to: item.updated) else { continue }
-                        guard SCNetworkProtocolSetConfiguration(item.proto, item.updated as CFDictionary)
-                        else {
-                            throw fault(.io, "Failed to set proxy configuration for service \(item.id).")
-                        }
-                    }
-                    try commitAndApply(
-                        prefs, .proxy, changed: true, baseline: &cachedBaseline, committed: &committed)
+                    if originals[id] != nil { appliedValues[id] = candidate }
+                    confirmed.insert(id)
                 }
-            } catch {
-                if wroteNewBaseline && !committed {
-                    try? saveBaselineLocked(&cachedBaseline, originalBaseline)
+                if changed {
+                    journal[keyPath: original] = originals
+                    journal[keyPath: applied] = appliedValues
+                    journal[keyPath: previous] = preceding.isEmpty ? nil : preceding
                 }
-                throw error
+                var committed = false
+                try commitAndApply(
+                    kind, changed: changed, baseline: &cached, committed: &committed,
+                    journal: journal, commit: { SCPreferencesCommitChanges(prefs) },
+                    apply: { SCPreferencesApplyChanges(prefs) },
+                    acknowledge: { baseline in
+                        if !appliedValues.isEmpty { baseline[keyPath: applied] = appliedValues }
+                        let remaining = baseline[keyPath: previous]?.filter { !confirmed.contains($0.key) }
+                        baseline[keyPath: previous] = remaining?.isEmpty == false ? remaining : nil
+                    })
             }
         }
     }
 
     private static func hasSameProxyRouting(_ lhs: SavedProxyState, _ rhs: SavedProxyState) -> Bool {
-        let lhsPAC = lhs.rawPACURLString ?? lhs.fields.pacURL?.absoluteString
-        let rhsPAC = rhs.rawPACURLString ?? rhs.fields.pacURL?.absoluteString
-        return lhs.fields.http == rhs.fields.http
-            && lhs.fields.https == rhs.fields.https
+        lhs.fields.http == rhs.fields.http && lhs.fields.https == rhs.fields.https
             && lhs.fields.socks == rhs.fields.socks
             && lhs.fields.pacEnabled == rhs.fields.pacEnabled
-            && (!lhs.fields.pacEnabled || lhsPAC == rhsPAC)
+            && (!lhs.fields.pacEnabled
+                || (lhs.rawPACURLString ?? lhs.fields.pacURL?.absoluteString)
+                    == (rhs.rawPACURLString ?? rhs.fields.pacURL?.absoluteString))
     }
 
-    static func shouldRestoreProxy(
-        current: SavedProxyState,
-        original: SavedProxyState,
-        applied: SavedProxyState?,
-        force: Bool
+    static func skippedProxyNeedsUpdate(
+        _ current: SavedProxyState, target: HelperProxyFields, last: SavedProxyState,
+        previous: SavedProxyState?
     ) -> Bool {
-        if current == original { return false }
-        if force { return true }
-        guard let applied else { return true }
-        return hasSameProxyRouting(current, applied)
+        let bypass = current.fields.bypass
+        let bypassNeedsUpdate =
+            bypass != target.bypass && (bypass == last.fields.bypass || bypass == previous?.fields.bypass)
+        for key in [\HelperProxyFields.http, \.https, \.socks] {
+            let live = current.fields[keyPath: key]
+            if live.enabled, live != target[keyPath: key] || bypassNeedsUpdate,
+                live == last.fields[keyPath: key] || live == previous?.fields[keyPath: key]
+            {
+                return true
+            }
+        }
+        let activeURL = current.rawPACURLString ?? current.fields.pacURL?.absoluteString
+        return usesRecordedPAC(current, last: last, previous: previous)
+            && (!target.pacEnabled || target.pacURL?.absoluteString != activeURL || bypassNeedsUpdate)
+    }
+
+    private static func usesRecordedPAC(
+        _ current: SavedProxyState, last: SavedProxyState, previous: SavedProxyState?
+    )
+        -> Bool
+    {
+        func endpoint(_ state: SavedProxyState?) -> URLComponents? {
+            guard let state, state.fields.pacEnabled,
+                let raw = state.rawPACURLString ?? state.fields.pacURL?.absoluteString,
+                var url = URLComponents(string: raw)
+            else { return nil }
+            url.query = nil
+            url.fragment = nil
+            return url
+        }
+        guard let active = endpoint(current) else { return false }
+        return active == endpoint(last) || active == endpoint(previous)
+    }
+
+    static func restoredProxy(
+        current: SavedProxyState, original: SavedProxyState, applied: SavedProxyState?,
+        previous: SavedProxyState? = nil, force: Bool
+    ) -> SavedProxyState {
+        guard !force, let applied else { return original }
+        var restored = current
+        func owned<T: Equatable>(_ key: KeyPath<SavedProxyState, T>) -> Bool {
+            current[keyPath: key] == applied[keyPath: key]
+                || previous.map { current[keyPath: key] == $0[keyPath: key] } == true
+        }
+        if owned(\.fields.http) { restored.fields.http = original.fields.http }
+        if owned(\.fields.https) { restored.fields.https = original.fields.https }
+        if owned(\.fields.socks) { restored.fields.socks = original.fields.socks }
+        if owned(\.fields.bypass) { restored.fields.bypass = original.fields.bypass }
+        if owned(\.autoDiscoveryEnabled) { restored.autoDiscoveryEnabled = original.autoDiscoveryEnabled }
+        func samePAC(_ state: SavedProxyState) -> Bool {
+            current.fields.pacEnabled == state.fields.pacEnabled
+                && (current.rawPACURLString ?? current.fields.pacURL?.absoluteString)
+                    == (state.rawPACURLString ?? state.fields.pacURL?.absoluteString)
+        }
+        if usesRecordedPAC(current, last: applied, previous: previous) || samePAC(applied)
+            || previous.map(samePAC) == true
+        {
+            restored.fields.pacEnabled = original.fields.pacEnabled
+            restored.fields.pacURL = original.fields.pacURL
+            restored.rawPACURLString = original.rawPACURLString
+        }
+        return restored
     }
 
     static func shouldRestoreDNS(
-        current: [String],
-        original: [String],
-        applied: [String]?,
-        force: Bool
+        current: [String], original: [String], applied: [String]?, previous: [String]? = nil
     ) -> Bool {
-        if current == original { return false }
-        if force { return true }
-        guard let applied else { return true }
-        return current == applied
+        current != original && (current == applied || current == previous)
     }
 
     private static func isLoopbackProxyHost(_ raw: String) -> Bool {
@@ -397,28 +402,14 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         return changed ? updated : nil
     }
 
-    private static func isResidualTunAutoDNS(_ servers: [String]) -> Bool {
-        guard !servers.isEmpty else { return false }
-        return servers.allSatisfy { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let v4 = TunIPv4.parse(trimmed) {
-                return (v4 & 0xfffe_0000) == 0xc612_0000  // 198.18.0.0/15 FakeIP
-            }
-            if let v6 = TunIPv6Address(trimmed) {
-                return v6.isUniqueLocal  // fc00::/7 ULA TUN DNS
-            }
-            return false
-        }
-    }
-
-    func clearSystemProxy(force: Bool = false) throws {
+    func clearSystemProxy(force: Bool, sweep: Bool) throws {
         try withBaselineLock { cachedBaseline in
-            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
+            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force && sweep)
             guard let saved = baseline.proxiesByService else {
-                guard force || baseline.pendingApply?.contains(.proxy) == true else { return }
+                guard sweep || baseline.pendingApply?.contains(.proxy) == true else { return }
                 // Baseline missing/corrupt during explicit System Network Recovery: sweep residual loopback proxies.
                 try withLockedPreferences { prefs in
-                    let activeIDs = force ? try activeServiceIDs(in: prefs) : []
+                    let activeIDs = sweep ? try activeServiceIDs(in: prefs) : []
                     var anyModified = false
                     var firstSweepError: Error?
                     for id in activeIDs {
@@ -460,27 +451,18 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                         continue
                     }
                     let currentDecoded = Self.decodeProxyState(entry.values)
-                    if currentDecoded == original {
-                        remaining.removeValue(forKey: id)
-                        remainingApplied.removeValue(forKey: id)
-                        continue
-                    }
-                    if !Self.shouldRestoreProxy(
-                        current: currentDecoded,
-                        original: original,
-                        applied: remainingApplied[id],
+                    let target = Self.restoredProxy(
+                        current: currentDecoded, original: original,
+                        applied: remainingApplied[id], previous: baseline.previousProxiesByService?[id],
                         force: force)
-                    {
-                        // User or another VPN intentionally superseded our proxy: drop stale baseline entry
-                        // so next app launch does NOT force-clobber user network settings (`[2.9]`).
+                    if currentDecoded == target {
                         remaining.removeValue(forKey: id)
                         remainingApplied.removeValue(forKey: id)
                         continue
                     }
                     let restored = Self.encodeProxy(
-                        original.fields,
-                        rawPACURLOverride: original.rawPACURLString,
-                        autoDiscoveryOverride: original.autoDiscoveryEnabled,
+                        target.fields, rawPACURLOverride: target.rawPACURLString,
+                        autoDiscoveryOverride: target.autoDiscoveryEnabled,
                         preserving: entry.values,
                         preserveDisabledEndpoints: true)
                     if (entry.values as NSDictionary).isEqual(to: restored) {
@@ -504,6 +486,9 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
             baseline.pendingApply = cachedBaseline?.pendingApply
             // Persist/unlink baseline OUTSIDE `SCPreferencesLock` (`[5.7]`).
+            baseline.previousProxiesByService = baseline.previousProxiesByService?.filter {
+                remaining[$0.key] != nil
+            }
             baseline.proxiesByService = remaining.isEmpty ? nil : remaining
             baseline.appliedProxiesByService =
                 remaining.isEmpty ? nil : (remainingApplied.isEmpty ? nil : remainingApplied)
@@ -512,182 +497,16 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         }
     }
 
-    func setDNS(_ servers: [String]) throws {
-        try Self.validateDNSServers(servers)
+    func clearDNS(force: Bool, sweep: Bool) throws {
         try withBaselineLock { cachedBaseline in
-            let originalBaseline = try loadBaselineForMutationLocked(
-                &cachedBaseline, resetIfCorrupt: false)
-            var precomputedBaseline: Baseline?
-            if let unlockedPrefs = try? makePreferences() {
-                SCPreferencesSynchronize(unlockedPrefs)
-                if let activeIDs = try? activeServiceIDs(in: unlockedPrefs) {
-                    let allIDs = candidateServiceIDs(
-                        active: activeIDs,
-                        previouslyTracked: originalBaseline.dnsByService?.keys)
-                    var snap = originalBaseline.dnsByService ?? [:]
-                    var appliedSnap = originalBaseline.appliedDNSByService ?? [:]
-                    var anyDiff = false
-                    var baselineMutated = false
-                    for id in allIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeDNS, in: unlockedPrefs)
-                        else { continue }
-                        let currentServers =
-                            entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        if let orig = snap[id] {
-                            let stillOwnedOrReset =
-                                currentServers == orig
-                                || (appliedSnap[id].map { currentServers == $0 } ?? true)
-                            if !stillOwnedOrReset {
-                                continue
-                            }
-                        }
-                        if currentServers != servers {
-                            anyDiff = true
-                        }
-                        if snap[id] == nil {
-                            snap[id] = currentServers
-                            baselineMutated = true
-                        }
-                        if appliedSnap[id] != servers {
-                            appliedSnap[id] = servers
-                            baselineMutated = true
-                        }
-                    }
-                    if anyDiff && (baselineMutated || originalBaseline.dnsByService == nil) {
-                        var draft = originalBaseline
-                        draft.dnsByService = snap
-                        draft.appliedDNSByService = appliedSnap
-                        try saveBaselineLocked(&cachedBaseline, draft)
-                        precomputedBaseline = draft
-                    }
-                }
-            }
-
-            var wroteNewBaseline = precomputedBaseline != nil
-            var committed = false
-            do {
-                try withLockedPreferences { prefs in
-                    let activeIDs = try activeServiceIDs(in: prefs)
-                    let serviceIDs = candidateServiceIDs(
-                        active: activeIDs,
-                        previouslyTracked: originalBaseline.dnsByService?.keys)
-                    var targetEntries:
-                        [(
-                            id: String, proto: SCNetworkProtocol, existing: [String: Any],
-                            updated: [String: Any]
-                        )] =
-                            []
-                    var anyChanged = false
-
-                    for id in serviceIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeDNS, in: prefs)
-                        else {
-                            continue
-                        }
-                        let currentServers =
-                            entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        if let orig = originalBaseline.dnsByService?[id] {
-                            let stillOwnedOrReset =
-                                currentServers == orig
-                                || (originalBaseline.appliedDNSByService?[id].map { currentServers == $0 }
-                                    ?? true)
-                            if !stillOwnedOrReset {
-                                continue
-                            }
-                        }
-                        var updated = entry.values
-                        updated[kSCPropNetDNSServerAddresses as String] = servers.isEmpty ? nil : servers
-                        if currentServers != servers {
-                            anyChanged = true
-                        }
-                        targetEntries.append((id, entry.proto, entry.values, updated))
-                    }
-
-                    guard anyChanged else {
-                        if wroteNewBaseline {
-                            try saveBaselineLocked(&cachedBaseline, originalBaseline)
-                            wroteNewBaseline = false
-                        }
-                        try commitAndApply(
-                            prefs, .dns, changed: false, baseline: &cachedBaseline, committed: &committed)
-                        return
-                    }
-
-                    var baseline = originalBaseline
-                    var snapshot = baseline.dnsByService ?? [:]
-                    var appliedSnapshot = baseline.appliedDNSByService ?? [:]
-                    for item in targetEntries {
-                        if snapshot[item.id] == nil {
-                            snapshot[item.id] =
-                                item.existing[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        }
-                        if appliedSnapshot[item.id] != servers {
-                            appliedSnapshot[item.id] = servers
-                        }
-                    }
-                    baseline.dnsByService = snapshot
-                    baseline.appliedDNSByService = appliedSnapshot
-                    if baseline != cachedBaseline {
-                        try saveBaselineLocked(&cachedBaseline, baseline)
-                        wroteNewBaseline = true
-                    }
-
-                    for item in targetEntries {
-                        let currentServers =
-                            item.existing[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        guard currentServers != servers else { continue }
-                        guard SCNetworkProtocolSetConfiguration(item.proto, item.updated as CFDictionary)
-                        else {
-                            throw fault(.io, "Failed to set DNS configuration for service \(item.id).")
-                        }
-                    }
-                    try commitAndApply(
-                        prefs, .dns, changed: true, baseline: &cachedBaseline, committed: &committed)
-                }
-            } catch {
-                if wroteNewBaseline && !committed {
-                    try? saveBaselineLocked(&cachedBaseline, originalBaseline)
-                }
-                throw error
-            }
-        }
-    }
-
-    func clearDNS(force: Bool = false) throws {
-        try withBaselineLock { cachedBaseline in
-            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
+            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force && sweep)
             guard let saved = baseline.dnsByService else {
-                guard force || baseline.pendingApply?.contains(.dns) == true else { return }
-                // Baseline missing/corrupt during explicit System Network Recovery: sweep residual FakeIP/ULA DNS.
+                // A ULA or FakeIP address alone does not identify a ClashYuer DNS lease.
+                guard baseline.pendingApply?.contains(.dns) == true else { return }
                 try withLockedPreferences { prefs in
-                    let activeIDs = force ? try activeServiceIDs(in: prefs) : []
-                    var anyModified = false
-                    var firstSweepError: Error?
-                    for id in activeIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeDNS, in: prefs)
-                        else { continue }
-                        let currentServers =
-                            entry.values[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                        guard Self.isResidualTunAutoDNS(currentServers) else { continue }
-                        var cleaned = entry.values
-                        cleaned[kSCPropNetDNSServerAddresses as String] = nil
-                        if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
-                            anyModified = true
-                        } else if firstSweepError == nil {
-                            firstSweepError = fault(
-                                .io, "Failed to clear residual DNS configuration for service \(id).")
-                        }
-                    }
                     var committed = false
                     try commitAndApply(
-                        prefs, .dns, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
-                    if let firstSweepError { throw firstSweepError }
+                        prefs, .dns, changed: false, baseline: &cachedBaseline, committed: &committed)
                 }
                 return
             }
@@ -717,8 +536,7 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     if !Self.shouldRestoreDNS(
                         current: currentServers,
                         original: original,
-                        applied: remainingApplied[id],
-                        force: force)
+                        applied: remainingApplied[id], previous: baseline.previousDNSByService?[id])
                     {
                         // Relinquish service when user/other VPN superseded DNS externally (`[2.9]`).
                         remaining.removeValue(forKey: id)
@@ -743,6 +561,7 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
             baseline.pendingApply = cachedBaseline?.pendingApply
             // Persist/unlink baseline OUTSIDE `SCPreferencesLock` (`[5.7]`).
+            baseline.previousDNSByService = baseline.previousDNSByService?.filter { remaining[$0.key] != nil }
             baseline.dnsByService = remaining.isEmpty ? nil : remaining
             baseline.appliedDNSByService =
                 remaining.isEmpty ? nil : (remainingApplied.isEmpty ? nil : remainingApplied)
@@ -862,18 +681,19 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
     func commitAndApply(
         _ kind: PreferenceKind, changed: Bool, baseline: inout Baseline?, committed: inout Bool,
-        commit: () -> Bool, apply: () -> Bool
+        journal: Baseline? = nil, commit: () -> Bool, apply: () -> Bool,
+        acknowledge: (inout Baseline) -> Void = { _ in }
     ) throws {
         let previous = baseline ?? Baseline()
         let pending = previous.pendingApply?.contains(kind) == true
         guard changed || pending else { return }
-        var recorded = previous
-        if !pending {
-            recorded.pendingApply = (recorded.pendingApply ?? []).union([kind])
+        var recorded = journal ?? previous
+        recorded.pendingApply = (recorded.pendingApply ?? []).union([kind])
+        if recorded != previous {
             try saveBaselineLocked(&baseline, recorded)
         }
         if changed && !commit() {
-            if !pending { try saveBaselineLocked(&baseline, previous) }
+            if recorded != previous { try saveBaselineLocked(&baseline, previous) }
             throw fault(.io, "SCPreferencesCommitChanges failed.")
         }
         committed = true
@@ -881,6 +701,7 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             throw CommittedNetworkSettingsError(
                 fault: fault(.io, "SCPreferencesApplyChanges failed after commit."))
         }
+        acknowledge(&recorded)
         recorded.pendingApply?.remove(kind)
         if recorded.pendingApply?.isEmpty == true { recorded.pendingApply = nil }
         do { try saveBaselineLocked(&baseline, recorded) } catch {
@@ -1019,14 +840,19 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         let dir = baselineURL.deletingLastPathComponent()
         try ensureSecureDirectory(dir)
         let data = try JSONEncoder().encode(baseline)
+        guard data.count <= Self.maximumBaselineBytes else {
+            throw fault(.io, "Network recovery baseline is too large.")
+        }
         try writeSecureBaselineFile(data, in: dir)
         cachedBaseline = baseline
     }
 
+    private static let maximumBaselineBytes = 1_048_576
+
     private func readBaselineOutcomeLocked() -> BaselineReadOutcome {
         switch SafeFileIO.readRegularFile(
             atPath: baselineURL.path,
-            maxBytes: 1_048_576,
+            maxBytes: Self.maximumBaselineBytes,
             allowEmpty: false,
             requireRootOwnership: requireRootOwnership,
             forbidGroupOtherWrite: true)

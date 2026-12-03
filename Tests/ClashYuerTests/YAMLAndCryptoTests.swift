@@ -1,5 +1,6 @@
 import AppKit
 import ClashYuerHelperProtocol
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -13,12 +14,12 @@ final class YAMLAndCryptoTests: XCTestCase {
         return try XCTUnwrap(child, "Expected YAML mapping for '\(key)'", file: file, line: line)
     }
 
-    func testYAMLCodecParsingAliasSafetyAndScalarFidelity() throws {
     private func fixtureText(_ name: String) throws -> String {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/" + name, withExtension: nil))
         return try String(contentsOf: url, encoding: .utf8)
     }
 
+    func testYAMLCodecParsingAliasSafetyAndScalarFidelity() throws {
         let base = try YAMLCodec.parseMapping("mode: rule\ndns: {enable: false, enhanced-mode: fake-ip}")
         let overlay = try YAMLCodec.parseMapping("ipv6: true\ndns: {enable: true, enhanced-mode: null}")
         let merged = YAMLCodec.merge(base, overlay: overlay)
@@ -154,38 +155,10 @@ final class YAMLAndCryptoTests: XCTestCase {
         settings.proxy.ipv6 = true
         settings.proxy.listeners.mixed = ListenerPort(number: 7890, enabled: true)
 
-        let subYAML = """
-            external-ui: /etc/passwd
-            listeners:
-              - { name: evil, type: socks, port: 9999 }
-            rule-providers:
-              escaped:
-                type: file
-                behavior: domain
-                path: ../../state.json
-              remoteA:
-                type: http
-                behavior: domain
-                url: https://a.example/rules.yaml
-            dns:
-              enable: true
-              enhanced-mode: fake-ip
-              fake-ip-range: 172.19.0.1/16
-            tun:
-              inet4-address: [198.18.0.1/30]
-              route-exclude-address: [172.16.0.0/12]
-            proxies: []
-            proxy-groups: []
-            rules:
-              - MATCH,DIRECT
-            """
+        let subYAML = try fixtureText("TUNSubscription.yaml")
         let userOverride = """
-            ipv6: true
-            log-level: debug
-            tun:
-              mtu: 1500
-            secret: attacker-secret
-            external-controller-unix: /tmp/evil.sock
+            {ipv6: true, log-level: debug, tun: {mtu: 1500}, secret: attacker-secret,
+             external-controller-unix: /tmp/evil.sock}
             """
 
         let compiled = try driver.compile(
@@ -194,9 +167,7 @@ final class YAMLAndCryptoTests: XCTestCase {
                 settings: settings, ipv6Available: true))
         let root = try YAMLCodec.parseMapping(compiled.yaml)
         XCTAssertEqual(root["secret"], .scalar(.string("host-sealed-secret")))
-        XCTAssertNil(root["external-ui"])
-        XCTAssertNil(root["listeners"])
-        XCTAssertNil(root["external-controller-unix"])
+        for key in ["external-ui", "listeners", "external-controller-unix"] { XCTAssertNil(root[key], key) }
         XCTAssertEqual(root["log-level"], .scalar(.string("debug")))
 
         // Empty allowedOrigins emits non-wildcard sentinel origin
@@ -211,6 +182,7 @@ final class YAMLAndCryptoTests: XCTestCase {
 
         // FakeIP 172.19.0.0/16 pinned against broader 172.16.0.0/12 exclude & overrides conflicting tun.inet4-address
         let plan = try XCTUnwrap(compiled.tunPlan)
+        XCTAssertEqual(compiled.tunDNSServers.first, "172.19.0.2")
         let ipv4Routes = plan.routes.compactMap { route -> String? in
             guard case .ipv4(let pfx, _) = route else { return nil }
             return "\(pfx.address)/\(pfx.length)"
@@ -222,9 +194,7 @@ final class YAMLAndCryptoTests: XCTestCase {
         let spec = try driver.launchSpec(
             binaryURL: URL(fileURLWithPath: "/usr/bin/true"),
             configURL: URL(fileURLWithPath: "/tmp/config.yaml"),
-            workDir: URL(fileURLWithPath: "/tmp"),
-            compiled: compiled,
-            inheritedTunFD: 3,
+            workDir: URL(fileURLWithPath: "/tmp"), compiled: compiled, inheritedTunFD: 3,
             tunDeviceName: "utun77")
         let spliced = try YAMLCodec.parseMapping(try XCTUnwrap(spec.configOverrideYAML))
         let splicedTun = try requireMapping("tun", in: spliced)
@@ -236,31 +206,59 @@ final class YAMLAndCryptoTests: XCTestCase {
         strictV4.tunEnabled = true
         strictV4.proxy.ipv6 = false
         strictV4.tun.strictRoute = true
-        let strictCompiled = try driver.compile(
-            CoreCompileInput(
-                subscriptionYAML: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
-                overrideYAMLs: [], settings: strictV4, ipv6Available: true))
+        func compileTun(_ settings: AppSettings, ipv6Available: Bool? = nil, overrides: [String] = []) throws
+            -> CompiledCoreConfig
+        {
+            try driver.compile(
+                CoreCompileInput(
+                    subscriptionYAML: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+                    overrideYAMLs: overrides, settings: settings, ipv6Available: ipv6Available))
+        }
+        for (host, autoRoute) in [(1, true), (5, true), (5, false)] {
+            let custom = "tun: {inet4-address: [172.19.0.\(host)/30]}\ndns: {enhanced-mode: fake-ip}"
+            strictV4.tun.autoRoute = autoRoute
+            let result = try compileTun(strictV4, ipv6Available: false, overrides: [custom])
+            let root = try YAMLCodec.parseMapping(result.yaml)
+            XCTAssertEqual(
+                try requireMapping("dns", in: root)["fake-ip-range"], .scalar(.string("172.19.0.1/28")))
+            XCTAssertEqual(
+                try requireMapping("tun", in: root)["inet4-address"],
+                .sequence([.scalar(.string("172.19.0.1/30"))]))
+            XCTAssertEqual(result.tunDNSServers.first, "172.19.0.2")
+            let address = try XCTUnwrap(TunIPv4.parse("172.19.0.5"))
+            let routed = try XCTUnwrap(result.tunPlan).routes.contains {
+                guard case .ipv4(let prefix, _) = $0 else { return false }
+                return address & prefix.netmask == prefix.rawAddress
+            }
+            XCTAssertEqual(routed, autoRoute)
+        }
+        strictV4.tun.autoRoute = true
+        let strictCompiled = try compileTun(strictV4, ipv6Available: true)
         XCTAssertTrue(
             try XCTUnwrap(strictCompiled.tunPlan).routes.contains {
                 if case .ipv6Reject(let d, _) = $0 { return d == TunIPv6Prefix(address: "2000::", length: 3) }
                 return false
             })
 
-        let tcpOnly = try driver.compile(
-            CoreCompileInput(
-                subscriptionYAML: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
-                overrideYAMLs: ["tun:\n  enable!: true\n  dns-hijack!:\n    - tcp://any:53\n"],
-                settings: AppSettings()))
+        strictV4.tun.mtu = 1279
+        XCTAssertThrowsError(try compileTun(strictV4, ipv6Available: true)) {
+            XCTAssertTrue($0.localizedDescription.contains("1280"))
+        }
+        for override in ["auto-route!: false", "strict-route!: false", "route-exclude-address!: ['::/0']"] {
+            XCTAssertNoThrow(
+                try compileTun(strictV4, ipv6Available: true, overrides: ["tun:\n  " + override]))
+        }
+        XCTAssertNoThrow(try compileTun(strictV4, ipv6Available: false))
+        strictV4.tun.mtu = 1280
+        XCTAssertNoThrow(try compileTun(strictV4, ipv6Available: true))
+
+        let tcpOnly = try compileTun(
+            AppSettings(), overrides: ["tun:\n  enable!: true\n  dns-hijack!:\n    - tcp://any:53\n"])
         XCTAssertFalse(tcpOnly.autoDNSAllowed)
 
         var conflictSettings = AppSettings()
         conflictSettings.controller.port = 9090
-        XCTAssertThrowsError(
-            try driver.compile(
-                CoreCompileInput(
-                    subscriptionYAML: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
-                    overrideYAMLs: ["mixed-port!: 9090\n"],
-                    settings: conflictSettings)))
+        XCTAssertThrowsError(try compileTun(conflictSettings, overrides: ["mixed-port!: 9090\n"]))
 
         XCTAssertEqual(
             MihomoDriver.extractValidationError(
@@ -270,21 +268,14 @@ final class YAMLAndCryptoTests: XCTestCase {
             "not found rule-set: cn-domain")
 
         // 64KB incompressible payload streaming gunzip boundary
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "cy-gunzip-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        var prng: UInt64 = 0x9e37_79b9_7f4a_7c15
-        var exact64KB = Data(capacity: 65_536)
-        for _ in 0..<(65_536 / 8) {
-            prng ^= prng >> 12
-            prng ^= prng << 25
-            prng ^= prng >> 27
-            var w = (prng &* 0x2545_f491_4f6c_dd1d).littleEndian
-            withUnsafeBytes(of: &w) { exact64KB.append(contentsOf: $0) }
+        let storage = makeTempStorage()
+        try storage.ensureDirectories()
+        var exact64KB = Data()
+        for block in 0..<2048 {
+            exact64KB.append(contentsOf: SHA256.hash(data: Data(String(block).utf8)))
         }
-        let gzURL = tmpDir.appendingPathComponent("core.gz")
-        let outURL = tmpDir.appendingPathComponent("core-bin")
+        let gzURL = storage.rootURL.appendingPathComponent("core.gz")
+        let outURL = storage.rootURL.appendingPathComponent("core-bin")
         try TestNet.gzipData(exact64KB).write(to: gzURL)
         _ = try MihomoDriver.streamGunzip(from: gzURL, to: outURL)
         XCTAssertEqual(try Data(contentsOf: outURL), exact64KB)
@@ -522,117 +513,63 @@ final class YAMLAndCryptoTests: XCTestCase {
 
     @MainActor
     func testSyntaxHighlighterLanguagesAndDynamicColors() throws {
-        let yamlSample = """
-            # 顶部注释 🚀
-            +rules:
-              - DOMAIN-SUFFIX,google.com,🚀 节点选择
-              - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-              - MATCH,REJECT
-            dns!:
-              enable: true
-              port: 1053
-              note: "hello"
-            """
+        let yamlSample = try fixtureText("SyntaxSample.yaml")
         let yamlSpans = SyntaxHighlighter.tokenize(yamlSample, language: .yaml)
         let nsYAML = yamlSample as NSString
         for span in yamlSpans {
             XCTAssertLessThanOrEqual(NSMaxRange(span.range), nsYAML.length)
         }
-        let kinds = Set(yamlSpans.map(\.kind))
-        for expected: SyntaxTokenKind in [
+        let yamlKinds: Set<SyntaxTokenKind> = [
             .comment, .overrideModifier, .key, .keyword, .boolean, .number, .string,
             .policyDirect, .policyReject, .policyGroup,
-        ] {
-            XCTAssertTrue(kinds.contains(expected), "Missing YAML token kind \(expected)")
-        }
+        ]
+        XCTAssertEqual(yamlKinds.subtracting(yamlSpans.map(\.kind)), [])
 
         let ipv6Spans = SyntaxHighlighter.tokenize("- 2001:db8::\n", language: .yaml)
         XCTAssertFalse(ipv6Spans.contains { $0.kind == .key })
 
         // Quoted `#`, unclosed string with `#`, escaped `''`, unquoted URLs/CIDRs, & `{` inside string
-        let yamlEdge = """
-            - DOMAIN-SUFFIX,example.com,"🇺🇸 US #1"
-            url: https://example.com/true/DIRECT/8080
-            cidr: 192.168.1.0/24
-            escaped: 'it''s #1'
-            typing: "hello # world
-            plainBrace: foo: bar "{baz}"
-            """
+        let yamlEdge = try fixtureText("SyntaxEdgeCases.yaml")
         let yamlEdgeSpans = SyntaxHighlighter.tokenize(yamlEdge, language: .yaml)
-        XCTAssertFalse(
-            yamlEdgeSpans.contains { $0.kind == .comment },
-            "Quoted or unclosed string `#` falsely tokenized as YAML comment: \(yamlEdgeSpans)")
-        XCTAssertFalse(
-            yamlEdgeSpans.contains {
-                $0.kind == .boolean || $0.kind == .policyDirect || $0.kind == .number
-            },
-            "Unquoted URL/CIDR segments falsely tokenized as boolean/policy/number: \(yamlEdgeSpans)")
-        let yamlEdgeKeys = yamlEdgeSpans.filter { $0.kind == .key }.map {
-            (yamlEdge as NSString).substring(with: $0.range)
+        let unwanted: Set<SyntaxTokenKind> = [.comment, .boolean, .policyDirect, .number]
+        XCTAssertEqual(unwanted.intersection(yamlEdgeSpans.map(\.kind)), [])
+        func texts(_ kind: SyntaxTokenKind, in source: String, spans: [SyntaxSpan]) -> [String] {
+            spans.filter { $0.kind == kind }.map { (source as NSString).substring(with: $0.range) }
         }
-        XCTAssertEqual(yamlEdgeKeys, ["url", "cidr", "escaped", "typing", "plainBrace"])
+        XCTAssertEqual(
+            texts(.key, in: yamlEdge, spans: yamlEdgeSpans),
+            ["url", "cidr", "escaped", "typing", "plainBrace"])
 
-        let multilineRegexPAC = """
-            function FindProxyForURL(url, host) {
-              var i = 4, half = i++ / 2, quarter = i-- / 4;
-              if (
-                // Match HTTP/HTTPS or quote
-                /^https?:\\/\\//.test(url) ||
-                /"/.test(host)
-              ) {
-                return "PROXY %proxy-host%:%mixed-port%";
-              }
-              return "DIRECT";
-            }
-            """
-        let mlSpans = SyntaxHighlighter.tokenize(multilineRegexPAC, language: .javascript)
+        let examplePAC = try fixtureText("Example.pac")
+        let mlSpans = SyntaxHighlighter.tokenize(examplePAC, language: .javascript)
         XCTAssertEqual(mlSpans.filter { $0.kind == .comment }.count, 1)
         XCTAssertEqual(mlSpans.filter { $0.kind == .overrideModifier }.count, 2)
-        XCTAssertTrue(
-            mlSpans.contains {
-                $0.kind == .keyword
-                    && (multilineRegexPAC as NSString).substring(with: $0.range) == "if"
-            })
+        XCTAssertTrue(texts(.keyword, in: examplePAC, spans: mlSpans).contains("if"))
 
         let flowYAML = "- { name: \"🇺🇸 US #1\", port: 443, udp: true } # proxy\n"
         let flowSpans = SyntaxHighlighter.tokenize(flowYAML, language: .yaml)
-        XCTAssertEqual(
-            flowSpans.filter { $0.kind == .key }.map { (flowYAML as NSString).substring(with: $0.range) },
-            ["name", "port", "udp"])
+        XCTAssertEqual(texts(.key, in: flowYAML, spans: flowSpans), ["name", "port", "udp"])
         XCTAssertEqual(flowSpans.filter { $0.kind == .comment }.count, 1)
 
         let bannerYAML = String(repeating: "# comment banner\n", count: 30) + "payload:\n  - '+.apple.com'\n"
-        XCTAssertEqual(
-            SyntaxLanguage.forProvider(
-                kind: .rule, format: nil, isMonospaced: true, sampleText: bannerYAML),
-            .yaml)
-
-        let pacSample = """
-            /* PAC Header */
-            function FindProxyForURL(url, host) {
-              var port = 7890;
-              if (/^local\\./.test(host)) return "DIRECT";
-              return "PROXY %proxy-host%:%mixed-port%; DIRECT;";
-            }
-            """
-        let jsKinds = Set(SyntaxHighlighter.tokenize(pacSample, language: .javascript).map(\.kind))
-        for expected: SyntaxTokenKind in [.comment, .keyword, .function, .number, .string, .overrideModifier]
-        {
-            XCTAssertTrue(jsKinds.contains(expected), "Missing JS token kind \(expected)")
-        }
+        let jsKinds: Set<SyntaxTokenKind> = [
+            .comment, .keyword, .function, .number, .string, .overrideModifier,
+        ]
+        XCTAssertEqual(jsKinds.subtracting(mlSpans.map(\.kind)), [])
 
         let ruleSetSample = "# Header\n+.google.com\nIP-CIDR,192.168.0.0/16\n"
         let rsKinds = Set(SyntaxHighlighter.tokenize(ruleSetSample, language: .ruleSet).map(\.kind))
         XCTAssertEqual(rsKinds, [.comment, .overrideModifier, .keyword, .number])
 
-        XCTAssertEqual(
-            SyntaxLanguage.forProvider(
-                kind: .rule, format: "TextRule", isMonospaced: true, sampleText: "+.google.com"),
-            .ruleSet)
-        XCTAssertEqual(
-            SyntaxLanguage.forProvider(
-                kind: .rule, format: "MrsRule", isMonospaced: false, sampleText: "MRS · 8 KB"),
-            .plain)
+        for (format, monospaced, sample, expected) in [
+            (nil, true, bannerYAML, SyntaxLanguage.yaml),
+            ("TextRule", true, "+.google.com", .ruleSet),
+            ("MrsRule", false, "MRS · 8 KB", .plain),
+        ] {
+            XCTAssertEqual(
+                SyntaxLanguage.forProvider(
+                    kind: .rule, format: format, isMonospaced: monospaced, sampleText: sample), expected)
+        }
 
         let tv = CodeEditorTextView(usingTextLayoutManager: false)
         tv.frame = NSRect(x: 0, y: 0, width: 400, height: 200)

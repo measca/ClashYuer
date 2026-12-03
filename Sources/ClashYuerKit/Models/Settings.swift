@@ -287,6 +287,11 @@ extension ProxySettings: Codable {
 }
 
 struct TunSettings: Equatable, Sendable {
+    static func strictIPv6MTURequirement(_ language: AppLanguage) -> String {
+        L10n.tr(
+            language, "严格路由需要阻断 IPv6 流量时，TUN MTU 至少需要 1280。",
+            "Strict routing requires a TUN MTU of at least 1280 when it must block IPv6 traffic.")
+    }
     static let defaultDNSHijack: [String] = ["any:53"]
     static let defaultRouteExclude: [String] = [
         "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -416,6 +421,8 @@ struct AppSettings: Equatable, Sendable {
         let message: String
     }
 
+    var tunMTURange: ClosedRange<Int> { (proxy.ipv6 ? 1280 : 576)...65535 }
+
     func collectValidationEntries(ignoringKeys: Set<String> = []) -> [ValidationEntry] {
         let en = general.language == .english
         var out: [ValidationEntry] = []
@@ -462,7 +469,7 @@ struct AppSettings: Equatable, Sendable {
                 emit(
                     "range-tunMTU", "tunMTU", "TUN MTU 需在 576–65535 之间。",
                     "TUN MTU must be between 576 and 65535.")
-            } else if proxy.ipv6 && tun.mtu < 1280 {
+            } else if !tunMTURange.contains(tun.mtu) {
                 emit(
                     "cross-ipv6-mtu", "tunMTU",
                     "开启 IPv6 时，TUN MTU 不能小于 1280。",

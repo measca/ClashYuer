@@ -13,7 +13,9 @@ public final class HelperState: Sendable {
         let clientUID: uid_t
         let interface: HelperTunInterfaceIdentity
         let profile: HelperTunNetworkProfile
+        var appliedAddresses: [HelperTunNetworkChange] = []
         var appliedRoutes: [HelperTunNetworkChange] = []
+        var isClosing = false
     }
 
     private struct RegisteredCoreProcess: @unchecked Sendable {
@@ -37,6 +39,9 @@ public final class HelperState: Sendable {
         var disconnectRecoveryTimer: DispatchSourceTimer?
         var activeActivity: NSObjectProtocol?
         var isShuttingDown = false
+        var manualRecovery: (id: UUID, uid: uid_t)?
+        var recoveredProxy = false
+        var recoveredDNS = false
 
         func isIdle(scNetwork: any HelperSystemNetworkAdapting) -> Bool {
             activeConnections.isEmpty
@@ -173,6 +178,7 @@ public final class HelperState: Sendable {
                 case .setSystemProxy(let fields):
                     try verifySameUIDOrUnowned(
                         s.proxyOwner?.uid, callerUID: clientUID, stage: "proxy.set")
+                    s.recoveredProxy = false
                     try scNetwork.setSystemProxy(fields)
                     s.proxyOwner = (connectionID, clientUID)
                     s.pendingProxyDisconnectClear = false
@@ -181,12 +187,14 @@ public final class HelperState: Sendable {
                 case .clearSystemProxy(let force):
                     try verifySameUIDOrUnowned(
                         s.proxyOwner?.uid, callerUID: clientUID, stage: "proxy.clear")
-                    try clearNetworkPreferencesLocked(&s, proxy: true, dns: false, force: force)
+                    try clearNetworkPreferencesLocked(
+                        &s, proxy: true, dns: false, force: force, sweepProxy: force)
                     return .ok
 
                 case .setDNS(let servers):
                     try verifySameUIDOrUnowned(
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "dns.set")
+                    s.recoveredDNS = false
                     try scNetwork.setDNS(servers)
                     s.dnsOwner = (connectionID, clientUID)
                     s.pendingDNSDisconnectClear = false
@@ -195,7 +203,8 @@ public final class HelperState: Sendable {
                 case .clearDNS(let force):
                     try verifySameUIDOrUnowned(
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "dns.clear")
-                    try clearNetworkPreferencesLocked(&s, proxy: false, dns: true, force: force)
+                    try clearNetworkPreferencesLocked(
+                        &s, proxy: false, dns: true, force: force, sweepDNS: force)
                     return .ok
 
                 case .registerCoreProcess(let pid, let binaryPath):
@@ -233,23 +242,20 @@ public final class HelperState: Sendable {
                         reg.exitSource?.cancel()
                         s.registeredCore = nil
                     }
-                    if let tunSessionID {
-                        if let tun = s.activeTun, tun.sessionID == tunSessionID,
+                    let tunCleanup = Result {
+                        if let tun = s.activeTun, tunSessionID == nil || tun.sessionID == tunSessionID,
                             tun.connectionID == connectionID || tun.clientUID == clientUID
                         {
-                            closeActiveTunLocked(&s, sessionID: tun.sessionID)
+                            try closeActiveTunLocked(&s, sessionID: tun.sessionID)
                         }
-                    } else if let tun = s.activeTun,
-                        tun.connectionID == connectionID || tun.clientUID == clientUID
-                    {
-                        closeActiveTunLocked(&s, sessionID: tun.sessionID)
                     }
                     let canClearProxy = clearProxy && (s.proxyOwner == nil || s.proxyOwner?.uid == clientUID)
                     let canClearDNS = clearDNS && (s.dnsOwner == nil || s.dnsOwner?.uid == clientUID)
                     try clearNetworkPreferencesLocked(&s, proxy: canClearProxy, dns: canClearDNS)
+                    try tunCleanup.get()
                     return .ok
 
-                case .restoreAll:
+                case .recoverNetwork(let id, let proxyOnly, let sweepProxy, let sweepDNS):
                     try verifySameUIDOrUnowned(
                         s.activeTun?.clientUID, callerUID: clientUID, stage: "restore")
                     try verifySameUIDOrUnowned(
@@ -258,8 +264,18 @@ public final class HelperState: Sendable {
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "restore")
                     try verifySameUIDOrUnowned(
                         s.registeredCore?.clientUID, callerUID: clientUID, stage: "restore")
-                    coreToTerminateSync = s.registeredCore
-                    try restoreAllLocked(&s, force: true)
+                    if s.manualRecovery?.id != id || s.manualRecovery?.uid != clientUID {
+                        s.manualRecovery = (id, clientUID)
+                        s.recoveredProxy = false
+                        s.recoveredDNS = false
+                    }
+                    try clearNetworkPreferencesLocked(
+                        &s, proxy: !s.recoveredProxy, dns: !proxyOnly && !s.recoveredDNS,
+                        force: true, sweepProxy: sweepProxy, sweepDNS: sweepDNS, manualRecovery: true)
+                    if !proxyOnly {
+                        coreToTerminateSync = s.registeredCore
+                        try closeTunAndUnregisterCoreLocked(&s)
+                    }
                     return .ok
                 }
             } catch let error as CommittedNetworkSettingsError {
@@ -320,7 +336,7 @@ public final class HelperState: Sendable {
                             stage: "tun.open",
                             message: "Another active client connection currently owns the TUN session.")
                     }
-                    closeActiveTunLocked(&s, sessionID: existing.sessionID)
+                    try closeActiveTunLocked(&s, sessionID: existing.sessionID)
                 }
 
                 let sessionID = UUID()
@@ -337,21 +353,22 @@ public final class HelperState: Sendable {
                         code: .io, stage: "tun.open", message: "Opened utun interface disappeared.")
                 }
 
+                var tun = ActiveTun(
+                    sessionID: sessionID, connectionID: connectionID, clientUID: clientUID,
+                    interface: interface, profile: profile)
                 do {
                     try tunNetwork.setMTU(plan.mtu, on: interface)
-                    try tunNetwork.addBatch(profile.addresses, on: interface)
+                    try tunNetwork.addBatch(profile.addresses, on: interface, owned: &tun.appliedAddresses)
                 } catch {
                     try? opened.handle.close()
+                    if !tun.appliedAddresses.isEmpty {
+                        tun.isClosing = true
+                        s.activeTun = tun
+                        scheduleDisconnectRecoveryLocked(&s)
+                    }
                     throw error
                 }
-
-                s.activeTun = ActiveTun(
-                    sessionID: sessionID,
-                    connectionID: connectionID,
-                    clientUID: clientUID,
-                    interface: interface,
-                    profile: profile,
-                    appliedRoutes: [])
+                s.activeTun = tun
                 return (
                     .tunOpened(HelperTunSessionInfo(sessionID: sessionID, deviceName: interface.name)),
                     opened.handle
@@ -376,21 +393,11 @@ public final class HelperState: Sendable {
                 code: .permissionDenied, stage: "tun.activate",
                 message: "TUN session belongs to another connection.")
         }
-        let previousRoutes = tun.appliedRoutes
-        if !tun.profile.routes.isEmpty {
-            let nextRoutes = try tunNetwork.reconcileRoutes(tun.profile.routes, on: tun.interface)
-            let obsolete = previousRoutes.filter { old in !nextRoutes.contains(old) }
-            if !obsolete.isEmpty {
-                tunNetwork.removeBatchIfUnchanged(Array(obsolete.reversed()), on: tun.interface)
-            }
-            tun.appliedRoutes = nextRoutes
-        } else {
-            if !previousRoutes.isEmpty {
-                tunNetwork.removeBatchIfUnchanged(Array(previousRoutes.reversed()), on: tun.interface)
-            }
-            tun.appliedRoutes = []
+        guard !tun.isClosing else {
+            throw tunNetworkFault(.recoveryBlocked, "TUN session cleanup is pending")
         }
-        s.activeTun = tun
+        defer { s.activeTun = tun }
+        try tunNetwork.reconcileRoutes(tun.profile.routes, on: tun.interface, owned: &tun.appliedRoutes)
     }
 
     private func closeTunLocked(_ s: inout State, sessionID: UUID, connectionID: UUID) throws {
@@ -400,33 +407,38 @@ public final class HelperState: Sendable {
                 code: .permissionDenied, stage: "tun.close",
                 message: "TUN session belongs to another connection.")
         }
-        closeActiveTunLocked(&s, sessionID: sessionID)
+        try closeActiveTunLocked(&s, sessionID: sessionID)
     }
 
-    private func closeActiveTunLocked(_ s: inout State, sessionID: UUID) {
-        guard let tun = s.activeTun, tun.sessionID == sessionID else { return }
-        s.activeTun = nil
-        let teardownChanges = Array(tun.appliedRoutes.reversed()) + Array(tun.profile.addresses.reversed())
-        tunNetwork.removeBatchIfUnchanged(teardownChanges, on: tun.interface)
-    }
-
-    private func restoreAllLocked(_ s: inout State, force: Bool) throws {
-        if let tun = s.activeTun {
-            closeActiveTunLocked(&s, sessionID: tun.sessionID)
+    private func closeActiveTunLocked(_ s: inout State, sessionID: UUID) throws {
+        guard var tun = s.activeTun, tun.sessionID == sessionID else { return }
+        do {
+            try tunNetwork.removeBatchIfUnchanged(&tun.appliedRoutes, on: tun.interface)
+            try tunNetwork.removeBatchIfUnchanged(&tun.appliedAddresses, on: tun.interface)
+            s.activeTun = nil
+        } catch {
+            tun.isClosing = true
+            s.activeTun = tun
+            if !s.isShuttingDown { scheduleDisconnectRecoveryLocked(&s) }
+            throw error
         }
+    }
+
+    private func closeTunAndUnregisterCoreLocked(_ s: inout State) throws {
         s.registeredCore?.exitSource?.cancel()
         s.registeredCore = nil
-
-        try clearNetworkPreferencesLocked(&s, proxy: true, dns: true, force: force)
+        if let tun = s.activeTun { try closeActiveTunLocked(&s, sessionID: tun.sessionID) }
     }
 
     private func clearNetworkPreferencesLocked(
-        _ s: inout State, proxy: Bool, dns: Bool, force: Bool = false
+        _ s: inout State, proxy: Bool, dns: Bool, force: Bool = false, sweepProxy: Bool = false,
+        sweepDNS: Bool = false, manualRecovery: Bool = false
     ) throws {
         var firstError: Error?
         if proxy {
             do {
-                try scNetwork.clearSystemProxy(force: force)
+                try scNetwork.clearSystemProxy(force: force, sweep: sweepProxy)
+                if manualRecovery { s.recoveredProxy = true }
                 s.proxyOwner = nil
                 s.pendingProxyDisconnectClear = false
             } catch {
@@ -438,7 +450,8 @@ public final class HelperState: Sendable {
         }
         if dns {
             do {
-                try scNetwork.clearDNS(force: force)
+                try scNetwork.clearDNS(force: force, sweep: sweepDNS)
+                if manualRecovery { s.recoveredDNS = true }
                 s.dnsOwner = nil
                 s.pendingDNSDisconnectClear = false
             } catch {
@@ -447,7 +460,10 @@ public final class HelperState: Sendable {
                 if firstError == nil { firstError = error }
             }
         }
-        if !s.isShuttingDown && (s.pendingProxyDisconnectClear || s.pendingDNSDisconnectClear) {
+        if !s.isShuttingDown
+            && (s.pendingProxyDisconnectClear || s.pendingDNSDisconnectClear
+                || s.activeTun?.isClosing == true)
+        {
             scheduleDisconnectRecoveryLocked(&s)
         } else {
             s.disconnectRecoveryTimer?.cancel()
@@ -464,13 +480,17 @@ public final class HelperState: Sendable {
             // Pass `force: false` on SIGTERM (reboot / service update) so manual or external VPN
             // proxy/DNS changes are never clobbered; hold `activeActivity` until cleanup finishes.
             let core = s.registeredCore
-            try? restoreAllLocked(&s, force: false)
+            try? closeTunAndUnregisterCoreLocked(&s)
+            try? clearNetworkPreferencesLocked(&s, proxy: true, dns: true)
             let activity = s.activeActivity
             s.activeActivity = nil
             return (core, activity)
         }
         if let coreToKill {
             Self.terminateRegisteredCoreSync(coreToKill)
+        }
+        withSerialState { s in
+            if let tun = s.activeTun { try? closeActiveTunLocked(&s, sessionID: tun.sessionID) }
         }
         if let activityToRelease {
             ProcessInfo.processInfo.endActivity(activityToRelease)
@@ -482,7 +502,7 @@ public final class HelperState: Sendable {
             guard !s.isShuttingDown else { return nil }
             s.activeConnections.removeValue(forKey: connectionID)
             if let tun = s.activeTun, tun.connectionID == connectionID {
-                closeActiveTunLocked(&s, sessionID: tun.sessionID)
+                try? closeActiveTunLocked(&s, sessionID: tun.sessionID)
             }
             var core: RegisteredCoreProcess?
             if let reg = s.registeredCore, reg.connectionID == connectionID {
@@ -530,6 +550,9 @@ public final class HelperState: Sendable {
                 return
             }
             s.disconnectRecoveryAttempt += 1
+            if let tun = s.activeTun, tun.isClosing {
+                try? closeActiveTunLocked(&s, sessionID: tun.sessionID)
+            }
             if let owner = s.proxyOwner, s.activeConnections[owner.connectionID] != nil {
                 s.pendingProxyDisconnectClear = false
             }

@@ -159,7 +159,7 @@ final class AppState {
 
     init(
         storage: AppStorage = AppStorage(), driver: MihomoDriver = MihomoDriver(),
-        proxyPreferences: (any SystemProxyPreferences)? = nil
+        proxyPreferences: (any SystemProxyPreferences)? = nil, helper: HelperClient? = nil
     ) {
         self.storage = storage
         self.telemetry = TelemetryStore()
@@ -192,25 +192,31 @@ final class AppState {
             }
         }
         let weakBox = WeakRef()
-        let helperClient = HelperClient(onSequencedInterrupted: { interruptedEpoch in
-            Task { @MainActor in
-                guard let state = weakBox.value, !state.isShuttingDown else { return }
-                state.appendLog(
-                    .warning, "Privileged Helper XPC connection interrupted; re-syncing network bindings.",
-                    source: "helper")
-                await state.coreOps.settingsGate.withLockUncancellable {
-                    guard await state.networkManager.handleHelperSessionInterrupted(epoch: interruptedEpoch),
-                        !state.isShuttingDown, !state.coreOps.stopRequested,
-                        let info = state.coreState.runningInfo
-                    else { return }
-                    if info.tunEnabled {
-                        _ = await state.restartCore(showErrorToast: false)
-                    } else {
-                        await state.networkManager.reapplyActiveBindings(for: info, settings: state.settings)
+        let helperClient =
+            helper
+            ?? HelperClient(onSequencedInterrupted: { interruptedEpoch in
+                Task { @MainActor in
+                    guard let state = weakBox.value, !state.isShuttingDown else { return }
+                    state.appendLog(
+                        .warning,
+                        "Privileged Helper XPC connection interrupted; re-syncing network bindings.",
+                        source: "helper")
+                    await state.coreOps.settingsGate.withLockUncancellable {
+                        guard
+                            await state.networkManager.handleHelperSessionInterrupted(
+                                epoch: interruptedEpoch),
+                            !state.isShuttingDown, !state.coreOps.stopRequested,
+                            let info = state.coreState.runningInfo
+                        else { return }
+                        if info.tunEnabled {
+                            _ = await state.restartCore(showErrorToast: false)
+                        } else {
+                            await state.networkManager.reapplyActiveBindings(
+                                for: info, settings: state.settings)
+                        }
                     }
                 }
-            }
-        })
+            })
         self.networkManager = SystemNetworkManager(
             helper: helperClient,
             proxyPreferences: proxyPreferences,
@@ -323,6 +329,10 @@ final class AppState {
 
     func saveData() {
         guard !isShuttingDown else { return }
+        if coreOps.backgroundSaveState != .idle {
+            coreOps.backgroundSaveState = .requested
+            return
+        }
         storage.saveStateAsync(persistableData) { [weak self] error in
             Task { @MainActor [weak self] in self?.reportError(error) }
         }
@@ -363,7 +373,7 @@ final class AppState {
                 else { throw AppError.cancelled }
             }
             var previousPAC: String?
-            var previousLiveLogLevel: LogLevel?
+            var previousLiveLogLevel: (level: LogLevel, sequence: UInt64)?
             let proxyTransaction = SettingsProxyTransaction()
             coreOps.settingsProxyTransaction = proxyTransaction
             coreOps.settingsForBackgroundSaves = previous
@@ -398,7 +408,11 @@ final class AppState {
                         ? await updateLogLevel(logLevel, showErrorToast: false)
                         : await syncRunningCoreIfNeeded(showErrorToast: false)
                     if let error { throw AppError.coreProcessFailed(error) }
-                    if onlyLog { previousLiveLogLevel = originalInfo?.observedConfig.logLevel }
+                    if onlyLog, let originalInfo {
+                        previousLiveLogLevel = (
+                            originalInfo.observedConfig.logLevel, coreOps.lastStateSequence
+                        )
+                    }
                 }
                 try checkCommit()
                 let target = settings.systemProxy
@@ -437,13 +451,13 @@ final class AppState {
                 if rollback?.overrides == nil {
                     message = await recovery.recover(after: message, in: self, restoreChangedConfig: true)
                 }
-                if let previousLiveLogLevel, recovery.canRestoreRunningService(in: self),
-                    coreState.runningInfo?.pid == originalInfo?.pid,
-                    let session = await coreManager.session()
+                if let previousLiveLogLevel, previousLiveLogLevel.sequence == coreOps.lastStateSequence,
+                    recovery.canRestoreRunningService(in: self)
                 {
                     do {
-                        try await session.setLogLevel(previousLiveLogLevel)
-                        await syncHotPatchedRunningConfig(session: session)
+                        try await applyHotPatch(
+                            .logLevel(previousLiveLogLevel.level),
+                            expectedSequence: previousLiveLogLevel.sequence)
                     } catch { message += "\n" + error.localizedDescription }
                 }
                 do {
@@ -485,38 +499,8 @@ final class AppState {
         if wasRunningCore && wasTunPreferred {
             _ = await performCoreStartOrSync(skipIfUnchanged: false, showErrorToast: false)
         } else if let info = coreState.runningInfo {
-            await syncNetworkBindings(for: info)
+            do { try await syncNetworkBindings(for: info) } catch { reportError(error) }
         }
-    }
-
-    @discardableResult
-    func uninstallHelperInteractive() async -> String? {
-        guard !helperState.isBusy else { return nil }
-        helperState.isBusy = true
-        defer { helperState.isBusy = false }
-
-        await coreOps.waitUntilIdle()
-        if coreState.runningInfo?.tunEnabled == true, let failure = await stopCore() { return failure }
-        if let failure = await networkManager.cleanupAll() {
-            return reportError(AppError.helper(failure))
-        }
-        try? await networkManager.restoreResidualOnLaunch(timeoutSeconds: 5)
-        settings.systemProxy.enabled = false
-        settings.tunEnabled = false
-        coreOps.lastSyncedSettings = settings
-        saveData()
-
-        let result = await SystemServices.uninstallHelperInteractive(english: language == .english)
-        helperState.applyUpdatedStatus(result.status)
-
-        if result.cancelled { return nil }
-        if let err = result.error {
-            appendLog(.error, "Helper uninstall failed: \(err)", source: "helper")
-            return reportError(AppError.helper(err), showToast: false)
-        }
-        appendLog(.info, "Privileged Helper uninstalled.", source: "helper")
-        showToast(tr("特权助手已卸载", "Privileged Helper uninstalled."))
-        return nil
     }
 
     @discardableResult
@@ -594,57 +578,56 @@ final class AppState {
     @discardableResult
     func restoreSystemNetwork(showErrorToast: Bool = true, showSuccessToast: Bool = true) async -> String? {
         guard !helperState.isRecoveryBusy else { return nil }
-        guard !coreOps.isLocked else {
-            return reportError(
-                AppError.coreProcessFailed(
-                    tr("内核正在切换状态，请稍后再试。", "Core is currently changing state. Please try again in a moment.")),
-                showToast: showErrorToast)
-        }
         helperState.isRecoveryBusy = true
         defer { helperState.isRecoveryBusy = false }
-
-        lastError = nil
-        do {
-            if coreState.runningInfo?.tunEnabled == true {
-                if let failure = await stopCore(forNetworkRecovery: true) { return failure }
-            } else {
-                try await networkManager.restoreAll()
+        return await coreOps.settingsGate.withLockUncancellable {
+            guard !coreOps.isLocked, !isShuttingDown else {
+                let busy = tr("内核正在切换状态，请稍后再试。", "Core is changing state. Please try again shortly.")
+                return reportError(AppError.coreProcessFailed(busy), showToast: showErrorToast)
             }
+            lastError = nil
+            let retry = helperState.recoveryNeedsSave
+            do {
+                if coreState.runningInfo?.tunEnabled == true {
+                    if let failure = await stopCore(forNetworkRecovery: !retry) { return failure }
+                } else {
+                    try await networkManager.restoreAll(retryingPreferenceSave: retry)
+                }
+            } catch { return reportError(error, showToast: showErrorToast) }
+            helperState.recoveryNeedsSave = true
             settings.systemProxy.enabled = false
             coreOps.lastSyncedSettings.systemProxy.enabled = false
-            saveData()
+            do { try await storage.saveStateConfirmed(persistableData) } catch {
+                let hint = tr("系统网络已恢复，保存偏好失败。请重试。", "System network restored. Retry saving preferences.")
+                return reportError(
+                    AppError.storage("\(hint) \(error.localizedDescription)"), showToast: showErrorToast)
+            }
+            helperState.recoveryNeedsSave = false
             appendLog(.info, "System network settings restored.", source: "helper")
             if showSuccessToast { showToast(tr("系统网络已恢复", "System network restored.")) }
             return nil
-        } catch {
-            return reportError(error, showToast: showErrorToast)
         }
     }
 
-    func syncNetworkBindings(for info: RunningCoreInfo) async {
+    func syncNetworkBindings(for info: RunningCoreInfo) async throws {
         if let transaction = coreOps.settingsProxyTransaction {
             transaction.needsSync = true
         } else {
             let requested = settings.systemProxy
             var target = requested
             if !info.listeners.hasProxyListener { target.enabled = false }
-            do {
-                try await networkManager.applySystemProxy(settings: target, listeners: info.listeners)
-                if requested != target, settings.systemProxy == requested,
-                    coreState.runningInfo?.listeners.hasProxyListener == false
-                {
-                    settings.systemProxy = target
-                    coreOps.lastSyncedSettings.systemProxy = target
-                    saveData()
-                }
-            } catch {
-                reportError(error)
+            try await networkManager.applySystemProxy(settings: target, listeners: info.listeners)
+            if requested != target, settings.systemProxy == requested,
+                coreState.runningInfo?.listeners.hasProxyListener == false
+            {
+                settings.systemProxy = target
+                coreOps.lastSyncedSettings.systemProxy = target
+                saveData()
             }
         }
-        await networkManager.applyAutoDNSIfNeeded(
-            enabled: settings.tun.autoDNS,
-            allowed: info.autoDNSAllowed,
-            dnsServers: info.tunDNSServers)
+        coreOps.settingsProxyTransaction?.attemptedDNSSync = true
+        try await networkManager.applyAutoDNSIfNeeded(
+            enabled: settings.tun.autoDNS, allowed: info.autoDNSAllowed, dnsServers: info.tunDNSServers)
     }
 
     func setSystemProxyEnabled(_ enabled: Bool) async {
@@ -727,7 +710,11 @@ final class AppState {
             self.rescheduleSubscriptionTimerIfActive()
             guard self.coreState.isRunning else { return }
             self.updateTelemetryStreams(forceRestart: true)
-            if self.isPopoverVisible { await self.proxySession.refresh() }
+            if self.isPopoverVisible {
+                await self.proxySession.refresh()
+            } else {
+                await self.proxySession.retryPendingSelections()
+            }
             await self.reapplyCurrentNetworkBindings()
         }
     }
@@ -761,6 +748,7 @@ final class AppState {
                     }
                 }
                 await self.reapplyCurrentNetworkBindings()
+                await self.proxySession.retryPendingSelections()
             })
     }
 

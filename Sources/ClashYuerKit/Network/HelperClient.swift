@@ -157,13 +157,15 @@ actor HelperClient {
         connectionHoldsLease = false
     }
 
-    func restoreAll(timeoutSeconds: Double = 10) async throws {
+    func recoverNetwork(id: UUID, proxyOnly: Bool, sweepProxy: Bool, sweepDNS: Bool, timeoutSeconds: Double)
+        async throws
+    {
         _ = try await send(
-            .restoreAll,
+            .recoverNetwork(id: id, proxyOnly: proxyOnly, sweepProxy: sweepProxy, sweepDNS: sweepDNS),
             establishesLease: false,
             allowRetryWhenLeased: true,
             timeoutSeconds: timeoutSeconds)
-        connectionHoldsLease = false
+        if !proxyOnly { connectionHoldsLease = false }
     }
 
     /// Intentional disconnect when no active System Proxy / TUN / DNS / Core lease needs to remain bound to XPC.
@@ -182,7 +184,7 @@ actor HelperClient {
         let requestData = try HelperXPC.encode(command)
         let preserveConnectionOnReplyFailure: Bool =
             switch command {
-            case .ping, .setSystemProxy, .clearSystemProxy, .setDNS, .clearDNS: true
+            case .ping, .setSystemProxy, .clearSystemProxy, .setDNS, .clearDNS, .recoverNetwork: true
             default: false
             }
         return try await requestGate.withLock {

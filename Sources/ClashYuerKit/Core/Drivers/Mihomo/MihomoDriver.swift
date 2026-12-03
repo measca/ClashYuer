@@ -93,20 +93,14 @@ struct CoreLaunchSpec: Sendable {
 }
 
 struct CoreObservedConfig: Equatable, Sendable {
-    let mode: CoreMode
+    var mode: CoreMode
     let tunEnabled: Bool
     let allowLAN: Bool
     let ipv6: Bool
-    let logLevel: LogLevel
+    var logLevel: LogLevel
     let mixedPort: Int
     let httpPort: Int
     let socksPort: Int
-
-    func with(mode: CoreMode) -> CoreObservedConfig {
-        CoreObservedConfig(
-            mode: mode, tunEnabled: tunEnabled, allowLAN: allowLAN, ipv6: ipv6,
-            logLevel: logLevel, mixedPort: mixedPort, httpPort: httpPort, socksPort: socksPort)
-    }
 }
 
 // MARK: - Mihomo Driver
@@ -277,7 +271,9 @@ struct MihomoDriver: Sendable {
         let ipv6Available = tunEnabled ? (input.ipv6Available ?? MihomoTunIPv6.available()) : false
         let tunArtifacts: MihomoTunPlanBuilder.ResolvedTunArtifacts?
         if tunEnabled {
-            guard let built = MihomoTunPlanBuilder.buildArtifacts(from: mapping, ipv6Available: ipv6Available)
+            guard
+                let built = try MihomoTunPlanBuilder.buildArtifacts(
+                    from: mapping, ipv6Available: ipv6Available, language: s.general.language)
             else {
                 throw AppError.invalidInput(
                     "Unable to build TUN network plan for current settings (check MTU / fake-ip-range / routes)."
@@ -298,25 +294,8 @@ struct MihomoDriver: Sendable {
             mapping["tun"] = .mapping(tun)
 
             if case .mapping(var dns) = mapping["dns"] {
-                let existingFakeIP: String =
-                    if case .scalar(.string(let s)) = dns["fake-ip-range"] {
-                        s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else { "" }
-                if existingFakeIP.isEmpty,
-                    let resolvedPrefix = MihomoTunPrefix<UInt32>(
-                        tunArtifacts.inet4CIDR, address: TunIPv4.parse),
-                    resolvedPrefix.address != TunIPv4.parse("198.18.0.1")
-                {
-                    let enhancedMode: String =
-                        if case .scalar(.string(let em)) = dns["enhanced-mode"] { em.lowercased() } else {
-                            ""
-                        }
-                    let syncedLen =
-                        (enhancedMode == "fake-ip" && resolvedPrefix.length > 28) ? 28 : resolvedPrefix.length
-                    dns["fake-ip-range"] = .scalar(
-                        .string("\(TunIPv4.format(resolvedPrefix.address))/\(syncedLen)"))
-                    mapping["dns"] = .mapping(dns)
-                }
+                dns["fake-ip-range"] = .scalar(.string(tunArtifacts.fakeIPRange))
+                mapping["dns"] = .mapping(dns)
             }
         }
 

@@ -67,6 +67,8 @@ struct ConnectionsWindowView: View {
     @State private var descending = true
     @State private var inspectedConnection: TrackedConnection?
     @State private var confirmingBulk = false
+    @State private var pendingBulkSequence: UInt64?
+    @State private var recordsSequence: UInt64?
     @State private var visibleRecords: [TrackedConnection] = []
     @State private var listRevision = 0
     @State private var durationTick = 0
@@ -169,6 +171,7 @@ struct ConnectionsWindowView: View {
     }
 
     private func resetStoppedSessionState() {
+        recordsSequence = nil
         uploadTotal = 0
         downloadTotal = 0
         activeOrdered = []
@@ -180,6 +183,7 @@ struct ConnectionsWindowView: View {
     var body: some View {
         let lang = state.language
         let records = visibleRecords
+        let sequence = recordsSequence
         VStack(spacing: 0) {
             FeatureHeader(
                 title: state.t("window.connections", fallback: state.tr("连接", "Connections")),
@@ -194,6 +198,7 @@ struct ConnectionsWindowView: View {
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).monospacedDigit()
 
                 Button {
+                    pendingBulkSequence = statusFilter == .active ? sequence : nil
                     confirmingBulk = true
                 } label: {
                     Label(
@@ -263,7 +268,7 @@ struct ConnectionsWindowView: View {
                     configureCell: { view, rec, _ in
                         (view as? ConnectionCellView)?.configure(
                             record: rec, iconCache: cache, now: nowSnap, language: lang,
-                            onAction: { handleRowAction(rec) })
+                            onAction: { handleRowAction(rec, sequence: sequence) })
                     },
                     contextMenu: { rec, _ in
                         let menu = NSMenu()
@@ -282,7 +287,7 @@ struct ConnectionsWindowView: View {
                                 rec.endedAt == nil
                                     ? L10n.tr(lang, "关闭连接", "Close Connection")
                                     : L10n.tr(lang, "移除记录", "Remove Record")
-                            ) { handleRowAction(rec) })
+                            ) { handleRowAction(rec, sequence: sequence) })
                         return menu
                     },
                     onRowClick: { rec, _ in inspectedConnection = rec },
@@ -364,11 +369,7 @@ struct ConnectionsWindowView: View {
 
     private func performBulkAction() {
         if statusFilter == .active {
-            Task {
-                if let session = await state.coreManager.session() {
-                    do { try await session.closeAllConnections() } catch { state.reportError(error) }
-                }
-            }
+            if let sequence = pendingBulkSequence { closeConnections(sequence: sequence) }
         } else {
             closedHistory.removeAll()
             refreshVisibleRecords()
@@ -376,6 +377,7 @@ struct ConnectionsWindowView: View {
     }
 
     private func runConnectionsStreamLoop() async {
+        let identity = state.coreState.sessionIdentity
         let runningSubID = state.coreState.runningInfo?.subscriptionID
         if let runningSubID, let prevSubID = lastSubscriptionID, prevSubID != runningSubID {
             activeOrdered = []
@@ -396,7 +398,7 @@ struct ConnectionsWindowView: View {
             }
             do {
                 for try await snap in session.streamConnections() {
-                    if Task.isCancelled { break }
+                    guard !Task.isCancelled, state.coreState.sessionIdentity == identity else { return }
                     consecutiveErrors = 0
                     let now = Date()
                     var nextActive = Dictionary(
@@ -418,6 +420,10 @@ struct ConnectionsWindowView: View {
                     }
                     uploadTotal = snap.uploadTotal
                     downloadTotal = snap.downloadTotal
+                    if recordsSequence != state.coreOps.lastStateSequence {
+                        recordsSequence = state.coreOps.lastStateSequence
+                        listRevision &+= 1
+                    }
                     activeOrdered = snap.connections
                     activeByID = nextActive
                     if statusFilter == .active || !newlyClosed.isEmpty {
@@ -440,17 +446,20 @@ struct ConnectionsWindowView: View {
         }
     }
 
-    private func handleRowAction(_ rec: TrackedConnection) {
+    private func handleRowAction(_ rec: TrackedConnection, sequence: UInt64?) {
         if rec.endedAt != nil {
             closedHistory.removeAll { $0.id == rec.id }
             refreshVisibleRecords()
-        } else {
-            let connID = rec.item.id
-            Task {
-                if let session = await state.coreManager.session() {
-                    do { try await session.closeConnection(id: connID) } catch { state.reportError(error) }
-                }
-            }
+        } else if let sequence, activeByID[rec.id] != nil {
+            closeConnections(sequence: sequence, id: rec.id)
+        }
+    }
+
+    private func closeConnections(sequence: UInt64, id: String? = nil) {
+        Task {
+            do {
+                try await state.coreManager.closeConnectionsIfCurrent(expectedSequence: sequence, id: id)
+            } catch AppError.cancelled { return } catch { state.reportError(error) }
         }
     }
 

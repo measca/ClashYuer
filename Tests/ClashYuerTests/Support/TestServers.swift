@@ -14,6 +14,20 @@ extension XCTestCase {
         XCTAssertEqual(actual, expected, file: file, line: line)
     }
 
+    func startTestCore(in storage: ClashYuerKit.AppStorage) throws -> (Process, String, XCTestExpectation) {
+        try storage.ensureDirectories()
+        let binary = storage.coreBinaryURL(engineID: "mihomo", id: UUID())
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: binary)
+        let child = Process()
+        child.executableURL = binary
+        child.arguments = ["60"]
+        let exited = expectation(description: "Registered child exited")
+        child.terminationHandler = { _ in exited.fulfill() }
+        try child.run()
+        addTeardownBlock { if child.isRunning { child.terminate() } }
+        return (child, binary.path, exited)
+    }
+
     func ageFixture() throws -> (ciphertext: Data, identity: String, yaml: String, sha: String) {
         let dir = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/AgeRoundTrip", withExtension: nil))
         func read(_ name: String) throws -> String {
@@ -25,11 +39,11 @@ extension XCTestCase {
         )
     }
 
-    func makeTempStorage() -> ClashYuerKit.AppStorage {
+    func makeTempStorage(writes: DispatchQueue? = nil) -> ClashYuerKit.AppStorage {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("clashyuer-\(type(of: self))-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        return ClashYuerKit.AppStorage(rootURL: dir)
+        return ClashYuerKit.AppStorage(rootURL: dir, saveQueueTarget: writes)
     }
 }
 
@@ -50,13 +64,49 @@ func assertEventually(
     try await waitUntil(ready(), attempts: attempts, intervalMS: intervalMS)
 }
 
+@MainActor
+func holdMockRequest<T: Sendable>(
+    _ name: String, in storage: AppStorage, _ operation: @escaping @MainActor () async throws -> T
+) async throws -> (Task<T, Error>, URL) {
+    let waiting = storage.runtimeDir.appendingPathComponent(name + ".waiting")
+    try Data().write(to: storage.runtimeDir.appendingPathComponent(name + ".gate"))
+    let task = Task { try await operation() }
+    try await waitUntil(FileManager.default.fileExists(atPath: waiting.path), attempts: 500, intervalMS: 10)
+    guard FileManager.default.fileExists(atPath: waiting.path) else {
+        throw AppError.network("Missing mock request: " + name)
+    }
+    return (task, waiting)
+}
+
+@MainActor
+func quitDuringCommit(
+    _ state: AppState, writes: DispatchQueue, operation: @escaping @MainActor () async throws -> String?
+) async throws -> String? {
+    let generation = state.storage.confirmedSaveGenerationForTesting
+    writes.suspend()
+    let commit = Task { try await operation() }
+    try? await waitUntil(
+        state.storage.confirmedSaveGenerationForTesting > generation, attempts: 500, intervalMS: 10)
+    _ = state.prepareShutdown()
+    let quit = Task { await state.persistFinalState() }
+    try? await waitUntil(
+        state.coreOps.settingsGate.hasWaitersForTesting
+            || state.storage.confirmedSaveGenerationForTesting > generation + 1, attempts: 500, intervalMS: 10
+    )
+    XCTAssertTrue(state.coreOps.settingsGate.hasWaitersForTesting)
+    writes.resume()
+    let result = try await commit.value
+    await quit.value
+    return result
+}
+
 actor GatedProxyPreferences: SystemProxyPreferences {
-    private var hold = false
+    private var commitBeforeReply: Bool?
     private var heldSet: CheckedContinuation<Bool, Never>?
     private var failClear = false
     private(set) var appliedFields: HelperProxyFields?
 
-    func holdNextSet() { hold = true }
+    func holdNextSet(commitBeforeReply: Bool = false) { self.commitBeforeReply = commitBeforeReply }
     func waitForHeldSet() async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while heldSet == nil {
@@ -72,8 +122,9 @@ actor GatedProxyPreferences: SystemProxyPreferences {
     }
 
     func setSystemProxy(_ fields: HelperProxyFields) async throws {
-        if hold {
-            hold = false
+        if let commitBeforeReply {
+            self.commitBeforeReply = nil
+            if commitBeforeReply { appliedFields = fields }
             let failed = await withCheckedContinuation { heldSet = $0 }
             if failed { throw AppError.helper("Proxy write failed") }
         }
@@ -173,6 +224,7 @@ enum MockMihomoBinary {
         var validateLogURL: URL? = nil
         var rejectDirectModePatch: Bool = false
         var warmupZeroMemoryFrame: Bool = false
+        var warmupProxyListeners: Bool = false
         var scopedConnectionsMode: Bool = false
     }
 
@@ -180,9 +232,9 @@ enum MockMihomoBinary {
         let validateLogLiteral = options.validateLogURL.map { String(reflecting: $0.path) } ?? "None"
         let script = """
             #!/usr/bin/python3
-            import base64, hashlib, json, os, re, signal, sys, threading, time
-            from http.server import HTTPServer, BaseHTTPRequestHandler
-            from socketserver import ThreadingMixIn
+            import base64, hashlib, json, os, re, signal, struct, sys, threading, time
+            from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+            from socketserver import TCPServer
             from urllib.parse import urlparse, parse_qs, unquote
 
             VERSION = \(String(reflecting: options.version))
@@ -197,13 +249,17 @@ enum MockMihomoBinary {
                 print(f"Mihomo Meta {VERSION} darwin arm64")
                 sys.exit(0)
 
-            cfg_path = None
-            for i, a in enumerate(sys.argv):
-                if a == "-f" and i + 1 < len(sys.argv):
-                    cfg_path = sys.argv[i + 1]
+            cfg_path = sys.argv[sys.argv.index("-f") + 1] if "-f" in sys.argv[1:-1] else None
 
             def load_text(p):
                 return open(p, "r", encoding="utf-8").read() if p and os.path.exists(p) else ""
+
+            def wait_for_gate(name):
+                base = os.path.join(os.path.dirname(cfg_path), name)
+                try: os.rename(base + ".gate", base + ".waiting")
+                except FileNotFoundError: return
+                deadline = time.monotonic() + 8
+                while os.path.exists(base + ".waiting") and time.monotonic() < deadline: time.sleep(0.01)
 
             text = load_text(cfg_path)
 
@@ -212,11 +268,9 @@ enum MockMihomoBinary {
                     with open(VALIDATE_LOG, "a", encoding="utf-8") as f:
                         f.write("1\\n")
                 if FAIL_VALIDATE or "invalid-trigger" in text:
-                    sys.stderr.write("FATA[0000] configuration validation failed: invalid-trigger is forbidden\\n")
-                    sys.exit(1)
+                    sys.exit("FATA[0000] configuration validation failed: invalid-trigger is forbidden")
                 if FAIL_TUN_CONFLICT and re.search(r'(?ms)^tun:\\s*\\n(?:  .*\\n)*?  enable:\\s*true', text):
-                    sys.stderr.write("FATA[0000] configure tun interface: route ip+net: already present\\n")
-                    sys.exit(1)
+                    sys.exit("FATA[0000] configure tun interface: route ip+net: already present")
                 print("configuration test is successful")
                 sys.exit(0)
 
@@ -227,12 +281,11 @@ enum MockMihomoBinary {
                 deadline = time.monotonic() + 8
                 while os.path.exists(gate) and time.monotonic() < deadline: time.sleep(0.01)
             if "crash-on-start" in text or \(options.failOnStart ? "True" : "False"):
-                sys.stderr.write("FATA[0000] Start Mixed server error: listen tcp 127.0.0.1:7890: bind: address already in use\\n")
-                sys.stderr.flush()
+                stream = sys.stderr if "crash-on-start" in text else sys.stdout
+                print("FATA[0000] Start Mixed server error: listen tcp 127.0.0.1:7890: bind: address already in use", file=stream)
                 sys.exit(1)
             if "runtime-fail-trigger" in text:
-                sys.stderr.write("FATA[0000] runtime bind failed\\n")
-                sys.exit(1)
+                sys.exit("FATA[0000] runtime bind failed")
             if "slow-reload-trigger" in text:
                 time.sleep(0.35)
 
@@ -244,19 +297,12 @@ enum MockMihomoBinary {
                 nodes = []
                 in_proxies = False
                 for line in txt.splitlines():
-                    if re.match(r'^proxies:\\s*$', line):
-                        in_proxies = True
-                        continue
-                    if in_proxies and re.match(r'^[^\\s#-][^:]*:', line):
-                        in_proxies = False
-                        continue
-                    if in_proxies:
-                        m_flow = re.search(r'\\{\\s*name:\\s*([^,}\\n]+)', line)
-                        m_block = re.match(r'^\\s*(?:-\\s*)?name:\\s*(.+?)\\s*$', line)
-                        raw = m_flow.group(1) if m_flow else (m_block.group(1) if m_block else None)
-                        if raw:
-                            nodes.append(raw.strip().strip('"').strip("'"))
-                return nodes if nodes else ["HK-01", "JP-02"]
+                    if re.match(r'^[^\\s#-][^:]*:', line):
+                        in_proxies = line.strip() == "proxies:"
+                    elif in_proxies:
+                        name = re.search(r'\\{\\s*name:\\s*([^,}\\n]+)', line) or re.match(r'^\\s*(?:-\\s*)?name:\\s*(.+?)\\s*$', line)
+                        if name: nodes.append(name.group(1).strip().strip('"').strip("'"))
+                return nodes or ["HK-01", "JP-02"]
 
             ec = extract(text, r'^external-controller:\\s*(.+)$', '127.0.0.1:9090')
             port = int(ec.split(':')[-1])
@@ -270,14 +316,15 @@ enum MockMihomoBinary {
                     "allow-lan": extract(text, r'^allow-lan:\\s*(.+)$', 'false') == 'true',
                     "ipv6": extract(text, r'^ipv6:\\s*(.+)$', 'false') == 'true',
                     "mixed-port": int(extract(text, r'^mixed-port:\\s*(\\d+)', '7890')),
-                    "port": 0,
-                    "socks-port": 0,
+                    "port": int(extract(text, r'^port:\\s*(\\d+)', '0')),
+                    "socks-port": int(extract(text, r'^socks-port:\\s*(\\d+)', '0')),
                     "tun": {"enable": False},
                     "nodes": nodes,
                     "selected": nodes[0],
                 }
 
             lock = threading.Lock()
+            pending_listeners = \(options.warmupProxyListeners ? #"["mixed-port", "port", "socks-port"]"# : "[]")
             state = {
                 **runtime_config(text),
                 "hk_delay": None if WARMUP_ZERO_MEM else 35,
@@ -287,33 +334,44 @@ enum MockMihomoBinary {
             }
 
             def new_stats():
-                return {"proxyDelayCalls": [], "delayCount": 0, "peakDelayInFlight": 0,
+                return {"proxyDelayCalls": [], "delayCount": 0, "peakDelayInFlight": 0, "groupDelayCount": 0,
                         "reloadCount": 0, "lastReloadForce": "", "deleteAllCount": 0, "deletedIDs": []}
 
             stats = new_stats()
-            stats["groupDelayCount"] = 0
+
+            def connections(stream=False):
+                with lock:
+                    selected = state["selected"]
+                if SCOPED_CONNS and not stream:
+                    rows = [{"id": "conn-proxy-1", "chains": [selected, "Proxy"]},
+                            {"id": "conn-proxy-2", "chains": [selected, "Auto", "Proxy"]},
+                            {"id": "conn-direct", "chains": ["DIRECT"]},
+                            {"id": "conn-extra", "chains": [selected, "ProxyExtra"]}]
+                else:
+                    metadata = {"network": "tcp", "type": "HTTP", "host": "api.github.com",
+                                "destinationPort": "443", "process": "curl"}
+                    if stream:
+                        metadata.update(sourceIP="127.0.0.1", sourcePort="50000", destinationIP="140.82.121.6")
+                    rows = [{"id": "conn-1", "metadata": metadata, "upload": 100, "download": 500,
+                             "start": "2026-11-25T13:00:00Z", "chains": [selected, "Proxy"],
+                             "rule": "DOMAIN-SUFFIX" if stream else "MATCH", "rulePayload": "github.com" if stream else ""}]
+                return {"downloadTotal": 9000, "uploadTotal": 1000, "connections": rows * (2 if stream else 1)}
 
             def ws_send(sock, payload):
                 data = payload.encode("utf-8")
-                hdr = bytearray([0x81])
-                n = len(data)
-                if n < 126:
-                    hdr.append(n)
-                elif n < 65536:
-                    hdr.append(126)
-                    hdr.extend(n.to_bytes(2, "big"))
+                size = len(data)
+                if size < 126:
+                    header = bytes((0x81, size))
+                elif size < 65536:
+                    header = struct.pack("!BBH", 0x81, 126, size)
                 else:
-                    hdr.append(127)
-                    hdr.extend(n.to_bytes(8, "big"))
-                sock.sendall(bytes(hdr) + data)
+                    header = struct.pack("!BBQ", 0x81, 127, size)
+                sock.sendall(header + data)
 
-            class Server(ThreadingMixIn, HTTPServer):
-                daemon_threads = True
-                allow_reuse_address = True
+            class Server(ThreadingHTTPServer):
                 def server_bind(self):
-                    super(HTTPServer, self).server_bind()
-                    self.server_name = "127.0.0.1"
-                    self.server_port = self.server_address[1]
+                    TCPServer.server_bind(self)
+                    self.server_name, self.server_port = self.server_address
 
             class Handler(BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
@@ -350,29 +408,19 @@ enum MockMihomoBinary {
                         for idx in range(60):
                             if path == "/traffic":
                                 payload = {"up": 0, "down": 0} if WARMUP_ZERO_MEM else {"up": 1234, "down": 5678}
-                                ws_send(self.connection, json.dumps(payload))
                             elif path == "/memory":
                                 if WARMUP_ZERO_MEM:
                                     target = 88290304 if conn_idx == 1 else 89128960
                                     val = 0 if idx == 0 else target
                                 else:
                                     val = 16777216
-                                ws_send(self.connection, json.dumps({"inuse": val, "oslimit": 0}))
+                                payload = {"inuse": val, "oslimit": 0}
                             elif path == "/connections":
-                                with lock:
-                                    sel = state["selected"]
-                                ws_send(self.connection, json.dumps({
-                                    "downloadTotal": 9000, "uploadTotal": 1000,
-                                    "connections": [{
-                                        "id": "conn-1",
-                                        "metadata": {"network": "tcp", "type": "HTTP", "sourceIP": "127.0.0.1", "sourcePort": "50000", "destinationIP": "140.82.121.6", "destinationPort": "443", "host": "api.github.com", "process": "curl"},
-                                        "upload": 100, "download": 500, "start": "2026-11-25T13:00:00Z",
-                                        "chains": [sel, "Proxy"], "rule": "DOMAIN-SUFFIX", "rulePayload": "github.com"
-                                    }]
-                                }))
+                                payload = connections(stream=True)
                             elif path == "/logs":
                                 lvl = qs.get("level", ["info"])[0]
-                                ws_send(self.connection, json.dumps({"type": lvl, "payload": f"{lvl}-stream-ok"}))
+                                payload = {"type": lvl, "payload": f"{lvl}-stream-ok"}
+                            ws_send(self.connection, json.dumps(payload))
                             time.sleep(0.06)
                     except Exception:
                         pass
@@ -390,8 +438,10 @@ enum MockMihomoBinary {
                     if p == "/version":
                         self.send_json(200, {"version": VERSION})
                     elif p == "/configs":
+                        wait_for_gate("configs")
                         with lock:
                             snap = {k: state[k] for k in ("mode", "log-level", "allow-lan", "ipv6", "mixed-port", "port", "socks-port", "tun")}
+                            if pending_listeners: snap[pending_listeners.pop(0)] = 0
                         self.send_json(200, snap)
                     elif p == "/proxies":
                         with lock:
@@ -402,14 +452,23 @@ enum MockMihomoBinary {
                             "GLOBAL": {"name": "GLOBAL", "type": "Selector", "now": "Proxy", "all": ["Proxy"]},
                             "Proxy": {"name": "Proxy", "type": "Selector", "now": sel, "all": nodes},
                         }
+                        if os.path.exists(os.path.join(os.path.dirname(cfg_path), "reject-selection")):
+                            pmap["Alternate"] = dict(pmap["Proxy"], name="Alternate", now=state.get("alternate", nodes[0]))
+                        placeholder = load_text(os.path.join(os.path.dirname(cfg_path), "placeholder"))
+                        if placeholder == "error": return self.send_json(503, {})
+                        if placeholder == "empty": return self.send_json(200, {"proxies": {}})
+                        if placeholder:
+                            pmap["Proxy"].update(now="DIRECT", all=[] if placeholder == "nodes" else [placeholder])
                         for n in nodes:
                             entry = {"name": n, "type": "Shadowsocks", "alive": True}
                             d = hk_d if n == "HK-01" else (42 if n == "JP-02" else 38)
                             if d is not None:
                                 entry["history"] = [{"time": "2026-11-25T13:00:00Z", "delay": d}]
                             pmap[n] = entry
+                        wait_for_gate("proxies")
                         self.send_json(200, {"proxies": pmap})
                     elif p.startswith("/proxies/") and p.endswith("/delay"):
+                        wait_for_gate("delay")
                         url_arg = qs.get("url", [""])[0]
                         with lock:
                             stats["proxyDelayCalls"].append({"path": p, "url": url_arg, "timeout": qs.get("timeout", [""])[0]})
@@ -430,6 +489,7 @@ enum MockMihomoBinary {
                             nodes = list(state["nodes"])
                         self.send_json(200, {n: (42 if n == "JP-02" else 35) for n in nodes})
                     elif p == "/rules":
+                        wait_for_gate("rules")
                         self.send_json(200, {"rules": [
                             {"type": "DOMAIN-SUFFIX", "payload": "google.com", "proxy": "Proxy"},
                             {"type": "MATCH", "payload": "", "proxy": "DIRECT"},
@@ -439,23 +499,7 @@ enum MockMihomoBinary {
                     elif p == "/providers/rules":
                         self.send_json(200, {"providers": {"direct-rules": {"name": "direct-rules", "vehicleType": "HTTP", "ruleCount": 12}}})
                     elif p == "/connections":
-                        with lock:
-                            sel = state["selected"]
-                        if SCOPED_CONNS:
-                            conns = [
-                                {"id": "conn-proxy-1", "chains": [sel, "Proxy"]},
-                                {"id": "conn-proxy-2", "chains": [sel, "Auto", "Proxy"]},
-                                {"id": "conn-direct", "chains": ["DIRECT"]},
-                                {"id": "conn-extra", "chains": [sel, "ProxyExtra"]},
-                            ]
-                        else:
-                            conns = [{
-                                "id": "conn-1",
-                                "metadata": {"network": "tcp", "type": "HTTP", "host": "api.github.com", "destinationPort": "443", "process": "curl"},
-                                "upload": 100, "download": 500, "start": "2026-11-25T13:00:00Z",
-                                "chains": [sel, "Proxy"], "rule": "MATCH", "rulePayload": ""
-                            }]
-                        self.send_json(200, {"downloadTotal": 9000, "uploadTotal": 1000, "connections": conns})
+                        self.send_json(200, connections())
                     elif p in ("/test-stats", "/test-delay-stats", "/test-hr-stats"):
                         with lock:
                             snap = {k: v.copy() if isinstance(v, list) else v for k, v in stats.items()}
@@ -463,70 +507,54 @@ enum MockMihomoBinary {
                     else:
                         self.send_json(404, {"message": "not found"})
 
-                def do_PATCH(self):
-                    if not self.check_auth(): return
-                    body = self.read_json()
-                    if urlparse(self.path).path == "/configs" and REJECT_DIRECT_PATCH and body.get("mode") == "direct":
-                        self.send_json(500, {"message": "simulated patch error"})
-                        return
-                    with lock:
-                        for k, v in body.items():
-                            state[k] = v
-                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
-
-                def do_PUT(self):
+                def handle_mutation(self):
                     if not self.check_auth(): return
                     parsed = urlparse(self.path)
-                    qs = parse_qs(parsed.query)
-                    body = self.read_json()
-                    if parsed.path == "/configs":
+                    p = parsed.path
+                    body = {} if self.command == "DELETE" else self.read_json()
+                    if self.command == "PATCH":
+                        if p == "/configs" and REJECT_DIRECT_PATCH and body.get("mode") == "direct":
+                            return self.send_json(500, {"message": "simulated patch error"})
+                        with lock:
+                            state.update(body)
+                    elif self.command == "PUT" and p == "/configs":
                         with lock:
                             fail = state["fail_next_reload"]
                             state["fail_next_reload"] = False
                         if fail:
-                            self.send_json(500, {"message": "simulated hot reload failure"})
-                            return
-                        new_txt = load_text(body.get("path", cfg_path))
-                        config = runtime_config(new_txt)
+                            return self.send_json(500, {"message": "simulated hot reload failure"})
+                        config = runtime_config(load_text(body.get("path", cfg_path)))
                         with lock:
                             stats["reloadCount"] += 1
-                            stats["lastReloadForce"] = qs.get("force", [""])[0]
+                            stats["lastReloadForce"] = parse_qs(parsed.query).get("force", [""])[0]
                             state.update(config)
-                        self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
-                        return
-                    if parsed.path.startswith("/proxies/") and "name" in body:
+                    elif self.command == "PUT" and p.startswith("/proxies/") and "name" in body:
+                        wait_for_gate("selection")
+                        if p.endswith("/Proxy") and os.path.exists(os.path.join(os.path.dirname(cfg_path), "reject-selection")):
+                            return self.send_json(503, {"message": "selection unavailable"})
                         with lock:
-                            state["selected"] = body["name"]
-                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+                            state["alternate" if p.endswith("/Alternate") else "selected"] = body["name"]
+                    elif self.command == "DELETE":
+                        with lock:
+                            if p == "/connections":
+                                stats["deleteAllCount"] += 1
+                            elif p.startswith("/connections/"):
+                                stats["deletedIDs"].append(unquote(p[len("/connections/"):]))
+                    elif self.command == "POST" and p in ("/test-hr-control", "/test-set-hk-delay"):
+                        with lock:
+                            if p == "/test-set-hk-delay":
+                                state["hk_delay"] = 48
+                            else:
+                                if body.get("reset"):
+                                    stats.update(new_stats())
+                                if "failNextReload" in body:
+                                    state["fail_next_reload"] = bool(body["failNextReload"])
+                        return self.send_json(200, {"ok": True})
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
-                def do_DELETE(self):
-                    if not self.check_auth(): return
-                    p = urlparse(self.path).path
-                    with lock:
-                        if p == "/connections":
-                            stats["deleteAllCount"] += 1
-                        elif p.startswith("/connections/"):
-                            stats["deletedIDs"].append(unquote(p[len("/connections/"):]))
-                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
-
-                def do_POST(self):
-                    if not self.check_auth(): return
-                    p = urlparse(self.path).path
-                    body = self.read_json()
-                    if p == "/test-hr-control":
-                        with lock:
-                            if body.get("reset"):
-                                stats.update(new_stats())
-                            if "failNextReload" in body:
-                                state["fail_next_reload"] = bool(body["failNextReload"])
-                        self.send_json(200, {"ok": True})
-                        return
-                    if p == "/test-set-hk-delay":
-                        with lock:
-                            state["hk_delay"] = 48
-                        self.send_json(200, {"ok": True})
-                        return
-                    self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
+                do_PATCH = do_PUT = do_DELETE = do_POST = handle_mutation
 
             Server(("127.0.0.1", port), Handler).serve_forever()
             """
@@ -665,6 +693,20 @@ extension AppState {
         settings.controller.port = try TestNet.freeLoopbackPort()
         settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
         try await installTestCoreBinary(url: binary)
+    }
+
+    func installTestRelease(_ binary: URL, version: String, server: TestLoopbackHTTPServer) async throws
+        -> String?
+    {
+        let data = try TestNet.gzipData(Data(contentsOf: binary))
+        let name = "mihomo-\(version).gz"
+        server.setRoute("/" + name, body: data)
+        let asset = CoreReleaseAsset(
+            id: version, name: name, downloadURL: server.url(for: "/" + name),
+            expectedSize: Int64(data.count), expectedSHA256: AppStorage.sha256Hex(data))
+        let release = CoreReleaseInfo(
+            engineID: "mihomo", version: version, repository: MihomoDriver.repository, assets: [asset])
+        return await coreUpgrader.installRelease(release, asset: asset, showErrorToast: false)
     }
 
     func installTestCoreBinary(url: URL) async throws {
