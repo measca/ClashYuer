@@ -1,4 +1,6 @@
 """Verify code signing and Mach-O inventory across all executables inside ClashYuer.app."""
+from __future__ import annotations
+
 from pathlib import Path
 import re
 import subprocess

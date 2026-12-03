@@ -19,6 +19,8 @@ jobs:
     name: Build & Publish macOS Release
     runs-on: macos-26
     timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,16 +29,26 @@ jobs:
 
       - name: Resolve and validate release version
         id: meta
-        env:
-          INPUT_TAG: ${{ inputs.tag_name }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
+          ref="refs/tags/$RELEASE_TAG"
+          git check-ref-format "$ref"
+          create_tag=false
+          if git show-ref --verify --quiet "$ref"; then
+            target=$(git rev-parse "${ref}^{commit}")
+            if [[ "$GITHUB_EVENT_NAME" == "push" && "$target" != "$(git rev-parse HEAD)" ]]; then
+              echo "The release tag moved after the triggering push." >&2
+              exit 1
+            fi
+            git checkout --detach "$target"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            create_tag=true
           else
-            TAG="${INPUT_TAG}"
+            echo "The release tag is missing." >&2
+            exit 1
           fi
-          python3 Scripts/check_version.py --check "${TAG}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          python3 Scripts/check_version.py --check "$RELEASE_TAG"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "create_tag=$create_tag" >> "$GITHUB_OUTPUT"
 
       - name: Run formatting and unit test gate
         run: ./Scripts/verify.sh
@@ -69,11 +81,27 @@ jobs:
           | \`ClashYuer.zip\` | \`${ZIP_SHA}\` |
           EOF
 
+      - name: Verify the release tag points to the tested commit
+        env:
+          BUILD_SHA: ${{ steps.meta.outputs.sha }}
+          CREATE_TAG: ${{ steps.meta.outputs.create_tag }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          if [[ "$CREATE_TAG" == "true" ]]; then
+            git push origin "$BUILD_SHA:$ref"
+          fi
+          git fetch --no-tags origin "$ref"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$BUILD_SHA" ]]; then
+            echo "The remote tag differs from the tested commit. Aborting publication." >&2
+            exit 1
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ClashYuer ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ steps.meta.outputs.sha }}
+          name: ClashYuer ${{ env.RELEASE_TAG }}
           body_path: dist/release-notes-header.md
           generate_release_notes: true
           files: |
