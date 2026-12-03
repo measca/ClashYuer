@@ -326,7 +326,8 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
             self?.isPresentingPrompt = false
         }
 
-        NSRunningApplication.current.activate(options: [])
+        alertWindow.orderFront(nil)
+        WindowManager.activateCurrentApplication()
         alertWindow.makeKeyAndOrderFront(nil)
     }
 

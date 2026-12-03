@@ -384,7 +384,10 @@ private final class NativeContextMenuNSView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = superview != nil ? convert(point, from: superview) : point
-        guard bounds.contains(local), let event = NSApp.currentEvent else { return nil }
+        guard bounds.contains(local),
+            let event = NSApp.currentEvent,
+            event.window == nil || event.window === window
+        else { return nil }
         let isSecondaryClick =
             event.type == .rightMouseDown
             || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))

@@ -65,7 +65,7 @@ final class FeatureWindow: NSWindow {
             contentRect: NSRect(x: 0, y: 0, width: specification.width, height: specification.height),
             styleMask: style,
             backing: .buffered,
-            defer: true)
+            defer: false)
         contentMinSize = NSSize(width: specification.minimumWidth, height: specification.minimumHeight)
         isReleasedWhenClosed = false
         tabbingMode = .disallowed
@@ -76,10 +76,11 @@ final class FeatureWindow: NSWindow {
         isRestorable = false
         isMovableByWindowBackground = false
         collectionBehavior = [.fullScreenNone]
-        center()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override var canBecomeMain: Bool { true }
 
     func setPinned(_ pinned: Bool) {
         level = pinned ? .floating : .normal
@@ -201,10 +202,16 @@ final class FeatureWindowController: NSWindowController, NSWindowDelegate {
             ))
         host.sizingOptions = []
         window.contentView = host
-        window.setFrame(
-            NSRect(x: 0, y: 0, width: specification.width, height: specification.height),
-            display: false)
-        window.center()
+        let initialSize = NSSize(width: specification.width, height: specification.height)
+        if let visibleFrame = FloatingToastController.preferredTargetScreen()?.visibleFrame {
+            let origin = NSPoint(
+                x: round(visibleFrame.midX - initialSize.width / 2),
+                y: round(visibleFrame.midY - initialSize.height / 2))
+            window.setFrame(NSRect(origin: origin, size: initialSize), display: false)
+        } else {
+            window.setFrame(NSRect(origin: .zero, size: initialSize), display: false)
+            window.center()
+        }
         if specification.resizable {
             window.setFrameAutosaveName("ClashYuer.\(kind.rawValue)")
         }
@@ -218,18 +225,16 @@ final class FeatureWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func present() {
-        guard let window, onClose != nil else { return }
+    func orderFront() -> NSWindow? {
+        guard let window, onClose != nil else { return nil }
         if window.isMiniaturized { window.deminiaturize(nil) }
         if !headerActions.isWindowVisible { headerActions.isWindowVisible = true }
         if !window.isVisible {
             window.contentView?.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
         }
-        if !AppState.isRunningUnderXCTest {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        window.makeKeyAndOrderFront(nil)
+        window.orderFront(nil)
+        return window
     }
 
     func updateTitle(_ title: String) {
@@ -240,8 +245,8 @@ final class FeatureWindowController: NSWindowController, NSWindowDelegate {
         window.sheets.contains { $0.isDocumentEdited || hasUnsavedAttachedSheet(on: $0) }
     }
 
-    private static func deepestSheet(on window: NSWindow) -> NSWindow {
-        window.sheets.last.map(deepestSheet(on:)) ?? window
+    fileprivate static func deepestSheet(on window: NSWindow) -> NSWindow {
+        window.attachedSheet.map(deepestSheet(on:)) ?? window
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -357,11 +362,17 @@ final class WindowManager: NSObject {
     private var suppressActivationPolicySync = false
     private var settingsTabSelection = SettingsTabBox()
     private var sheetFocusMonitor: Any?
+    private weak var pendingFocusWindow: NSWindow?
     private var pendingTermination = false
     private let appliesProcessActivationPolicy =
         !AppState.isRunningUnderXCTest && Bundle.main.bundlePath.hasSuffix(".app")
     private(set) var effectiveActivationPolicy: NSApplication.ActivationPolicy = .accessory
     var onResumePendingTermination: (@MainActor () -> Void)?
+
+    static func activateCurrentApplication() {
+        guard !AppState.isRunningUnderXCTest else { return }
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     init(state: AppState) {
         self.state = state
@@ -385,16 +396,12 @@ final class WindowManager: NSObject {
 
     func show(_ kind: FeatureWindowKind) {
         installSheetFocusMonitorIfNeeded()
-        let switchedToRegular = effectiveActivationPolicy != .regular
         if let existing = controllers[kind] {
-            lastFocusedKind = kind
             if kind == .logs {
                 state.isLogsWindowOpen = true
                 state.isLogsWindowVisible = true
             }
-            syncActivationPolicy()
-            existing.present()
-            if switchedToRegular { reinforceWindowActivation(for: kind, controller: existing) }
+            present(existing)
             return
         }
 
@@ -417,14 +424,14 @@ final class WindowManager: NSObject {
             rootView: rootView
         ) { [weak self] in
             guard let self else { return }
+            if self.pendingFocusWindow === self.controllers[kind]?.window { self.pendingFocusWindow = nil }
             self.controllers.removeValue(forKey: kind)
             if kind == .logs { self.state.isLogsWindowOpen = false }
             if self.lastFocusedKind == kind {
                 self.lastFocusedKind = FeatureWindowKind.allCases.first { self.controllers[$0] != nil }
             }
-            if self.controllers.isEmpty, let monitor = self.sheetFocusMonitor {
-                NSEvent.removeMonitor(monitor)
-                self.sheetFocusMonitor = nil
+            if self.controllers.isEmpty {
+                self.removeSheetFocusMonitor()
             }
             if !self.suppressActivationPolicySync {
                 self.syncActivationPolicy()
@@ -440,10 +447,21 @@ final class WindowManager: NSObject {
             controller.onOcclusionStateChange = { [weak self] in self?.state.isLogsWindowVisible = $0 }
         }
         controllers[kind] = controller
-        lastFocusedKind = kind
+        present(controller)
+    }
+
+    private func present(_ controller: FeatureWindowController) {
+        // WindowServer can refuse activation while the app has no windows on screen.
+        guard let window = controller.orderFront() else { return }
+        lastFocusedKind = controller.kind
+        pendingFocusWindow = window
         syncActivationPolicy()
-        controller.present()
-        if switchedToRegular { reinforceWindowActivation(for: kind, controller: controller) }
+    }
+
+    func takeRequestedFocusWindow() -> NSWindow? {
+        defer { pendingFocusWindow = nil }
+        guard let window = pendingFocusWindow, window.isVisible, !window.isMiniaturized else { return nil }
+        return FeatureWindowController.deepestSheet(on: window)
     }
 
     func showSettings(tab: SettingsTab) {
@@ -462,25 +480,26 @@ final class WindowManager: NSObject {
             showSettings(tab: .general)
             return
         }
-        syncActivationPolicy()
-        if !hasVisibleWindows {
-            let target =
-                lastFocusedKind.flatMap { controllers[$0] }
-                ?? FeatureWindowKind.allCases.compactMap({ controllers[$0] }).first
-            target?.present()
+        if let target = preferredTargetController(requireVisible: hasVisibleWindows) {
+            present(target)
         } else {
-            if !AppState.isRunningUnderXCTest {
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            if !controllers.values.contains(where: { $0.window?.isKeyWindow == true }) {
-                let target =
-                    lastFocusedKind.flatMap { controllers[$0] }
-                    ?? FeatureWindowKind.allCases.compactMap({ controllers[$0] }).first {
-                        $0.window?.isVisible == true && $0.window?.isMiniaturized == false
-                    }
-                target?.present()
+            Self.activateCurrentApplication()
+        }
+    }
+
+    private func preferredTargetController(requireVisible: Bool) -> FeatureWindowController? {
+        if let kind = lastFocusedKind, let ctrl = controllers[kind],
+            !requireVisible || (ctrl.window?.isVisible == true && ctrl.window?.isMiniaturized == false)
+        {
+            return ctrl
+        }
+        for kind in FeatureWindowKind.allCases {
+            guard let ctrl = controllers[kind] else { continue }
+            if !requireVisible || (ctrl.window?.isVisible == true && ctrl.window?.isMiniaturized == false) {
+                return ctrl
             }
         }
+        return nil
     }
 
     func canCloseAllWindowsForTermination() -> Bool {
@@ -488,7 +507,7 @@ final class WindowManager: NSObject {
             guard let controller = controllers[kind], let win = controller.window else { continue }
             if !controller.windowShouldClose(win) {
                 pendingTermination = true
-                controller.present()
+                present(controller)
                 return false
             }
         }
@@ -503,7 +522,7 @@ final class WindowManager: NSObject {
             if controller.windowShouldClose(win) {
                 win.close()
             } else {
-                controller.present()
+                present(controller)
             }
             return
         }
@@ -513,15 +532,13 @@ final class WindowManager: NSObject {
 
     func closeAll(updateActivationPolicy: Bool = true) {
         pendingTermination = false
+        pendingFocusWindow = nil
+        removeSheetFocusMonitor()
         suppressActivationPolicySync = true
         for controller in Array(controllers.values) { controller.close() }
         suppressActivationPolicySync = false
         controllers.removeAll()
         lastFocusedKind = nil
-        if let sheetFocusMonitor {
-            NSEvent.removeMonitor(sheetFocusMonitor)
-            self.sheetFocusMonitor = nil
-        }
         if updateActivationPolicy {
             syncActivationPolicy()
             MemoryReclamation.shared.notify(.windowClosed(allWindowsClosed: true))
@@ -530,11 +547,8 @@ final class WindowManager: NSObject {
 
     private func syncActivationPolicy(attempt: Int = 0) {
         let desired: NSApplication.ActivationPolicy = controllers.isEmpty ? .accessory : .regular
-        guard appliesProcessActivationPolicy, NSApp.activationPolicy() != desired else {
-            effectiveActivationPolicy = desired
-            return
-        }
-        if !NSApp.setActivationPolicy(desired) {
+        let changesPolicy = appliesProcessActivationPolicy && NSApp.activationPolicy() != desired
+        if changesPolicy && !NSApp.setActivationPolicy(desired) {
             guard attempt < 4 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30)) { [weak self] in
                 self?.syncActivationPolicy(attempt: attempt + 1)
@@ -542,25 +556,17 @@ final class WindowManager: NSObject {
             return
         }
         effectiveActivationPolicy = desired
-        if desired == .accessory,
+        if pendingFocusWindow != nil {
+            if NSApp.isActive {
+                takeRequestedFocusWindow()?.makeKeyAndOrderFront(nil)
+            } else {
+                Self.activateCurrentApplication()
+            }
+        } else if changesPolicy, desired == .accessory,
             NSApp.isActive,
             !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey })
         {
             NSApp.deactivate()
-        }
-    }
-
-    private func reinforceWindowActivation(for kind: FeatureWindowKind, controller: FeatureWindowController) {
-        guard !AppState.isRunningUnderXCTest else { return }
-        DispatchQueue.main.async { [weak self, weak controller] in
-            guard let self,
-                let controller,
-                self.controllers[kind] === controller,
-                let window = controller.window,
-                window.isVisible
-            else { return }
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -575,6 +581,13 @@ final class WindowManager: NSObject {
                 }
             }
             return event
+        }
+    }
+
+    private func removeSheetFocusMonitor() {
+        if let sheetFocusMonitor {
+            NSEvent.removeMonitor(sheetFocusMonitor)
+            self.sheetFocusMonitor = nil
         }
     }
 

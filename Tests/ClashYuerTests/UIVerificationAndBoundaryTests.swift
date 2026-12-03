@@ -111,19 +111,34 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         // WindowManager activation policy safety (.accessory under xctest, .regular target while open)
         app.setActivationPolicy(.accessory)
+        func requestedWindow() -> NSWindow? {
+            app.isActive ? app.keyWindow : wm.takeRequestedFocusWindow()
+        }
         wm.show(.settings)
         let settingsWin = try XCTUnwrap(wm.activeController(for: .settings)?.window)
         XCTAssertEqual(wm.effectiveActivationPolicy, .regular)
         XCTAssertEqual(app.activationPolicy(), .accessory)
         XCTAssertFalse(settingsWin.styleMask.contains(.resizable))
+        XCTAssertIdentical(requestedWindow(), settingsWin)
+        XCTAssertNil(wm.takeRequestedFocusWindow())
 
         wm.show(.routing)
         let routingCtrl = try XCTUnwrap(wm.activeController(for: .routing))
+        XCTAssertIdentical(requestedWindow(), try XCTUnwrap(routingCtrl.window))
         routingCtrl.headerActions.setPinned(true)
         XCTAssertEqual(routingCtrl.window?.level, .floating)
+        wm.show(.settings)
+        XCTAssertIdentical(requestedWindow(), settingsWin)
+        let sheet = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        settingsWin.beginSheet(sheet, completionHandler: nil)
+        wm.show(.settings)
+        XCTAssertIdentical(requestedWindow(), sheet)
+        settingsWin.endSheet(sheet)
         settingsWin.close()
         XCTAssertEqual(wm.effectiveActivationPolicy, .regular)
+        wm.show(.routing)
         routingCtrl.window?.close()
+        XCTAssertNil(wm.takeRequestedFocusWindow())
         XCTAssertEqual(wm.effectiveActivationPolicy, .accessory)
     }
 

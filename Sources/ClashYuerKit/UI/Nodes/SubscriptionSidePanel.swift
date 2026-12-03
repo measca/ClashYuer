@@ -231,7 +231,7 @@ final class SubscriptionMenuController {
             }
 
             if !NSApp.isActive {
-                NSRunningApplication.current.activate(options: [])
+                WindowManager.activateCurrentApplication()
             }
             if !parentWindow.isKeyWindow {
                 parentWindow.makeKey()

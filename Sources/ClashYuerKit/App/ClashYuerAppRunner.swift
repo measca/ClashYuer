@@ -25,7 +25,9 @@ public enum ClashYuerAppRunner {
         }
 
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        if app.activationPolicy() != .accessory {
+            app.setActivationPolicy(.accessory)
+        }
         let delegate = ClashYuerAppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) {
@@ -239,6 +241,10 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         windows?.handleApplicationReopen(hasVisibleWindows: flag)
         return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        windows?.takeRequestedFocusWindow()?.makeKeyAndOrderFront(nil)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
