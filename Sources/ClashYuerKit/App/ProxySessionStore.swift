@@ -152,18 +152,11 @@ final class ProxySessionStore {
             var fetchedGroups = try await session.proxyGroups()
             if let sub = state.subscriptions.first(where: { $0.id == subscriptionID }) {
                 let pendingSelections: [(group: String, proxy: String)] = fetchedGroups.compactMap { group in
-                    guard group.isSelectable else { return nil }
-                    if let desired = sub.selectedNodes[group.name] {
-                        guard desired != group.selected,
-                            group.nodes.contains(where: { $0.name == desired })
-                        else { return nil }
-                        return (group.name, desired)
-                    }
-                    guard let defaultFirst = group.nodes.first?.name,
-                        defaultFirst != "COMPATIBLE",
-                        group.selected != defaultFirst
+                    guard group.isSelectable, let desired = sub.selectedNodes[group.name],
+                        desired != group.selected,
+                        group.nodes.contains(where: { $0.name == desired })
                     else { return nil }
-                    return (group.name, defaultFirst)
+                    return (group.name, desired)
                 }
                 if !pendingSelections.isEmpty {
                     let replayedAny = await withTaskGroup(of: Bool.self) { taskGroup in

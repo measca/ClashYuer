@@ -4,6 +4,19 @@ import Foundation
 /// (5m → 15m → 60m), and the low-overhead background auto-update sleep loop.
 @MainActor
 final class SubscriptionScheduler {
+    private var transactions: [UUID: (gate: AsyncSerialGate, users: Int)] = [:]
+
+    func withSubscriptionLock<T: Sendable>(_ id: UUID, _ operation: () async throws -> T) async throws -> T {
+        let gate = transactions[id]?.gate ?? AsyncSerialGate()
+        transactions[id] = (gate, (transactions[id]?.users ?? 0) + 1)
+        defer {
+            if transactions[id]?.users == 1 { transactions[id] = nil } else { transactions[id]?.users -= 1 }
+        }
+        return try await gate.withLock { try await operation() }
+    }
+
+    func hasQueuedTransactionForTesting(_ id: UUID) -> Bool { (transactions[id]?.users ?? 0) > 1 }
+
     private var activeRefreshTasks: [UUID: Task<String?, Never>] = [:]
     private var retryAfter: [UUID: Date] = [:]
     private var failureCount: [UUID: Int] = [:]
@@ -94,6 +107,10 @@ final class SubscriptionScheduler {
         return max(normalDue, retryAfter[sub.id] ?? .distantPast)
     }
 
+    func isDue(_ sub: Subscription, at now: Date = Date()) -> Bool {
+        nextDueDate(for: sub).map { $0 <= now } ?? false
+    }
+
     func start(
         subscriptionsProvider: @escaping @MainActor () -> [Subscription],
         isShuttingDown: @escaping @MainActor () -> Bool,
@@ -110,15 +127,17 @@ final class SubscriptionScheduler {
 
         scheduleTask = Task { @MainActor [weak self] in
             defer {
-                self?.sleepTask = nil
-                self?.scheduleTask = nil
+                if !Task.isCancelled {
+                    self?.sleepTask = nil
+                    self?.scheduleTask = nil
+                }
             }
             while !Task.isCancelled {
                 guard let self, !isShuttingDown() else { break }
                 let now = Date()
                 for sub in subscriptionsProvider() {
                     if Task.isCancelled || isShuttingDown() { break }
-                    if let due = self.nextDueDate(for: sub), now >= due {
+                    if self.isDue(sub, at: now) {
                         await refreshDue(sub.id)
                     }
                 }
@@ -134,6 +153,7 @@ final class SubscriptionScheduler {
                 }
                 self.sleepTask = nextSleep
                 await nextSleep.value
+                if Task.isCancelled { break }
                 self.sleepTask = nil
             }
         }

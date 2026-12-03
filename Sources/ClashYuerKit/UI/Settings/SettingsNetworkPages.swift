@@ -467,8 +467,18 @@ struct SystemProxySettingsPage: View {
                     onPendingInputChange: { onPendingInputChange?("systemProxy.bypass", $0) })
             } else {
                 Section {
-                    NativeYAMLEditor(text: $localPACScript, syntax: .javascript, drawsBackground: false)
-                        .frame(height: 274).padding(-6)
+                    if let error = pacDraft.loadError {
+                        Text(error).textSelection(.enabled)
+                        HStack {
+                            Button(state.tr("在访达中显示文件", "Show in Finder")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([state.storage.pacFileURL])
+                            }
+                            Button(state.tr("重新读取", "Reload")) { pacDraft.loadIfNeeded(from: state.storage) }
+                        }
+                    } else {
+                        NativeYAMLEditor(text: $localPACScript, syntax: .javascript, drawsBackground: false)
+                            .frame(height: 274).padding(-6)
+                    }
                 } header: {
                     HStack {
                         Text(state.tr("PAC 脚本", "PAC Script"))

@@ -1,3 +1,4 @@
+import ClashYuerHelperProtocol
 import Darwin
 import Foundation
 import Network
@@ -5,40 +6,84 @@ import XCTest
 
 @testable import ClashYuerKit
 
-enum TestNet {
-    static func makeTempStorage(
-        for testCase: XCTestCase,
-        prefix: String = "clashyuer-test"
-    ) -> ClashYuerKit.AppStorage {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
-        testCase.addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        return ClashYuerKit.AppStorage(rootURL: dir)
+extension XCTestCase {
+    func ageFixture() throws -> (ciphertext: Data, identity: String, yaml: String, sha: String) {
+        let dir = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/AgeRoundTrip", withExtension: nil))
+        func read(_ name: String) throws -> String {
+            try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+        }
+        return try (
+            Data(contentsOf: dir.appendingPathComponent("ciphertext.age")), read("identity.txt"),
+            read("expected.yaml"), read("expected-sha256.txt").trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
+    func makeTempStorage() -> ClashYuerKit.AppStorage {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clashyuer-\(type(of: self))-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return ClashYuerKit.AppStorage(rootURL: dir)
+    }
+}
+
+@MainActor
+func waitUntil(_ ready: @autoclosure () -> Bool, attempts: Int, intervalMS: Int) async throws {
+    for _ in 0..<attempts {
+        if ready() { return }
+        try await Task.sleep(for: .milliseconds(intervalMS))
+    }
+}
+
+actor GatedProxyPreferences: SystemProxyPreferences {
+    private var hold = false
+    private var heldSet: CheckedContinuation<Bool, Never>?
+    private var failClear = false
+    private(set) var appliedFields: HelperProxyFields?
+
+    func holdNextSet() { hold = true }
+    func waitForHeldSet() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while heldSet == nil {
+            guard ContinuousClock.now < deadline else { throw AppError.network("Proxy write did not start") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func releaseSet(failing: Bool = false, failNextClear: Bool = false) {
+        failClear = failNextClear
+        heldSet?.resume(returning: failing)
+        heldSet = nil
+    }
+
+    func setSystemProxy(_ fields: HelperProxyFields) async throws {
+        if hold {
+            hold = false
+            let failed = await withCheckedContinuation { heldSet = $0 }
+            if failed { throw AppError.helper("Proxy write failed") }
+        }
+        appliedFields = fields
+    }
+
+    func clearSystemProxy(force: Bool, timeoutSeconds: Double) throws {
+        if failClear {
+            failClear = false
+            throw AppError.helper("Proxy restoration failed")
+        }
+        appliedFields = nil
+    }
+
+    func cleanupShutdown(
+        corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool, timeoutSeconds: Double
+    ) {
+        if clearProxy { appliedFields = nil }
+    }
+}
+
+enum TestNet {
     static func freeLoopbackPort() throws -> Int {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw AppError.network("socket() failed") }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard rc == 0 else { throw AppError.network("bind() failed (errno \(errno))") }
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &bound) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        return Int(UInt16(bigEndian: bound.sin_port))
+        let listener = try openStalledLoopbackListener()
+        Darwin.close(listener.fd)
+        return listener.port
     }
 
     /// Opens a loopback listening socket that accepts TCP connections without replying (simulating a stalled WS handshake).
@@ -92,9 +137,22 @@ enum TestNet {
 }
 
 enum MockMihomoBinary {
+    static func subscription(nodes: [String], rules: [String] = ["MATCH,Proxy"]) -> String {
+        let entries = nodes.enumerated().map { index, name in
+            "  - { name: \(name), type: http, server: 127.0.0.1, port: \(index + 1) }"
+        }
+        return
+            (["mode: rule", "proxies:"] + entries + [
+                "proxy-groups:",
+                "  - { name: Proxy, type: select, proxies: [\(nodes.joined(separator: ", "))] }",
+                "rules:",
+            ] + rules.map { "  - " + $0 }).joined(separator: "\n")
+    }
+
     struct Options: Sendable {
         var version: String = "v1.19.34-test"
         var failValidateAlways: Bool = false
+        var failOnStart: Bool = false
         var failTunValidateWithConflict: Bool = false
         var validateLogURL: URL? = nil
         var rejectDirectModePatch: Bool = false
@@ -147,7 +205,12 @@ enum MockMihomoBinary {
                 sys.exit(0)
 
             signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
-            if "crash-on-start" in text:
+            gate = os.path.join(os.path.dirname(cfg_path), "refresh-edit.gate")
+            if "hold-refresh-edit" in text and os.path.exists(gate):
+                with open(gate, "w") as f: f.write("ready")
+                deadline = time.monotonic() + 8
+                while os.path.exists(gate) and time.monotonic() < deadline: time.sleep(0.01)
+            if "crash-on-start" in text or \(options.failOnStart ? "True" : "False"):
                 sys.stderr.write("FATA[0000] Start Mixed server error: listen tcp 127.0.0.1:7890: bind: address already in use\\n")
                 sys.stderr.flush()
                 sys.exit(1)
@@ -182,34 +245,37 @@ enum MockMihomoBinary {
             ec = extract(text, r'^external-controller:\\s*(.+)$', '127.0.0.1:9090')
             port = int(ec.split(':')[-1])
             secret = extract(text, r'^secret:\\s*(.+)$', '')
-            mixed_port = int(extract(text, r'^mixed-port:\\s*(\\d+)', '7890'))
-            init_nodes = parse_nodes(text)
+
+            def runtime_config(text):
+                nodes = parse_nodes(text)
+                return {
+                    "mode": extract(text, r'^mode:\\s*(.+)$', 'rule'),
+                    "log-level": extract(text, r'^log-level:\\s*(.+)$', 'info'),
+                    "allow-lan": extract(text, r'^allow-lan:\\s*(.+)$', 'false') == 'true',
+                    "ipv6": extract(text, r'^ipv6:\\s*(.+)$', 'false') == 'true',
+                    "mixed-port": int(extract(text, r'^mixed-port:\\s*(\\d+)', '7890')),
+                    "port": 0,
+                    "socks-port": 0,
+                    "tun": {"enable": False},
+                    "nodes": nodes,
+                    "selected": nodes[0],
+                }
 
             lock = threading.Lock()
             state = {
-                "mode": extract(text, r'^mode:\\s*(.+)$', 'rule'),
-                "log-level": extract(text, r'^log-level:\\s*(.+)$', 'info'),
-                "allow-lan": extract(text, r'^allow-lan:\\s*(.+)$', 'false') == 'true',
-                "ipv6": extract(text, r'^ipv6:\\s*(.+)$', 'false') == 'true',
-                "mixed-port": mixed_port,
-                "port": 0,
-                "socks-port": 0,
-                "tun": {"enable": False},
-                "nodes": init_nodes,
-                "selected": init_nodes[0],
+                **runtime_config(text),
                 "hk_delay": None if WARMUP_ZERO_MEM else 35,
                 "mem_connects": 0,
-                "proxy_delay_calls": [],
-                "delay_count": 0,
-                "group_delay_count": 0,
                 "delay_in_flight": 0,
-                "peak_delay_in_flight": 0,
-                "reload_count": 0,
-                "last_reload_force": "",
                 "fail_next_reload": False,
-                "delete_all_count": 0,
-                "deleted_ids": [],
             }
+
+            def new_stats():
+                return {"proxyDelayCalls": [], "delayCount": 0, "peakDelayInFlight": 0,
+                        "reloadCount": 0, "lastReloadForce": "", "deleteAllCount": 0, "deletedIDs": []}
+
+            stats = new_stats()
+            stats["groupDelayCount"] = 0
 
             def ws_send(sock, payload):
                 data = payload.encode("utf-8")
@@ -330,10 +396,10 @@ enum MockMihomoBinary {
                     elif p.startswith("/proxies/") and p.endswith("/delay"):
                         url_arg = qs.get("url", [""])[0]
                         with lock:
-                            state["proxy_delay_calls"].append({"path": p, "url": url_arg, "timeout": qs.get("timeout", [""])[0]})
-                            state["delay_count"] += 1
+                            stats["proxyDelayCalls"].append({"path": p, "url": url_arg, "timeout": qs.get("timeout", [""])[0]})
+                            stats["delayCount"] += 1
                             state["delay_in_flight"] += 1
-                            state["peak_delay_in_flight"] = max(state["peak_delay_in_flight"], state["delay_in_flight"])
+                            stats["peakDelayInFlight"] = max(stats["peakDelayInFlight"], state["delay_in_flight"])
                         try:
                             m_hold = re.search(r'holdMs=(\\d+)', url_arg)
                             if m_hold:
@@ -344,7 +410,7 @@ enum MockMihomoBinary {
                                 state["delay_in_flight"] -= 1
                     elif p.startswith("/group/") and p.endswith("/delay"):
                         with lock:
-                            state["group_delay_count"] += 1
+                            stats["groupDelayCount"] += 1
                             nodes = list(state["nodes"])
                         self.send_json(200, {n: (42 if n == "JP-02" else 35) for n in nodes})
                     elif p == "/rules":
@@ -376,16 +442,7 @@ enum MockMihomoBinary {
                         self.send_json(200, {"downloadTotal": 9000, "uploadTotal": 1000, "connections": conns})
                     elif p in ("/test-stats", "/test-delay-stats", "/test-hr-stats"):
                         with lock:
-                            snap = {
-                                "proxyDelayCalls": list(state["proxy_delay_calls"]),
-                                "groupDelayCount": state["group_delay_count"],
-                                "delayCount": state["delay_count"],
-                                "peakDelayInFlight": state["peak_delay_in_flight"],
-                                "reloadCount": state["reload_count"],
-                                "lastReloadForce": state["last_reload_force"],
-                                "deleteAllCount": state["delete_all_count"],
-                                "deletedIDs": list(state["deleted_ids"]),
-                            }
+                            snap = {k: v.copy() if isinstance(v, list) else v for k, v in stats.items()}
                         self.send_json(200, snap)
                     else:
                         self.send_json(404, {"message": "not found"})
@@ -414,14 +471,11 @@ enum MockMihomoBinary {
                             self.send_json(500, {"message": "simulated hot reload failure"})
                             return
                         new_txt = load_text(body.get("path", cfg_path))
-                        new_nodes = parse_nodes(new_txt)
+                        config = runtime_config(new_txt)
                         with lock:
-                            state["reload_count"] += 1
-                            state["last_reload_force"] = qs.get("force", [""])[0]
-                            state["nodes"] = new_nodes
-                            state["selected"] = new_nodes[0]
-                            state["mode"] = extract(new_txt, r'^mode:\\s*(.+)$', state["mode"])
-                            state["ipv6"] = extract(new_txt, r'^ipv6:\\s*(.+)$', 'false') == 'true'
+                            stats["reloadCount"] += 1
+                            stats["lastReloadForce"] = qs.get("force", [""])[0]
+                            state.update(config)
                         self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
                         return
                     if parsed.path.startswith("/proxies/") and "name" in body:
@@ -434,9 +488,9 @@ enum MockMihomoBinary {
                     p = urlparse(self.path).path
                     with lock:
                         if p == "/connections":
-                            state["delete_all_count"] += 1
+                            stats["deleteAllCount"] += 1
                         elif p.startswith("/connections/"):
-                            state["deleted_ids"].append(unquote(p[len("/connections/"):]))
+                            stats["deletedIDs"].append(unquote(p[len("/connections/"):]))
                     self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers()
 
                 def do_POST(self):
@@ -446,13 +500,7 @@ enum MockMihomoBinary {
                     if p == "/test-hr-control":
                         with lock:
                             if body.get("reset"):
-                                state["proxy_delay_calls"] = []
-                                state["delay_count"] = 0
-                                state["peak_delay_in_flight"] = 0
-                                state["reload_count"] = 0
-                                state["last_reload_force"] = ""
-                                state["delete_all_count"] = 0
-                                state["deleted_ids"] = []
+                                stats.update(new_stats())
                             if "failNextReload" in body:
                                 state["fail_next_reload"] = bool(body["failNextReload"])
                         self.send_json(200, {"ok": True})
@@ -622,11 +670,17 @@ final class TestLoopbackHTTPServer: @unchecked Sendable {
 }
 
 extension AppState {
-    func installTestCoreBinary(url: URL, engineID: String = ProductInfo.defaultEngineID) async throws {
-        guard engineID == ProductInfo.defaultEngineID else {
-            throw AppError.invalidInput("Unknown engine: \(engineID)")
-        }
-        let driver = MihomoDriver()
+    func installMockCoreOnFreePorts(options: MockMihomoBinary.Options = .init()) async throws {
+        try storage.ensureDirectories()
+        let binary = storage.rootURL.appendingPathComponent("mock-mihomo")
+        try MockMihomoBinary.write(to: binary, options: options)
+        settings.controller.port = try TestNet.freeLoopbackPort()
+        settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
+        try await installTestCoreBinary(url: binary)
+    }
+
+    func installTestCoreBinary(url: URL) async throws {
+        let engineID = ProductInfo.defaultEngineID
         let id = UUID()
         let dest = storage.coreBinaryURL(engineID: engineID, id: id)
         try storage.ensureDirectories()
@@ -634,11 +688,11 @@ extension AppState {
         let sha = AppStorage.sha256Hex(bytes)
         try bytes.write(to: dest, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-        let version = try await driver.probeVersion(binaryURL: dest)
+        let version = try await MihomoDriver().probeVersion(binaryURL: dest)
         let record = CoreInstallation(
             id: id, engineID: engineID, version: version, binaryPath: dest.path, sha256: sha)
-        data.installations.append(record)
-        if data.selectedInstallationID == nil { data.selectedInstallationID = record.id }
+        installations.append(record)
+        if selectedInstallationID == nil { selectedInstallationID = id }
         saveData()
     }
 }

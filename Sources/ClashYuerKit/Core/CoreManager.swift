@@ -250,7 +250,7 @@ actor CoreManager {
         return compiled
     }
 
-    nonisolated private static func matchesRunningConfig(
+    nonisolated static func matchesRunningConfig(
         _ running: RunningCoreInfo,
         compiled: CompiledCoreConfig,
         installation: CoreInstallation,

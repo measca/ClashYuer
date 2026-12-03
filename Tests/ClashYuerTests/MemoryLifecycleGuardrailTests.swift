@@ -23,12 +23,24 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     private final class LifetimeCanary {}
 
     @MainActor
+    func testFailedIconCacheEvictsOldestWithinTTL() {
+        var failures: [String: ContinuousClock.Instant] = [:]
+        let start = ContinuousClock.now
+        for index in 0...64 {
+            GroupIconCache.recordFailure(for: String(index), at: start + .seconds(index), in: &failures)
+            XCTAssertLessThanOrEqual(failures.count, 64)
+        }
+        XCTAssertNil(failures["0"])
+        XCTAssertNotNil(failures["64"])
+        GroupIconCache.recordFailure(for: "64", at: start + .seconds(65), in: &failures)
+        XCTAssertEqual(failures.count, 64)
+    }
+
+    @MainActor
     private struct AnchoredCanaryHostView: View {
         @Bindable var driver: PresentationDriver
         let state: AppState
         let tracker: DismantleTracker
-        let onPayloadCreated: (LifetimeCanary) -> Void
-        let onStateMounted: (LifetimeCanary) -> Void
 
         var body: some View {
             AnchoredPopoverButton(
@@ -40,13 +52,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
                 Text(isShown ? "Open" : "Closed")
                     .frame(width: 48, height: 24)
             } content: {
-                let payload = LifetimeCanary()
-                let _ = onPayloadCreated(payload)
-                CanaryHostedView(
-                    state: state,
-                    hoverPayload: payload,
-                    tracker: tracker,
-                    onStateMounted: onStateMounted)
+                tracker.makeContent(state: state)
             }
         }
     }
@@ -55,6 +61,27 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     private final class DismantleTracker {
         var dismantledCount = 0
         weak var mountedNSView: NSView?
+        weak var hoverPayload: LifetimeCanary?
+        weak var stateCanary: LifetimeCanary?
+
+        func makeContent(state: AppState) -> CanaryHostedView {
+            let payload = LifetimeCanary()
+            hoverPayload = payload
+            return CanaryHostedView(state: state, hoverPayload: payload, tracker: self)
+        }
+
+        func assertMounted(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertNotNil(mountedNSView, file: file, line: line)
+            XCTAssertNotNil(hoverPayload, file: file, line: line)
+            XCTAssertNotNil(stateCanary, file: file, line: line)
+        }
+
+        func assertReleased(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertGreaterThanOrEqual(dismantledCount, 1, file: file, line: line)
+            XCTAssertNil(mountedNSView, file: file, line: line)
+            XCTAssertNil(hoverPayload, file: file, line: line)
+            XCTAssertNil(stateCanary, file: file, line: line)
+        }
     }
 
     private struct CanaryProbeRepresentable: NSViewRepresentable {
@@ -86,7 +113,6 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         let tracker: DismantleTracker
         @State private var stateCanary = LifetimeCanary()
         @State private var isHovered = false
-        let onStateMounted: (LifetimeCanary) -> Void
 
         var body: some View {
             VStack(spacing: 6) {
@@ -107,19 +133,16 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             .padding(12)
             .frame(width: 240)
             .onAppear {
-                onStateMounted(stateCanary)
+                tracker.stateCanary = stateCanary
             }
         }
     }
 
-    private typealias CYStorage = ClashYuerKit.AppStorage
     private final class NoopPopoverDelegate: NSObject, NSPopoverDelegate {}
 
-    private func makeTempStorage() -> CYStorage {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("clashyuer-mem-guard-\(UUID().uuidString)", isDirectory: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        return CYStorage(rootURL: dir)
+    @MainActor
+    private func withMainAutoreleasePool(_ body: @MainActor () -> Void) {
+        autoreleasepool { MainActor.assumeIsolated { body() } }
     }
 
     @MainActor
@@ -136,8 +159,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     func testReusablePopoverHostShellDeallocatesSwiftUISubgraphAndClosuresOnClose() throws {
         _ = NSApplication.shared
-        let storage = makeTempStorage()
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
 
         let anchorWindow = NSWindow(
             contentRect: NSRect(x: 100, y: 400, width: 64, height: 24),
@@ -159,85 +181,41 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         let delegate = NoopPopoverDelegate()
         let tracker = DismantleTracker()
 
-        weak var weakHoverPayload: LifetimeCanary?
-        weak var weakStateCanary: LifetimeCanary?
-
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                let hoverPayload = LifetimeCanary()
-                weakHoverPayload = hoverPayload
-                let content = CanaryHostedView(
-                    state: state,
-                    hoverPayload: hoverPayload,
-                    tracker: tracker,
-                    onStateMounted: { weakStateCanary = $0 })
+        func present(appearance: NSAppearance.Name) {
+            withMainAutoreleasePool {
                 shell.present(
-                    content: content,
+                    content: tracker.makeContent(state: state),
                     width: 240,
                     minHeight: 80,
                     maxMeasureHeight: 400,
-                    appearance: .init(named: .aqua),
+                    appearance: .init(named: appearance),
                     delegate: delegate,
                     relativeTo: anchorView.bounds,
                     of: anchorView,
                     preferredEdge: .minY)
             }
         }
+        present(appearance: .aqua)
         drainMainRunLoop()
 
         XCTAssertTrue(shell.isShown)
         XCTAssertTrue(shell.isContentMounted)
-        XCTAssertNotNil(weakHoverPayload, "Hover closure payload must be alive while mounted")
-        XCTAssertNotNil(weakStateCanary, "@State canary must be alive while mounted")
-        XCTAssertNotNil(tracker.mountedNSView, "NSViewRepresentable must mount NSView while shown")
+        tracker.assertMounted()
         let firstPopoverID = try XCTUnwrap(shell.activePopoverIdentifier)
 
         // Close popover in the exact production order: order out first, then unmount offscreen.
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                shell.performCloseIfShown()
-                shell.unmountContent()
-            }
+        withMainAutoreleasePool {
+            shell.performCloseIfShown()
+            shell.unmountContent()
         }
         drainMainRunLoop(iterations: 10)
 
         XCTAssertFalse(shell.isShown)
         XCTAssertFalse(shell.isContentMounted)
-        XCTAssertGreaterThanOrEqual(
-            tracker.dismantledCount, 1,
-            "Offscreen unmount must synchronously invoke NSViewRepresentable.dismantleNSView")
-        XCTAssertNil(
-            tracker.mountedNSView,
-            "Mounted NSView inside popover must deallocate when unmounted")
-        XCTAssertNil(
-            weakHoverPayload,
-            "HoverResponder closure captures must deallocate immediately on popover close (no offscreen AttributeGraph retention)"
-        )
-        XCTAssertNil(
-            weakStateCanary,
-            "SwiftUI @State storage must deallocate immediately on popover close")
+        tracker.assertReleased()
 
         // Reopening must reuse the exact same NSPopover instance (preventing macOS 26 NSGlassView leaks).
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                let secondPayload = LifetimeCanary()
-                let content2 = CanaryHostedView(
-                    state: state,
-                    hoverPayload: secondPayload,
-                    tracker: tracker,
-                    onStateMounted: { _ in })
-                shell.present(
-                    content: content2,
-                    width: 240,
-                    minHeight: 80,
-                    maxMeasureHeight: 400,
-                    appearance: .init(named: .darkAqua),
-                    delegate: delegate,
-                    relativeTo: anchorView.bounds,
-                    of: anchorView,
-                    preferredEdge: .minY)
-            }
-        }
+        present(appearance: .darkAqua)
         drainMainRunLoop(iterations: 4)
         XCTAssertEqual(
             shell.activePopoverIdentifier,
@@ -248,12 +226,9 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     func testAnchoredPopoverButtonReusesShellAndDeallocatesContentOnClose() throws {
         _ = NSApplication.shared
-        let storage = makeTempStorage()
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
         let driver = PresentationDriver()
         let tracker = DismantleTracker()
-        weak var weakHoverPayload: LifetimeCanary?
-        weak var weakStateCanary: LifetimeCanary?
 
         let hostWindow = NSWindow(
             contentRect: NSRect(x: 140, y: 420, width: 120, height: 48),
@@ -268,50 +243,32 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             hostWindow.close()
         }
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                let root = AnchoredCanaryHostView(
-                    driver: driver,
-                    state: state,
-                    tracker: tracker,
-                    onPayloadCreated: { weakHoverPayload = $0 },
-                    onStateMounted: { weakStateCanary = $0 })
-                let hostView = NSHostingView(rootView: AnyView(root))
-                hostWindow.contentView = hostView
-                hostView.layoutSubtreeIfNeeded()
-                hostWindow.orderFrontRegardless()
-            }
+        withMainAutoreleasePool {
+            let root = AnchoredCanaryHostView(driver: driver, state: state, tracker: tracker)
+            let hostView = NSHostingView(rootView: AnyView(root))
+            hostWindow.contentView = hostView
+            hostView.layoutSubtreeIfNeeded()
+            hostWindow.orderFrontRegardless()
         }
         drainMainRunLoop()
 
-        autoreleasepool {
-            MainActor.assumeIsolated { driver.isPresented = true }
-        }
+        withMainAutoreleasePool { driver.isPresented = true }
         drainMainRunLoop(iterations: 8)
 
         XCTAssertTrue(AuxiliaryPopoverController.shared.isShownForTesting)
         XCTAssertTrue(AuxiliaryPopoverController.shared.isContentMountedForTesting)
-        XCTAssertNotNil(weakHoverPayload)
-        XCTAssertNotNil(weakStateCanary)
-        XCTAssertNotNil(tracker.mountedNSView)
+        tracker.assertMounted()
         let firstShellID = try XCTUnwrap(
             AuxiliaryPopoverController.shared.activePopoverIdentifierForTesting)
 
-        autoreleasepool {
-            MainActor.assumeIsolated { driver.isPresented = false }
-        }
+        withMainAutoreleasePool { driver.isPresented = false }
         drainMainRunLoop(iterations: 10)
 
         XCTAssertFalse(AuxiliaryPopoverController.shared.isShownForTesting)
         XCTAssertFalse(AuxiliaryPopoverController.shared.isContentMountedForTesting)
-        XCTAssertGreaterThanOrEqual(tracker.dismantledCount, 1)
-        XCTAssertNil(tracker.mountedNSView)
-        XCTAssertNil(weakHoverPayload, "AnchoredPopoverButton content closures must deallocate on close")
-        XCTAssertNil(weakStateCanary, "AnchoredPopoverButton @State must deallocate on close")
+        tracker.assertReleased()
 
-        autoreleasepool {
-            MainActor.assumeIsolated { driver.isPresented = true }
-        }
+        withMainAutoreleasePool { driver.isPresented = true }
         drainMainRunLoop(iterations: 6)
         XCTAssertEqual(
             AuxiliaryPopoverController.shared.activePopoverIdentifierForTesting,
@@ -319,14 +276,11 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             "AuxiliaryPopoverController must reuse a single NSPopover shell (zero macOS 26 IOSurface leaks)")
 
         // Tearing down the parent window while open must automatically close & unmount the auxiliary popover.
-        autoreleasepool {
-            MainActor.assumeIsolated { SwiftUIHostLifecycle.tearDownWindowContent(of: hostWindow) }
-        }
+        withMainAutoreleasePool { SwiftUIHostLifecycle.tearDownWindowContent(of: hostWindow) }
         drainMainRunLoop(iterations: 8)
         XCTAssertFalse(AuxiliaryPopoverController.shared.isShownForTesting)
         XCTAssertFalse(AuxiliaryPopoverController.shared.isContentMountedForTesting)
-        XCTAssertNil(weakHoverPayload)
-        XCTAssertNil(weakStateCanary)
+        tracker.assertReleased()
     }
 
     // MARK: - 2. Real StatusBarController NodesPanelView Unmount & MemoryReclamation Integration
@@ -334,8 +288,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     func testRealStatusBarPopoverReleasesMountedAnchorAndTriggersMemoryReclamation() async throws {
         _ = NSApplication.shared
-        let storage = makeTempStorage()
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
         try await state.addLocalSubscription(name: "Sub", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
         state.proxySession.groups = [
             ProxyGroup(
@@ -352,10 +305,8 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         statusBar.install()
         defer { statusBar.shutdown() }
 
-        for _ in 0..<20 {
-            if let f = statusBar.statusButtonWindowFrame, f.minY > 100 { break }
-            try await Task.sleep(for: .milliseconds(40))
-        }
+        try await waitUntil(
+            (statusBar.statusButtonWindowFrame?.minY ?? 0) > 100, attempts: 20, intervalMS: 40)
 
         let reliefBefore = MemoryReclamation.shared.reliefInvocationCountForTesting
         var observedPopoverCloseHook = false
@@ -367,19 +318,13 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         defer { MemoryReclamation.shared.unregister(id: "TestProbe") }
 
         weak var weakHostedPopoverView: NSView?
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                statusBar.togglePopover()
-            }
+        withMainAutoreleasePool {
+            statusBar.togglePopover()
         }
-        for _ in 0..<20 where !statusBar.isPopoverShown {
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await waitUntil(statusBar.isPopoverShown, attempts: 20, intervalMS: 20)
         drainMainRunLoop()
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                weakHostedPopoverView = statusBar.activePopoverHostedViewForTesting
-            }
+        withMainAutoreleasePool {
+            weakHostedPopoverView = statusBar.activePopoverHostedViewForTesting
         }
         XCTAssertTrue(statusBar.isPopoverShown)
         XCTAssertNotNil(weakHostedPopoverView)
@@ -388,10 +333,8 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             "Opening StatusBarController popover must mount SubscriptionCardAnchor NSView inside NodesPanelView"
         )
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                statusBar.closePopover()
-            }
+        withMainAutoreleasePool {
+            statusBar.closePopover()
         }
         await Task.yield()
         drainMainRunLoop(iterations: 12)
@@ -425,61 +368,41 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     func testFeatureWindowsDeterministicallyTearDownHostedSwiftUIViewsOnClose() async throws {
         _ = NSApplication.shared
-        let storage = makeTempStorage()
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
 
         // Direct test of SwiftUIHostLifecycle.tearDownWindowContent even while NSWindow remains retained.
         let retainedWindow = FeatureWindow(specification: .core)
         let tracker = DismantleTracker()
-        weak var weakHoverPayload: LifetimeCanary?
-        weak var weakStateCanary: LifetimeCanary?
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                let payload = LifetimeCanary()
-                weakHoverPayload = payload
-                let view = CanaryHostedView(
-                    state: state,
-                    hoverPayload: payload,
-                    tracker: tracker,
-                    onStateMounted: { weakStateCanary = $0 })
-                let host = NSHostingView(rootView: AnyView(view))
-                retainedWindow.contentView = host
-                host.layoutSubtreeIfNeeded()
-                retainedWindow.displayIfNeeded()
-            }
+        withMainAutoreleasePool {
+            let view = tracker.makeContent(state: state)
+            let host = NSHostingView(rootView: AnyView(view))
+            retainedWindow.contentView = host
+            host.layoutSubtreeIfNeeded()
+            retainedWindow.displayIfNeeded()
         }
         drainMainRunLoop()
-        XCTAssertNotNil(weakHoverPayload)
-        XCTAssertNotNil(weakStateCanary)
-        XCTAssertNotNil(tracker.mountedNSView)
+        tracker.assertMounted()
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                SwiftUIHostLifecycle.tearDownWindowContent(of: retainedWindow)
-            }
+        withMainAutoreleasePool {
+            SwiftUIHostLifecycle.tearDownWindowContent(of: retainedWindow)
         }
         drainMainRunLoop(iterations: 10)
 
-        XCTAssertGreaterThanOrEqual(tracker.dismantledCount, 1)
-        XCTAssertNil(tracker.mountedNSView)
-        XCTAssertNil(weakHoverPayload, "tearDownWindowContent must release responder closures immediately")
-        XCTAssertNil(weakStateCanary, "tearDownWindowContent must release @State storage immediately")
+        tracker.assertReleased()
 
         // Verify all 6 FeatureWindowKinds deallocate controller + window + host view on closeAll().
         let wm = WindowManager(state: state)
         var weakControllers: [FeatureWindowKind: () -> FeatureWindowController?] = [:]
         var weakWindows: [FeatureWindowKind: () -> NSWindow?] = [:]
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                for kind in FeatureWindowKind.allCases {
-                    wm.show(kind)
-                    weak let ctrl = wm.activeController(for: kind)
-                    weak let win = ctrl?.window
-                    weakControllers[kind] = { ctrl }
-                    weakWindows[kind] = { win }
-                }
+        withMainAutoreleasePool {
+            for kind in FeatureWindowKind.allCases {
+                wm.show(kind)
+                weak let ctrl = wm.activeController(for: kind)
+                weak let win = ctrl?.window
+                weakControllers[kind] = { ctrl }
+                weakWindows[kind] = { win }
             }
         }
         drainMainRunLoop()
@@ -493,10 +416,8 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         }
         defer { MemoryReclamation.shared.unregister(id: "WindowCloseProbe") }
 
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                wm.closeAll()
-            }
+        withMainAutoreleasePool {
+            wm.closeAll()
         }
         drainMainRunLoop(iterations: 20, sliceSeconds: 0.025)
 
@@ -521,8 +442,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
             "task_vm_info phys_footprint must be readable on macOS")
         XCTAssertGreaterThan(initialFootprint, 1_000_000)
 
-        let storage = makeTempStorage()
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
         try await state.addLocalSubscription(
             name: "FootprintSub", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
         let heavyNodes = (1...80).map {
@@ -534,10 +454,8 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         statusBar.install()
         defer { statusBar.shutdown() }
 
-        for _ in 0..<20 {
-            if let f = statusBar.statusButtonWindowFrame, f.minY > 100 { break }
-            try await Task.sleep(for: .milliseconds(40))
-        }
+        try await waitUntil(
+            (statusBar.statusButtonWindowFrame?.minY ?? 0) > 100, attempts: 20, intervalMS: 40)
 
         // Warm up one cycle so one-time AppKit/SwiftUI framework caches settle before baseline measurement.
         state.proxySession.groups = [
@@ -557,26 +475,22 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
 
         // Execute 12 full open/close cycles of populated Popover + FeatureWindows.
         for cycle in 0..<12 {
-            autoreleasepool {
-                MainActor.assumeIsolated {
-                    state.proxySession.groups = [
-                        ProxyGroup(
-                            name: "🚀 Select-\(cycle)",
-                            type: "Selector",
-                            selected: heavyNodes[0].name,
-                            nodes: heavyNodes)
-                    ]
-                    statusBar.togglePopover()
-                }
+            withMainAutoreleasePool {
+                state.proxySession.groups = [
+                    ProxyGroup(
+                        name: "🚀 Select-\(cycle)",
+                        type: "Selector",
+                        selected: heavyNodes[0].name,
+                        nodes: heavyNodes)
+                ]
+                statusBar.togglePopover()
             }
             try await Task.sleep(for: .milliseconds(25))
-            autoreleasepool {
-                MainActor.assumeIsolated {
-                    statusBar.closePopover()
-                    wm.show(cycle.isMultiple(of: 2) ? .routing : .connections)
-                    drainMainRunLoop(iterations: 2)
-                    wm.closeAll()
-                }
+            withMainAutoreleasePool {
+                statusBar.closePopover()
+                wm.show(cycle.isMultiple(of: 2) ? .routing : .connections)
+                drainMainRunLoop(iterations: 2)
+                wm.closeAll()
             }
             drainMainRunLoop(iterations: 4)
         }
@@ -633,89 +547,46 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
 
     // MARK: - 5. Static Source-Code Architecture Lint (Prevents Future Regression Patterns)
 
-    func testSourceCodeEnforcesMemoryArchitectureInvariants() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
+    private var repoRoot: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let kitDir = repoRoot.appendingPathComponent("Sources/ClashYuerKit", isDirectory: true)
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: kitDir.path),
-            "Expected Sources/ClashYuerKit at \(kitDir.path)")
+    }
 
-        let agentsDoc = repoRoot.appendingPathComponent("AGENTS.md")
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: agentsDoc.path),
-            "Repository root must maintain AGENTS.md documenting architecture & memory guardrails")
-
-        let enumerator = try XCTUnwrap(
+    private func swiftFiles(in directory: URL) throws -> [URL] {
+        let files = try XCTUnwrap(
             FileManager.default.enumerator(
-                at: kitDir,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]))
+                at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]))
+        return files.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+    }
 
-        var swiftFiles: [URL] = []
-        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-            swiftFiles.append(fileURL)
-        }
-        XCTAssertFalse(swiftFiles.isEmpty)
+    private func removingLineComments(from source: String) -> String {
+        source.components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+    }
 
-        for fileURL in swiftFiles {
-            let fileName = fileURL.lastPathComponent
-            let source = try String(contentsOf: fileURL, encoding: .utf8)
-            let codeLines =
-                source
-                .components(separatedBy: .newlines)
-                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-                .joined(separator: "\n")
-
-            // Rule 1: Never use SwiftUI's `.contextMenu` modifier (leaks `ContextMenuResponder <-> AppKitMenuDelegate`).
-            // Use `.nativeContextMenu` or `AnchoredMenu` in `WindowControls.swift` instead.
-            XCTAssertFalse(
-                codeLines.range(of: #"\.contextMenu\s*(\(|\{)"#, options: .regularExpression) != nil,
-                "[\(fileName)] Forbidden SwiftUI `.contextMenu` modifier detected; use `.nativeContextMenu` or `AnchoredMenu` instead (see AGENTS.md)."
-            )
-
-            // Rule 2: Never instantiate raw `DispatchIO(` outside `MemoryReclamation.swift` (`BoundedStreamIO`).
-            if fileName != "MemoryReclamation.swift" {
-                XCTAssertFalse(
-                    codeLines.contains("DispatchIO("),
-                    "[\(fileName)] Raw `DispatchIO(` detected; use `BoundedStreamIO.makeStreamChannel` so `highWater` is explicitly bounded instead of defaulting to 1 MB (see AGENTS.md)."
-                )
-            }
-
-            // Rule 3: Never instantiate raw `NSPopover()` outside `SwiftUIHostLifecycle.swift` (`ReusablePopoverHostShell`),
-            // and never use SwiftUI's `.popover(` modifier anywhere in `ClashYuerKit`.
-            if fileName != "SwiftUIHostLifecycle.swift" {
-                XCTAssertFalse(
-                    codeLines.contains("NSPopover("),
-                    "[\(fileName)] Raw `NSPopover()` detected; use `ReusablePopoverHostShell` to prevent macOS 26 `NSGlassView` surface leaks and offscreen SwiftUI `AttributeGraph` retention (see AGENTS.md)."
-                )
-            }
-            XCTAssertFalse(
-                codeLines.range(of: #"\.popover\s*\("#, options: .regularExpression) != nil,
-                "[\(fileName)] Forbidden SwiftUI `.popover(` modifier detected; use `AnchoredPopoverButton` or `ReusablePopoverHostShell` to prevent macOS 26 `IOSurface` leaks (see AGENTS.md)."
-            )
-
-            // Rule 4: Never call `setActivationPolicy(` outside `WindowManager` (`FeatureWindowChrome.swift`),
-            // `StatusBarController.swift` (.accessory bootstrap), or `ClashYuerAppRunner.swift` (.accessory launch),
-            // so `xctest` never enters `.regular` and spams macOS 26 Dock with phantom `exec` icons.
-            let allowedPolicyFiles: Set<String> = [
-                "FeatureWindowChrome.swift", "StatusBarController.swift", "ClashYuerAppRunner.swift",
-            ]
-            if !allowedPolicyFiles.contains(fileName) {
-                XCTAssertFalse(
-                    codeLines.contains("setActivationPolicy("),
-                    "[\(fileName)] Direct `setActivationPolicy(` call detected; route activation policy through `WindowManager` so `xctest` never spawns phantom Dock icons (see AGENTS.md)."
-                )
-            }
-
-            // Rule 5: Keep `ClashYuerKit` internal by default; only `ClashYuerAppRunner.swift` may declare `public`.
-            if fileName != "ClashYuerAppRunner.swift" {
-                XCTAssertFalse(
-                    codeLines.range(of: #"\bpublic\s+"#, options: .regularExpression) != nil,
-                    "[\(fileName)] Unexpected `public` declaration in ClashYuerKit; keep internal visibility and synthesized memberwise initializers (see AGENTS.md §2.6)."
-                )
+    func testSourceCodeEnforcesMemoryArchitectureInvariants() throws {
+        let files = try swiftFiles(in: repoRoot.appendingPathComponent("Sources/ClashYuerKit"))
+        XCTAssertFalse(files.isEmpty)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: repoRoot.appendingPathComponent("AGENTS.md").path))
+        let restrictions: [(pattern: String, exceptions: Set<String>, reason: String)] = [
+            (#"\.contextMenu\s*(\(|\{)"#, [], "Use nativeContextMenu or AnchoredMenu"),
+            (#"DispatchIO\("#, ["MemoryReclamation.swift"], "Use BoundedStreamIO.makeStreamChannel"),
+            (#"NSPopover\("#, ["SwiftUIHostLifecycle.swift"], "Use ReusablePopoverHostShell"),
+            (#"\.popover\s*\("#, [], "Use AnchoredPopoverButton or AuxiliaryPopoverController"),
+            (
+                #"setActivationPolicy\("#,
+                ["FeatureWindowChrome.swift", "StatusBarController.swift", "ClashYuerAppRunner.swift"],
+                "Route policy changes through WindowManager"
+            ),
+            (#"\bpublic\s+"#, ["ClashYuerAppRunner.swift"], "Keep ClashYuerKit declarations internal"),
+        ]
+        for file in files {
+            let code = removingLineComments(from: try String(contentsOf: file, encoding: .utf8))
+            for rule in restrictions where !rule.exceptions.contains(file.lastPathComponent) {
+                XCTAssertNil(
+                    code.range(of: rule.pattern, options: .regularExpression),
+                    "\(file.lastPathComponent): \(rule.reason)")
             }
         }
     }
@@ -725,131 +596,53 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     func testCodebaseFileSizeAndTestDuplicationGuardrails() throws {
         let state = AppState(storage: makeTempStorage())
-        let storedProps = Mirror(reflecting: state).children.filter {
-            $0.label != "_$observationRegistrar"
-        }.count
+        let storedProps = Mirror(reflecting: state).children.filter { $0.label != "_$observationRegistrar" }
+            .count
         XCTAssertGreaterThanOrEqual(storedProps, 12)
-        XCTAssertLessThanOrEqual(
-            storedProps, 25,
-            "[AppState.swift] AppState has \(storedProps) instance stored properties (ceiling <= 25); extract cohesive subcontrollers instead of growing AppState (see AGENTS.md §2.6)."
-        )
+        XCTAssertLessThanOrEqual(storedProps, 25, "Extract cohesive AppState subcontrollers (AGENTS.md §2.6)")
 
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let exemptLargeFiles: Set<String> = [
-            "YAMLCodec.swift",
-            "SystemConfigurationNetworkAdapter.swift",
-        ]
-        let selfFileURL = URL(fileURLWithPath: #filePath).standardizedFileURL
-        let sharedServersURL = repoRoot.appendingPathComponent(
-            "Tests/ClashYuerTests/Support/TestServers.swift"
-        ).standardizedFileURL
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: sharedServersURL.path),
-            "Expected shared test server harness at \(sharedServersURL.path)")
-
-        var sourcesSwiftFileCount = 0
-        var sourcesPlusExtensionFileCount = 0
-        var sourcesTotalLines = 0
-        var testsTotalLines = 0
-        var appStateFiles: [(relPath: String, lines: Int)] = []
-
-        for rootName in ["Sources", "Tests"] {
-            let dir = repoRoot.appendingPathComponent(rootName, isDirectory: true)
-            let enumerator = try XCTUnwrap(
-                FileManager.default.enumerator(
-                    at: dir,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]))
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-                let stdURL = fileURL.standardizedFileURL
-                let fileName = stdURL.lastPathComponent
-                let relPath = stdURL.path.replacingOccurrences(
-                    of: repoRoot.standardizedFileURL.path + "/", with: "")
-                let source = try String(contentsOf: stdURL, encoding: .utf8)
-                let codeWithoutLineComments =
-                    source
-                    .components(separatedBy: .newlines)
-                    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-                    .joined(separator: "\n")
-                let newlineCount = source.utf8.reduce(into: 0) { count, byte in
-                    if byte == UInt8(ascii: "\n") { count += 1 }
+        let sources = try swiftFiles(in: repoRoot.appendingPathComponent("Sources"))
+        let tests = try swiftFiles(in: repoRoot.appendingPathComponent("Tests"))
+        let sharedServers = repoRoot.appendingPathComponent("Tests/ClashYuerTests/Support/TestServers.swift")
+            .standardizedFileURL
+        let thisTest = URL(fileURLWithPath: #filePath).standardizedFileURL
+        XCTAssertTrue(tests.contains { $0.standardizedFileURL == sharedServers })
+        let appStateFiles = sources.filter { $0.lastPathComponent.hasPrefix("AppState") }
+        let exemptLargeFiles = ["YAMLCodec.swift", "SystemConfigurationNetworkAdapter.swift"]
+        var lineCounts: [URL: Int] = [:]
+        for file in sources + tests {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let newlines = source.utf8.count { $0 == UInt8(ascii: "\n") }
+            let lines = newlines + (source.isEmpty || source.utf8.last == UInt8(ascii: "\n") ? 0 : 1)
+            lineCounts[file] = lines
+            if !exemptLargeFiles.contains(file.lastPathComponent) {
+                XCTAssertLessThanOrEqual(lines, 1_000, file.path)
+            }
+            if sources.contains(file) {
+                let code = removingLineComments(from: source)
+                if !appStateFiles.contains(file) {
+                    XCTAssertNil(
+                        code.range(of: #"\bextension\s+AppState\b"#, options: .regularExpression), file.path)
                 }
-                let lineCount =
-                    source.isEmpty ? 0 : (newlineCount + (source.hasSuffix("\n") ? 0 : 1))
-
-                if !exemptLargeFiles.contains(fileName) {
-                    XCTAssertLessThanOrEqual(
-                        lineCount,
-                        1_000,
-                        "[\(relPath)] File has \(lineCount) lines, exceeding the 1,000-line anti-bloat ceiling (see AGENTS.md §2.6)."
-                    )
+                if file.pathComponents.contains("ClashYuerKit") {
+                    XCTAssertFalse(code.contains("nonisolated(unsafe)"), file.path)
                 }
-
-                if rootName == "Sources" {
-                    sourcesSwiftFileCount += 1
-                    sourcesTotalLines += lineCount
-                    if fileName.contains("+") {
-                        sourcesPlusExtensionFileCount += 1
-                    }
-                    if fileName.hasPrefix("AppState") {
-                        appStateFiles.append((relPath, lineCount))
-                    } else {
-                        XCTAssertFalse(
-                            codeWithoutLineComments.range(
-                                of: #"\bextension\s+AppState\b"#, options: .regularExpression) != nil,
-                            "[\(relPath)] Forbidden `extension AppState` outside AppState*.swift; extract a cohesive domain type instead (see AGENTS.md §2.6)."
-                        )
-                    }
-                    if relPath.hasPrefix("Sources/ClashYuerKit/") {
-                        XCTAssertFalse(
-                            codeWithoutLineComments.contains("nonisolated(unsafe)"),
-                            "[\(relPath)] Forbidden `nonisolated(unsafe)` in ClashYuerKit; use `Synchronization.Mutex` or actor isolation instead (see AGENTS.md §2.6)."
-                        )
-                    }
-                } else {
-                    testsTotalLines += lineCount
-                }
-
-                if rootName == "Tests" && stdURL != sharedServersURL && stdURL != selfFileURL {
+            } else if file.standardizedFileURL != sharedServers && file.standardizedFileURL != thisTest {
+                for pattern in ["BaseHTTPRequestHandler", "NWListener("] {
                     XCTAssertFalse(
-                        source.contains("BaseHTTPRequestHandler"),
-                        "[\(relPath)] Duplicate Python HTTP mock server detected; reuse `Tests/ClashYuerTests/Support/TestServers.swift` (see AGENTS.md §2.6)."
-                    )
-                    XCTAssertFalse(
-                        source.contains("NWListener("),
-                        "[\(relPath)] Duplicate `NWListener` mock server detected; reuse `Tests/ClashYuerTests/Support/TestServers.swift` (see AGENTS.md §2.6)."
-                    )
+                        source.contains(pattern),
+                        "\(file.lastPathComponent): Move shared servers to TestServers.swift")
                 }
             }
         }
 
-        let appStateTotalLines = appStateFiles.reduce(0) { $0 + $1.lines }
+        func totalLines(_ files: [URL]) -> Int { files.reduce(0) { $0 + lineCounts[$1, default: 0] } }
+        XCTAssertLessThanOrEqual(appStateFiles.count, 3, "AppState*.swift files")
+        XCTAssertLessThanOrEqual(totalLines(appStateFiles), 2_300, "AppState*.swift lines")
         XCTAssertLessThanOrEqual(
-            appStateFiles.count, 3,
-            "AppState*.swift spanned \(appStateFiles.count) files (ceiling <= 3): \(appStateFiles.map(\.relPath))"
-        )
-        XCTAssertLessThanOrEqual(
-            appStateTotalLines, 2_300,
-            "AppState*.swift totaled \(appStateTotalLines) lines (ceiling <= 2,300); extract independent domain types rather than bloating AppState (see AGENTS.md §2.6)."
-        )
-        XCTAssertLessThanOrEqual(
-            sourcesPlusExtensionFileCount, 3,
-            "Sources/ has \(sourcesPlusExtensionFileCount) `*+*.swift` extension files (ceiling <= 3); never dodge per-file ceilings by spawning `+Extension.swift` files (see AGENTS.md §2.6)."
-        )
-        XCTAssertLessThanOrEqual(
-            sourcesSwiftFileCount, 75,
-            "Sources/ has \(sourcesSwiftFileCount) Swift files (ceiling <= 75); consolidate cohesive types rather than proliferating files (see AGENTS.md §2.6)."
-        )
-        XCTAssertLessThanOrEqual(
-            sourcesTotalLines, 38_800,
-            "Sources/ totaled \(sourcesTotalLines) Swift lines (budget <= 38,800); remove dead/duplicate code before adding volume (see AGENTS.md §2.6)."
-        )
-        XCTAssertLessThanOrEqual(
-            testsTotalLines, 5_800,
-            "Tests/ totaled \(testsTotalLines) Swift lines (budget <= 5,800); keep high-SNR tests and shared fixtures (see AGENTS.md §2.6)."
-        )
+            sources.filter { $0.lastPathComponent.contains("+") }.count, 3, "Sources/*+*.swift files")
+        XCTAssertLessThanOrEqual(sources.count, 75, "Sources Swift files")
+        XCTAssertLessThanOrEqual(totalLines(sources), 38_800, "Sources Swift lines")
+        XCTAssertLessThanOrEqual(totalLines(tests), 5_800, "Tests Swift lines")
     }
 }

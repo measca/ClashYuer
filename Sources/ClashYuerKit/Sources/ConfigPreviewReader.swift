@@ -4,10 +4,15 @@ import Foundation
 import Synchronization
 
 struct SubscriptionPreviewContext: Equatable, Sendable {
+    struct BindingEdits: Equatable, Sendable {
+        let original: [UUID]
+        let edited: [UUID]
+    }
+
     var replacementYAML: String? = nil
     var replacementData: Data? = nil
     var ageIdentityKey: String? = nil
-    var enabledOverrideIDs: [UUID]? = nil
+    var bindingEdits: BindingEdits? = nil
     var inlineOverrideYAML: String? = nil
     var overrideLibrary: [UUID: String]? = nil
     var globalOverrideIDs: [UUID]? = nil
@@ -184,8 +189,12 @@ enum ConfigPreviewReader {
         let en = state.language == .english
         let fileURL = state.storage.subscriptionFileURL(id: id)
         var effectiveSub = state.subscriptions.first { $0.id == id }
-        if var sub = effectiveSub {
-            if let enabledIDs = context?.enabledOverrideIDs { sub.enabledOverrideIDs = enabledIDs }
+        if let live = effectiveSub {
+            var sub = live
+            if let edits = context?.bindingEdits {
+                sub.enabledOverrideIDs = edits.edited
+                sub = sub.rebasingBindings(from: edits.original, onto: live, in: state.overrides)
+            }
             if let inlineYAML = context?.inlineOverrideYAML { sub.inlineOverrideYAML = inlineYAML }
             if let ageKey = context?.ageIdentityKey {
                 sub.ageIdentityKey = AppState.normalizedNonEmpty(ageKey)

@@ -8,12 +8,6 @@ import XCTest
 @testable import ClashYuerKit
 
 final class ClashYuerCoreTests: XCTestCase {
-    private func makeTempStorage() -> AppStorage {
-        TestNet.makeTempStorage(for: self, prefix: "clashyuer-core")
-    }
-
-    // MARK: - 1. AppStorage Permissions, Corrupt Recovery, Lossy Decode & Inline Cleanup
-
     func testStorageSavePermissionsCorruptRecoveryAndInlineCleanup() throws {
         let storage = makeTempStorage()
         var state = storage.loadStateWithNotice().data
@@ -31,25 +25,15 @@ final class ClashYuerCoreTests: XCTestCase {
         stateV2.settings.proxy.allowLAN = true
         try storage.saveState(stateV2)
 
-        let statePerms =
-            (try FileManager.default.attributesOfItem(atPath: storage.stateFileURL.path)[.posixPermissions]
-            as? NSNumber)?.intValue ?? 0
-        XCTAssertEqual(statePerms & 0o777, 0o600)
-
         try storage.writeSubscriptionBody("mode: rule\n", id: sub.id)
-        let subPerms =
-            (try FileManager.default.attributesOfItem(
-                atPath: storage.subscriptionFileURL(id: sub.id).path)[.posixPermissions] as? NSNumber)?
-            .intValue ?? 0
-        XCTAssertEqual(subPerms & 0o777, 0o600)
-
         let oid = UUID()
         try storage.writeOverrideBody("mode: rule\n", id: oid)
-        let ovPerms =
-            (try FileManager.default.attributesOfItem(
-                atPath: storage.overrideFileURL(id: oid).path)[.posixPermissions] as? NSNumber)?
-            .intValue ?? 0
-        XCTAssertEqual(ovPerms & 0o777, 0o600)
+        for url in [
+            storage.stateFileURL, storage.subscriptionFileURL(id: sub.id), storage.overrideFileURL(id: oid),
+        ] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            XCTAssertEqual(try XCTUnwrap(attributes[.posixPermissions] as? NSNumber).intValue & 0o777, 0o600)
+        }
 
         // Corrupt primary state.json -> preserves state.corrupt-*.json, recovers from .bak, and keeps .bak intact
         try Data("{corrupt-json-snapshot".utf8).write(to: storage.stateFileURL)
@@ -57,8 +41,7 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertNotNil(recovered.recoveryNotice)
         XCTAssertEqual(recovered.data.settings.proxy.listeners.mixed.number, 7899)
         try storage.saveState(recovered.data)
-        let bakText = try String(
-            contentsOf: storage.rootURL.appendingPathComponent("state.json.bak"), encoding: .utf8)
+        let bakText = try String(contentsOf: storage.backupFileURL, encoding: .utf8)
         XCTAssertFalse(bakText.contains("corrupt-json-snapshot"))
 
         // Async debounced save does not resurrect deleted subscription inline override file
@@ -77,18 +60,241 @@ final class ClashYuerCoreTests: XCTestCase {
             seeded.subscriptions = [Subscription(name: "ProtectedSub", kind: .local)]
             try protectedStorage.saveState(seeded)
             try protectedStorage.saveState(seeded)
-            let bakURL = protectedStorage.rootURL.appendingPathComponent("state.json.bak")
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o000], ofItemAtPath: protectedStorage.stateFileURL.path)
-            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: bakURL.path)
+            let files = [protectedStorage.stateFileURL, protectedStorage.backupFileURL]
+            for url in files { XCTAssertEqual(chmod(url.path, 0o000), 0) }
             _ = protectedStorage.loadStateWithNotice()
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: protectedStorage.stateFileURL.path)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bakURL.path)
-            try protectedStorage.saveState(PersistedData())
+            for url in files { XCTAssertEqual(chmod(url.path, 0o600), 0) }
+            XCTAssertThrowsError(try protectedStorage.saveState(PersistedData()))
             let reloaded = AppStorage(rootURL: protectedStorage.rootURL).loadStateWithNotice().data
             XCTAssertEqual(reloaded.subscriptions.map(\.name), ["ProtectedSub"])
         }
+    }
+
+    @MainActor
+    func testRejectedSubscriptionWritesRestoreMetadataBodyAndRunningCore() async throws {
+        try XCTSkipIf(geteuid() == 0, "POSIX directory permissions require an unprivileged process")
+        let storage = makeTempStorage()
+        let state = AppState(storage: storage)
+        defer { Task { @MainActor in await state.shutdown() } }
+        try await state.installMockCoreOnFreePorts()
+        let originalYAML = "rules: ['MATCH,DIRECT']"
+        try await state.addLocalSubscription(name: "Original", yaml: originalYAML)
+        var original = try XCTUnwrap(state.selectedSubscription)
+        original.inlineOverrideYAML = "ipv6: true"
+        try await state.updateSubscription(original)
+        let pid = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        var candidate = original
+        candidate.name = "Candidate"
+        candidate.inlineOverrideYAML = ""
+        for directory in [storage.rootURL, storage.overridesDir] {
+            XCTAssertEqual(chmod(directory.path, 0o500), 0)
+            let concurrentSave = expectation(description: "Debounced candidate snapshot was queued")
+            withObservationTracking {
+                _ = state.subscriptions
+            } onChange: {
+                Task { @MainActor in
+                    XCTAssertEqual(state.selectedSubscription?.name, "Candidate")
+                    state.saveData()
+                    concurrentSave.fulfill()
+                }
+            }
+            do {
+                try await state.updateSubscription(candidate, localYAML: "rules: ['MATCH,REJECT']")
+                XCTFail("The save must report the unwritable directory")
+            } catch { XCTAssertTrue(error is AppError) }
+            await fulfillment(of: [concurrentSave], timeout: 2)
+            XCTAssertEqual(chmod(directory.path, 0o700), 0)
+            XCTAssertEqual(state.coreState.runningInfo?.pid, pid)
+            XCTAssertEqual(state.selectedSubscription?.name, original.name)
+            XCTAssertEqual(try storage.readSubscriptionBody(id: original.id), originalYAML)
+            storage.flushPendingSavesSync()
+            let reopened = AppStorage(rootURL: storage.rootURL)
+            let loaded = try XCTUnwrap(reopened.loadStateWithNotice().data.subscriptions.first)
+            XCTAssertEqual(loaded.name, original.name)
+            XCTAssertEqual(loaded.inlineOverrideYAML, original.inlineOverrideYAML)
+        }
+    }
+
+    func testUnreadableInlineOverrideSurvivesSaveAndBackupSurvivesFailedRestore() async throws {
+        let storage = makeTempStorage()
+        var state = storage.loadStateWithNotice().data
+        let sub = Subscription(name: "Protected", kind: .local, inlineOverrideYAML: "mode: direct")
+        state.subscriptions = [sub]
+        try storage.saveState(state)
+        let inline = storage.inlineOverrideFileURL(subscriptionID: sub.id)
+        let unreadable = Data([0xFF])
+        try unreadable.write(to: inline)
+        let loaded = storage.loadStateWithNotice()
+        XCTAssertNotNil(loaded.recoveryNotice)
+        XCTAssertThrowsError(try storage.requireReadableInlineOverride(for: sub.id))
+        try storage.saveState(loaded.data)
+        XCTAssertEqual(try Data(contentsOf: inline), unreadable)
+
+        let absent = try await storage.writeSubscriptionWithBackupAsync(yaml: "candidate", id: sub.id)
+        try await storage.restoreSubscriptionBackupAsync(absent, id: sub.id)
+        XCTAssertThrowsError(try storage.readSubscriptionBody(id: sub.id))
+        try storage.writeSubscriptionBody("original", id: sub.id)
+        let backup = try await storage.writeSubscriptionWithBackupAsync(yaml: "candidate", id: sub.id)
+        let target = storage.subscriptionFileURL(id: sub.id)
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        do {
+            try await storage.restoreSubscriptionBackupAsync(backup, id: sub.id)
+            XCTFail("A directory cannot be replaced by the backup file")
+        } catch {
+            guard case .file(let saved) = backup else { return XCTFail("Missing recovery copy") }
+            XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "original")
+        }
+        do {
+            _ = try await storage.writeSubscriptionWithBackupAsync(yaml: "new", id: sub.id)
+            XCTFail("A non-regular source cannot be safely backed up")
+        } catch { XCTAssertTrue(error is AppError) }
+    }
+
+    @MainActor
+    func testMissingOverrideCanBeDeletedOrRepairedAndRolledBack() async throws {
+        let storage = makeTempStorage()
+        let state = AppState(storage: storage)
+        let item = OverrideItem(name: "Missing")
+        state.applyNormalizedOverrides([item], explicitGlobalIDs: [])
+        let draft = OverridesDraftModel()
+        draft.loadIfNeeded(from: state)
+        draft.deleteFromLibrary(item.id)
+        let deletion = try await draft.stage(into: state)
+        XCTAssertTrue(state.overrides.isEmpty)
+        try await deletion.rollback()
+        let file = storage.overrideFileURL(id: item.id)
+        XCTAssertEqual(state.overrides.map(\.id), [item.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        draft.reset(from: state)
+        draft.upsertOverride(id: item.id, name: item.name, yaml: "mode: direct")
+        for original in [nil, ""] as [String?] {
+            if let original { try storage.writeOverrideBody(original, id: item.id) }
+            let repair = try await draft.stage(into: state)
+            XCTAssertEqual(try storage.readRequiredOverrideBody(id: item.id), "mode: direct")
+            try await repair.rollback()
+            XCTAssertEqual(try? storage.readRequiredOverrideBody(id: item.id), original)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), original != nil)
+        }
+        let corrupt = Data([0xff])
+        try corrupt.write(to: file)
+        do {
+            _ = try await draft.stage(into: state)
+            XCTFail("A body that cannot be backed up must be preserved")
+        } catch AppError.storage {
+            XCTAssertEqual(try Data(contentsOf: file), corrupt)
+        }
+    }
+
+    @MainActor
+    func testDiscardAndShutdownRestoreStagedOverrideBeforeSavingState() async throws {
+        enum End { case failure, discard, shutdown }
+        for end in [End.failure, .discard, .shutdown] {
+            let storage = makeTempStorage()
+            let state = AppState(storage: storage)
+            if end != .shutdown { try await state.installMockCoreOnFreePorts() }
+            let library = ["restored", "anchor", "unbound", "added"].map { OverrideItem(name: $0) }
+            let ids = library.map(\.id)
+            state.applyNormalizedOverrides(library, explicitGlobalIDs: [ids[0]])
+            for item in library {
+                try storage.writeOverrideBody("hosts: {\(item.name).test: 127.0.0.1}", id: item.id)
+            }
+            let originalRefs = end == .discard ? [ids[0], ids[2]] : [ids[1], ids[0], ids[2]]
+            try await state.addLocalSubscription(
+                name: "Local", yaml: MockMihomoBinary.subscription(nodes: ["Node"]),
+                enabledOverrideIDs: originalRefs)
+            let oldSettings = state.settings
+            state.coreOps.lastSyncedSettings = oldSettings
+            let staged = expectation(description: "Override deletion staged")
+            let finished = expectation(description: "Settings save returned")
+            var resume: CheckedContinuation<Void, Never>?
+            state.coreOps.startSettingsWindowSave {
+                defer { finished.fulfill() }
+                do {
+                    let remaining = library.dropFirst().map { OverrideDraftItem(id: $0.id, name: $0.name) }
+                    let change = try await OverridesDraftModel.stageCommit(
+                        into: state, library: remaining, editedYAMLByID: [:], globalIDs: [])
+                    await withCheckedContinuation {
+                        resume = $0
+                        staged.fulfill()
+                    }
+                    let error = await state.saveSettingsAndSyncCore(
+                        applying: { settings in
+                            if end == .failure {
+                                settings.controller.port = 0
+                            } else {
+                                settings.proxy.allowLAN.toggle()
+                            }
+                        }, fromSettingsWindow: true
+                    ) {
+                        do {
+                            try await change.rollback()
+                            return (nil, nil)
+                        } catch { return (error.localizedDescription, nil) }
+                    }
+                    XCTAssertNotNil(error)
+                } catch {
+                    XCTFail(error.localizedDescription)
+                    staged.fulfill()
+                }
+            }
+            await fulfillment(of: [staged], timeout: 5)
+            var edit = try XCTUnwrap(state.selectedSubscription)
+            edit.enabledOverrideIDs = end == .discard ? [ids[3]] : [ids[3], ids[1]]
+            try await state.updateSubscription(edit)
+            let saved = AppStorage(rootURL: storage.rootURL).loadStateWithNotice().data
+            XCTAssertEqual(saved.subscriptions.first?.enabledOverrideIDs, edit.enabledOverrideIDs)
+            var close: Task<Void, Never>?
+            if end != .failure {
+                close = Task {
+                    if end == .shutdown {
+                        await state.shutdown()
+                    } else {
+                        await state.coreOps.discardSettingsWindowSaveAndWait()
+                    }
+                }
+                for _ in 0..<200 where !state.coreOps.discardSettingsWindowSaveRequested {
+                    await Task.yield()
+                }
+                XCTAssertTrue(state.coreOps.discardSettingsWindowSaveRequested)
+            }
+            resume?.resume()
+            await fulfillment(of: [finished], timeout: 10)
+            await close?.value
+            if end != .shutdown {
+                let runtime = try String(contentsOf: storage.runtimeConfigURL, encoding: .utf8)
+                XCTAssertNotNil(state.coreState.runningInfo)
+                XCTAssertTrue(runtime.contains("restored.test") && runtime.contains("added.test"))
+                XCTAssertFalse(runtime.contains("unbound.test"))
+                await state.shutdown()
+            }
+            let reopened = AppState(storage: AppStorage(rootURL: storage.rootURL))
+            let expectedRefs = end == .discard ? [ids[0], ids[3]] : [ids[3], ids[1], ids[0]]
+            XCTAssertEqual(reopened.selectedSubscription?.enabledOverrideIDs, expectedRefs)
+            XCTAssertEqual(reopened.resolvedGlobalOverrideIDs, [ids[0]])
+            XCTAssertEqual(reopened.overrides.map(\.name), library.map(\.name))
+            XCTAssertTrue(try reopened.storage.readRequiredOverrideBody(id: ids[0]).contains("restored.test"))
+            XCTAssertEqual(reopened.settings, oldSettings)
+        }
+    }
+
+    @MainActor
+    func testSubscriptionEditorRebasesOriginalBindingListWhenSaving() async throws {
+        let state = AppState(storage: makeTempStorage())
+        let library = ["Restored", "Unbound", "Deleted", "Added"].map { OverrideItem(name: $0) }
+        let ids = library.map(\.id)
+        state.applyNormalizedOverrides(library, explicitGlobalIDs: [])
+        try await state.addLocalSubscription(
+            name: "Local", yaml: "rules: []", enabledOverrideIDs: [ids[1], ids[2]])
+        var form = try XCTUnwrap(state.selectedSubscription)
+        let originalBindings = form.enabledOverrideIDs
+        form.enabledOverrideIDs = [ids[2], ids[3]]
+        state.applyNormalizedOverrides(library.filter { $0.id != ids[2] }, explicitGlobalIDs: [])
+        state.subscriptions[0].enabledOverrideIDs = [ids[0], ids[1]]
+        try await state.updateSubscription(form, originalBindingIDs: originalBindings)
+        let disk = AppStorage(rootURL: state.storage.rootURL).loadStateWithNotice().data
+        XCTAssertEqual(disk.subscriptions.first?.enabledOverrideIDs, [ids[0], ids[3]])
     }
 
     func testLegacyJSONUpgradeAndLossyDecode() throws {
@@ -135,46 +341,36 @@ final class ClashYuerCoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 2. AppSettings Validation, Zero-Listener Safeguards & Terminal Commands
-
     @MainActor
     func testSettingsValidationZeroListenerSafeguardsAndTerminalCommands() async throws {
         XCTAssertNoThrow(try AppSettings().validate())
         XCTAssertEqual(ControllerSettings().allowedOrigins, [])
 
-        var portCollision = AppSettings()
-        portCollision.proxy.listeners.mixed = ListenerPort(number: 9090, enabled: true)
-        portCollision.controller.port = 9090
-        XCTAssertThrowsError(try portCollision.validate())
-
-        var missingSecret = AppSettings()
-        missingSecret.controller.allowLAN = true
-        missingSecret.controller.secret = ""
-        XCTAssertThrowsError(try missingSecret.validate())
-
-        var badIPv6MTU = AppSettings()
-        badIPv6MTU.proxy.ipv6 = true
-        badIPv6MTU.tun.mtu = 1000
-        XCTAssertThrowsError(try badIPv6MTU.validate())
-
-        var badDevice = AppSettings()
-        badDevice.tun.device = "utun32768"
-        XCTAssertThrowsError(try badDevice.validate())
-
-        var badExclude = AppSettings()
-        badExclude.tun.routeExclude = ["not-a-cidr"]
-        XCTAssertThrowsError(try badExclude.validate())
-
+        let invalidSettings: [(inout AppSettings) -> Void] = [
+            { $0.proxy.listeners.mixed = ListenerPort(number: $0.controller.port, enabled: true) },
+            {
+                $0.controller.allowLAN = true
+                $0.controller.secret = ""
+            },
+            {
+                $0.proxy.ipv6 = true
+                $0.tun.mtu = 1000
+            },
+            { $0.tun.device = "utun32768" }, { $0.tun.routeExclude = ["not-a-cidr"] },
+            { $0.general.latencyConcurrency = 0 },
+            {
+                $0.general.latencyConcurrency = 24
+                $0.general.latencyTestURL = "ftp://bad.example"
+            },
+        ]
+        for apply in invalidSettings {
+            var settings = AppSettings()
+            apply(&settings)
+            XCTAssertThrowsError(try settings.validate())
+        }
         var badBypass = AppSettings()
         badBypass.systemProxy.bypass = (0..<257).map { "host-\($0).local" }
         XCTAssertEqual(badBypass.collectValidationEntries().first?.fieldKey, "systemProxyBypass")
-
-        var badLatency = AppSettings()
-        badLatency.general.latencyConcurrency = 0
-        XCTAssertThrowsError(try badLatency.validate())
-        badLatency.general.latencyConcurrency = 24
-        badLatency.general.latencyTestURL = "ftp://bad.example"
-        XCTAssertThrowsError(try badLatency.validate())
 
         // Zero-listener safeguards
         let none = ListenerSettings(
@@ -208,8 +404,6 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertTrue(AppSettings.isLANIPv4("192.168.1.100"))
         XCTAssertFalse(AppSettings.isLANIPv4("198.18.0.1"))
     }
-
-    // MARK: - 3. SourceFetcher Headers, User-Agent, Proxy Dictionary & SSRF Guards
 
     func testSourceFetcherHeadersUserAgentAndSSRFGuards() {
         let usage = SourceFetcher.parseUsageHeader(
@@ -256,8 +450,6 @@ final class ClashYuerCoreTests: XCTestCase {
         }
         XCTAssertFalse(SourceFetcher.isNonPublicHost("example.com"))
     }
-
-    // MARK: - 4. SubscriptionDisplay, L10n, SemVer & Core Helpers
 
     @MainActor
     func testDisplayFormattingLocalizationSemVerAndCoreHelpers() async throws {
@@ -331,8 +523,6 @@ final class ClashYuerCoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 5. TelemetryStore, Observation Isolation, Preview, Icons & Toast/Editor Helpers
-
     @MainActor
     func testTelemetryObservationIsolationLivePreviewIconsAndUIHelpers() async throws {
         let storage = makeTempStorage()
@@ -341,46 +531,28 @@ final class ClashYuerCoreTests: XCTestCase {
 
         // 1. Fine-grained @Observable isolation & idle telemetry deduplication
         final class Flag: @unchecked Sendable { var fired = false }
-        let langFlag = Flag()
-        _ = withObservationTracking {
-            state.language
-        } onChange: {
-            langFlag.fired = true
+        func observe<T>(_ value: () -> T) -> Flag {
+            let flag = Flag()
+            _ = withObservationTracking(value, onChange: { flag.fired = true })
+            return flag
         }
+        let langFlag = observe { state.language }
         state.subscriptions.append(Subscription(name: "Sub-1", kind: .local))
         XCTAssertFalse(langFlag.fired)
 
-        let coreStateFlag = Flag()
-        _ = withObservationTracking {
-            state.coreState
-        } onChange: {
-            coreStateFlag.fired = true
-        }
+        let coreStateFlag = observe { state.coreState }
         state.proxySession.groups = [ProxyGroup(name: "Proxy", type: "Selector", nodes: [])]
         state.coreUpgrader.latestRelease = CoreReleaseInfo(
             engineID: "mihomo", version: "v1.20.0", repository: "MetaCubeX/mihomo", assets: [])
-        XCTAssertFalse(
-            coreStateFlag.fired,
-            "ProxySessionStore and CoreUpgradeController mutations must stay isolated from AppState observers"
-        )
+        XCTAssertFalse(coreStateFlag.fired)
 
         for _ in 0..<40 { state.telemetry.ingestTrafficSample(.zero) }
-        let idleTraffic = Flag()
-        _ = withObservationTracking {
-            state.telemetry.traffic
-        } onChange: {
-            idleTraffic.fired = true
-        }
+        let idleTraffic = observe { state.telemetry.traffic }
         state.telemetry.ingestTrafficSample(.zero)
         XCTAssertFalse(idleTraffic.fired)
 
         state.telemetry.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024, limitBytes: nil))
-        let idleMem = Flag()
-        _ = withObservationTracking {
-            state.telemetry.memory
-        } onChange: {
-            idleMem.fired = true
-        }
+        let idleMem = observe { state.telemetry.memory }
         state.telemetry.ingestMemorySample(MemorySample(inUseBytes: 20 * 1024 * 1024 + 4096, limitBytes: nil))
         XCTAssertFalse(idleMem.fired)
 
@@ -409,11 +581,9 @@ final class ClashYuerCoreTests: XCTestCase {
         // 3. Bounded provider read & live unsaved draft ConfigPreviewReader
         let binURL = storage.runtimeDir.appendingPathComponent("sample.bin")
         try Data([0x89, 0x50, 0x4E, 0x47, 0x00]).write(to: binURL)
-        XCTAssertEqual(
-            ConfigPreviewReader.loadBoundedProviderContent(
-                url: binURL, format: nil, maxBytes: 1024, english: true)?
-                .isMonospaced,
-            false)
+        let binaryPreview = ConfigPreviewReader.loadBoundedProviderContent(
+            url: binURL, format: nil, maxBytes: 1024, english: true)
+        XCTAssertEqual(binaryPreview?.isMonospaced, false)
 
         state.subscriptions.removeAll()
         try await state.addLocalSubscription(
@@ -496,14 +666,21 @@ final class ClashYuerCoreTests: XCTestCase {
             autoUpdateEnabled: true, autoUpdateIntervalMinutes: 1,
             updatedAt: baseNow.addingTimeInterval(-600))
         XCTAssertNil(sched.nextDueDate(for: Subscription(name: "Manual", kind: .local)))
-        sched.recordFailure(id: dueSub.id, now: baseNow)
-        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(5 * 60))
-        sched.recordFailure(id: dueSub.id, now: baseNow)
-        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(15 * 60))
-        sched.recordFailure(id: dueSub.id, now: baseNow)
-        XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(60 * 60))
+        for minutes: TimeInterval in [5, 15, 60] {
+            sched.recordFailure(id: dueSub.id, now: baseNow)
+            XCTAssertEqual(sched.nextDueDate(for: dueSub), baseNow.addingTimeInterval(minutes * 60))
+        }
         sched.recordSuccess(id: dueSub.id)
         XCTAssertEqual(sched.nextDueDate(for: dueSub), dueSub.updatedAt.addingTimeInterval(60))
+        let replacementRan = expectation(description: "Replacement auto-refresh started")
+        sched.start(subscriptionsProvider: { [dueSub] }, isShuttingDown: { false }) { _ in
+            sched.start(subscriptionsProvider: { [dueSub] }, isShuttingDown: { false }) { _ in
+                replacementRan.fulfill()
+            }
+        }
+        await fulfillment(of: [replacementRan], timeout: 2)
+        XCTAssertTrue(sched.isScheduledForTesting)
+        sched.stop()
 
         // 8. ConfigPreviewReader rejects path-traversal provider paths & handles missing subscription IDs
         try "rule-providers:\n  escape:\n    path: ../../etc/passwd\n".write(
@@ -519,19 +696,10 @@ final class ClashYuerCoreTests: XCTestCase {
                 || missingSubPreview.compiledText.contains("未找到"))
     }
 
-    // MARK: - 10. Standalone Native NSAlert & Zero Toast Flash on TUN Conflict
-
     @MainActor
     func testStandaloneNativeNSAlertLifecycleAndZeroToastFlashOnTunFailure() async throws {
-        let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let mockBin = storage.rootURL.appendingPathComponent("mock-mihomo-tun-conflict")
-        try MockMihomoBinary.write(to: mockBin, options: .init(failTunValidateWithConflict: true))
-
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
         state.settings.general.language = .simplifiedChinese
-        state.settings.controller.port = try TestNet.freeLoopbackPort()
-        state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
         state.helperState.testingReadyOverride = true
 
         let promptCtrl = HelperPromptController(state: state)
@@ -541,7 +709,7 @@ final class ClashYuerCoreTests: XCTestCase {
             Task { @MainActor in await state.shutdown() }
         }
 
-        try await state.installTestCoreBinary(url: mockBin)
+        try await state.installMockCoreOnFreePorts(options: .init(failTunValidateWithConflict: true))
         try await state.addLocalSubscription(name: "TunSub", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
@@ -553,36 +721,19 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(state.settings.tunEnabled)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        for _ in 0..<20 where promptCtrl.panelWindow == nil {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await waitUntil(promptCtrl.panelWindow != nil, attempts: 20, intervalMS: 15)
         let alert = try XCTUnwrap(promptCtrl.presentedAlertForTesting)
         alert.buttons.first?.performClick(nil)
         XCTAssertNil(promptCtrl.panelWindow)
     }
 
-    // MARK: - 11. Subscription Refresh Zero-Flicker Invariants
-
     @MainActor
     func testSubscriptionRefreshZeroFlickerInvariants() async throws {
         let storage = makeTempStorage()
-        try storage.ensureDirectories()
         let validateLogURL = storage.rootURL.appendingPathComponent("validate-count.log")
-        let mockBin = storage.rootURL.appendingPathComponent("mock-mihomo-flicker")
-        try MockMihomoBinary.write(to: mockBin, options: .init(validateLogURL: validateLogURL))
-
         let server = try await TestLoopbackHTTPServer.start()
         defer { server.stop() }
-        let yamlV1 = """
-            mode: rule
-            proxies:
-              - { name: HK-01, type: http, server: 127.0.0.1, port: 1 }
-              - { name: JP-02, type: http, server: 127.0.0.1, port: 2 }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [HK-01, JP-02] }
-            rules:
-              - MATCH,Proxy
-            """
+        let yamlV1 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02"])
         server.setRoute(
             "/sub.yaml",
             body: Data(yamlV1.utf8),
@@ -590,9 +741,7 @@ final class ClashYuerCoreTests: XCTestCase {
 
         let state = AppState(storage: storage)
         defer { Task { @MainActor in await state.shutdown() } }
-        state.settings.controller.port = try TestNet.freeLoopbackPort()
-        state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
-        try await state.installTestCoreBinary(url: mockBin)
+        try await state.installMockCoreOnFreePorts(options: .init(validateLogURL: validateLogURL))
         try await state.addRemoteSubscription(
             name: "ZeroFlickerSub", url: server.url(for: "/sub.yaml"), proxyRoute: .direct)
         let subID = try XCTUnwrap(state.subscriptions.first?.id)
@@ -663,17 +812,7 @@ final class ClashYuerCoreTests: XCTestCase {
         state.telemetry.ingestTrafficSample(TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096))
         probe.observeRestartStability()
 
-        let yamlV2 = """
-            mode: rule
-            proxies:
-              - { name: HK-01, type: http, server: 127.0.0.1, port: 1 }
-              - { name: JP-02, type: http, server: 127.0.0.1, port: 2 }
-              - { name: SG-03, type: http, server: 127.0.0.1, port: 3 }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [HK-01, JP-02, SG-03] }
-            rules:
-              - MATCH,Proxy
-            """
+        let yamlV2 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02", "SG-03"])
         server.setRoute("/sub.yaml", body: Data(yamlV2.utf8))
 
         let changedErr = await state.refreshSubscription(

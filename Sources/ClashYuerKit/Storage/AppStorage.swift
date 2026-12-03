@@ -17,6 +17,7 @@ final class AppStorage: @unchecked Sendable {
         var errorHandlers: [@Sendable (Error) -> Void] = []
         var workItem: DispatchWorkItem?
         var isWriting = false
+        var generation: UInt64 = 0
     }
 
     private struct LogBufferState: Sendable {
@@ -28,8 +29,12 @@ final class AppStorage: @unchecked Sendable {
     private let dirInitMutex = Mutex(false)
     private let pendingSaveMutex = Mutex(PendingSaveState())
     private let suppressStateWrites = Mutex(false)
-    private let saveQueue = DispatchQueue(label: "com.clashyuer.storage.save", qos: .userInitiated)
-    private let cachedInlineOverrideDigests = Mutex<[UUID: String]>([:])
+    private let saveQueue: DispatchQueue
+    private enum InlineFileState: Equatable {
+        case loaded(String)
+        case unreadable
+    }
+    private let inlineFileStates = Mutex<[UUID: InlineFileState]>([:])
 
     private let logBufferMutex = Mutex(LogBufferState())
     private var logFileHandle: FileHandle?
@@ -57,7 +62,9 @@ final class AppStorage: @unchecked Sendable {
     var coreStderrURL: URL { logsDir.appendingPathComponent("core-stderr.log") }
     var appLogURL: URL { logsDir.appendingPathComponent("app.log") }
 
-    init(rootURL: URL? = nil) {
+    init(rootURL: URL? = nil, saveQueueTarget: DispatchQueue? = nil) {
+        saveQueue = DispatchQueue(
+            label: "com.clashyuer.storage.save", qos: .userInitiated, target: saveQueueTarget)
         if let rootURL {
             self.rootURL = rootURL
         } else {
@@ -113,18 +120,33 @@ final class AppStorage: @unchecked Sendable {
         for idx in data.subscriptions.indices {
             let subID = data.subscriptions[idx].id
             let extURL = inlineOverrideFileURL(subscriptionID: subID)
-            if case .success(let rawBytes) = SafeFileIO.readRegularFile(
-                atPath: extURL.path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true),
-                let extText = String(data: rawBytes, encoding: .utf8)
-            {
-                data.subscriptions[idx].inlineOverrideYAML = extText
-                let digest = Self.sha256Hex(extText)
-                cachedInlineOverrideDigests.withLock { $0[subID] = digest }
-            } else if !data.subscriptions[idx].inlineOverrideYAML.isEmpty {
-                migratedLegacyInline = true
+            let read = SafeFileIO.readRegularFile(
+                atPath: extURL.path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true)
+            switch read {
+            case .success(let bytes):
+                guard let text = String(data: bytes, encoding: .utf8) else {
+                    inlineFileStates.withLock { $0[subID] = .unreadable }
+                    continue
+                }
+                data.subscriptions[idx].inlineOverrideYAML = text
+                let digest = Self.sha256Hex(text)
+                inlineFileStates.withLock { $0[subID] = .loaded(digest) }
+            case .failure(.missing):
+                migratedLegacyInline =
+                    migratedLegacyInline || !data.subscriptions[idx].inlineOverrideYAML.isEmpty
+            default:
+                inlineFileStates.withLock { $0[subID] = .unreadable }
             }
         }
         return migratedLegacyInline
+    }
+
+    func requireReadableInlineOverride(for id: UUID) throws {
+        if inlineFileStates.withLock({ $0[id] == .unreadable }) {
+            throw AppError.storage(
+                "Cannot read \(inlineOverrideFileURL(subscriptionID: id).lastPathComponent). Repair the file and reopen the app."
+            )
+        }
     }
 
     func loadStateWithNotice() -> LoadedState {
@@ -132,9 +154,24 @@ final class AppStorage: @unchecked Sendable {
         return saveQueue.sync {
             try? ensureDirectories()
             suppressStateWrites.withLock { $0 = false }
+            inlineFileStates.withLock { $0.removeAll() }
             let fm = FileManager.default
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
+
+            func loaded(_ data: PersistedData, notice: String?) -> LoadedState {
+                let unreadable = inlineFileStates.withLock { files in
+                    data.subscriptions.filter { files[$0.id] == .unreadable }
+                }
+                let details =
+                    unreadable.isEmpty
+                    ? nil
+                    : "Could not read inline overrides for: " + unreadable.map(\.name).joined(separator: ", ")
+                        + ". Repair the files and reopen the app."
+                let notices = [notice, details].compactMap { $0 }
+                return LoadedState(
+                    data: data, recoveryNotice: notices.isEmpty ? nil : notices.joined(separator: "\n"))
+            }
 
             func finalizeLoaded(_ rawDecoded: PersistedData, baseNotice: String?) -> LoadedState {
                 var working = rawDecoded
@@ -149,7 +186,7 @@ final class AppStorage: @unchecked Sendable {
                     appendLogLine(
                         "[WARN] Ignored \(dropped) incompatible item(s) while decoding state.json.")
                 }
-                return LoadedState(data: normalized, recoveryNotice: baseNotice)
+                return loaded(normalized, notice: baseNotice)
             }
 
             if fm.fileExists(atPath: stateFileURL.path) {
@@ -166,9 +203,9 @@ final class AppStorage: @unchecked Sendable {
                         _ = hydrateInlineOverrides(&working)
                         let (normalized, _) = ensureControllerSecret(working)
                         suppressStateWrites.withLock { $0 = true }
-                        return LoadedState(
-                            data: normalized,
-                            recoveryNotice:
+                        return loaded(
+                            normalized,
+                            notice:
                                 "state.json could not be read (\(error.localizedDescription)); loaded in-memory state from state.json.bak without overwriting state.json."
                         )
                     }
@@ -207,7 +244,7 @@ final class AppStorage: @unchecked Sendable {
                     if dropped > 0 {
                         notice += " Ignored \(dropped) incompatible item(s)."
                     }
-                    return LoadedState(data: hydrated, recoveryNotice: notice)
+                    return loaded(hydrated, notice: notice)
                 }
                 let (fresh, _) = ensureControllerSecret(PersistedData())
                 try? writeStateSynchronously(fresh)
@@ -231,15 +268,34 @@ final class AppStorage: @unchecked Sendable {
     }
 
     func saveState(_ state: PersistedData) throws {
+        let outcome = Mutex<Result<Void, Error>>(.success(()))
+        let item = enqueueConfirmedSave(state) { result in outcome.withLock { $0 = result } }
+        item.wait()
+        try outcome.withLock { try $0.get() }
+    }
+
+    func saveStateConfirmed(_ state: PersistedData, isolation: isolated (any Actor)? = #isolation)
+        async throws
+    {
+        try await withCheckedThrowingContinuation { continuation in
+            _ = enqueueConfirmedSave(state) { continuation.resume(with: $0) }
+        }
+    }
+
+    private func enqueueConfirmedSave(
+        _ state: PersistedData, completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) -> DispatchWorkItem {
+        let item = DispatchWorkItem { completion(Result { try self.writeStateSynchronously(state) }) }
         pendingSaveMutex.withLock { s in
+            // A drain already writing an older snapshot must leave later edits behind this commit.
+            s.generation &+= 1
             s.workItem?.cancel()
             s.workItem = nil
             s.state = nil
             s.errorHandlers.removeAll()
+            saveQueue.async(execute: item)
         }
-        try saveQueue.sync {
-            try writeStateSynchronously(state)
-        }
+        return item
     }
 
     /// Coalesces rapid state mutations (e.g. proxy selection / usage metadata) over a 150ms window.
@@ -248,8 +304,9 @@ final class AppStorage: @unchecked Sendable {
             s.state = state
             if let onError { s.errorHandlers.append(onError) }
             guard s.workItem == nil else { return }
+            let generation = s.generation
             let item = DispatchWorkItem { [weak self] in
-                self?.drainPendingSaves()
+                self?.drainPendingSaves(generation: generation)
             }
             s.workItem = item
             saveQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: item)
@@ -258,21 +315,25 @@ final class AppStorage: @unchecked Sendable {
 
     /// Synchronously flushes any pending OR currently in-flight debounced `saveStateAsync` snapshot (`[2.16]`).
     func flushPendingSavesSync() {
-        let shouldWaitOnQueue: Bool = pendingSaveMutex.withLock { s in
-            guard s.state != nil || s.isWriting else { return false }
+        let generation: UInt64? = pendingSaveMutex.withLock { s in
+            guard s.state != nil || s.isWriting else { return nil }
             s.workItem?.cancel()
             s.workItem = nil
-            return true
+            return s.generation
         }
-        guard shouldWaitOnQueue else { return }
+        guard let generation else { return }
         saveQueue.sync {
-            drainPendingSaves()
+            drainPendingSaves(generation: generation)
         }
     }
 
-    private func drainPendingSaves() {
+    private func drainPendingSaves(generation: UInt64) {
         while true {
             let batch: (PersistedData, [@Sendable (Error) -> Void])? = pendingSaveMutex.withLock { s in
+                guard s.generation == generation else {
+                    s.isWriting = false
+                    return nil
+                }
                 guard let latest = s.state else {
                     s.workItem = nil
                     s.isWriting = false
@@ -309,7 +370,10 @@ final class AppStorage: @unchecked Sendable {
     }
 
     private func writeStateSynchronously(_ state: PersistedData) throws {
-        guard !suppressStateWrites.withLock({ $0 }) else { return }
+        guard !suppressStateWrites.withLock({ $0 }) else {
+            throw AppError.storage(
+                "Cannot save while state.json is unreadable. Repair the file and reopen the app.")
+        }
         try ensureDirectories()
         var toSave = state
         toSave.schemaVersion = PersistedData.currentSchemaVersion
@@ -321,24 +385,23 @@ final class AppStorage: @unchecked Sendable {
         for idx in toSave.subscriptions.indices {
             let subID = toSave.subscriptions[idx].id
             activeSubIDs.insert(subID)
+            if inlineFileStates.withLock({ $0[subID] == .unreadable }) { continue }
             let inlineText = toSave.subscriptions[idx].inlineOverrideYAML
             let extURL = inlineOverrideFileURL(subscriptionID: subID)
             if inlineText.isEmpty {
-                let hadCached = cachedInlineOverrideDigests.withLock { $0.removeValue(forKey: subID) != nil }
-                if hadCached || Darwin.access(extURL.path, F_OK) == 0 {
-                    _ = Darwin.unlink(extURL.path)
-                }
+                try removeFileIfPresent(extURL)
+                _ = inlineFileStates.withLock { $0.removeValue(forKey: subID) }
             } else {
                 let digest = Self.sha256Hex(inlineText)
-                let cachedDigest = cachedInlineOverrideDigests.withLock { $0[subID] }
-                if cachedDigest != digest || Darwin.access(extURL.path, F_OK) != 0 {
+                let cachedDigest = inlineFileStates.withLock { $0[subID] }
+                if cachedDigest != .loaded(digest) || Darwin.access(extURL.path, F_OK) != 0 {
                     try Self.writePrivateStringAtomically(inlineText, to: extURL, durable: true)
-                    cachedInlineOverrideDigests.withLock { $0[subID] = digest }
+                    inlineFileStates.withLock { $0[subID] = .loaded(digest) }
                 }
                 toSave.subscriptions[idx].inlineOverrideYAML = ""
             }
         }
-        let staleIDs: [UUID] = cachedInlineOverrideDigests.withLock { map in
+        let staleIDs: [UUID] = inlineFileStates.withLock { map in
             let stale = map.keys.filter { !activeSubIDs.contains($0) }
             for id in stale { map.removeValue(forKey: id) }
             return stale
@@ -495,21 +558,20 @@ final class AppStorage: @unchecked Sendable {
     }
 
     func readSubscriptionBody(id: UUID) throws -> String {
-        let url = subscriptionFileURL(id: id)
-        switch SafeFileIO.readRegularFile(
-            atPath: url.path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true)
-        {
+        try readTextFile(subscriptionFileURL(id: id), maxBytes: YAMLCodec.maxBytes)
+    }
+
+    private func readTextFile(_ url: URL, maxBytes: Int) throws -> String {
+        switch SafeFileIO.readRegularFile(atPath: url.path, maxBytes: maxBytes, allowEmpty: true) {
         case .success(let bytes):
             guard let text = String(data: bytes, encoding: .utf8) else {
-                throw AppError.storage("Subscription file is not valid UTF-8.")
+                throw AppError.storage("\(url.lastPathComponent) is not valid UTF-8.")
             }
             return text
         case .failure(.missing):
-            throw AppError.notFound("Subscription file not found.")
-        case .failure(.corruptOrOutOfBounds):
-            throw AppError.invalidInput("Subscription file exceeds 16 MB limit.")
-        case .failure(.untrusted(let msg)):
-            throw AppError.storage("Failed to read subscription file (\(msg)).")
+            throw AppError.notFound("\(url.lastPathComponent) was not found.")
+        case .failure(.corruptOrOutOfBounds(let message)), .failure(.untrusted(let message)):
+            throw AppError.storage("Failed to read \(url.lastPathComponent): \(message)")
         }
     }
 
@@ -529,47 +591,53 @@ final class AppStorage: @unchecked Sendable {
         pendingSaveMutex.withLock { s in
             s.state?.subscriptions.removeAll { $0.id == id }
         }
-        _ = cachedInlineOverrideDigests.withLock { $0.removeValue(forKey: id) }
+        _ = inlineFileStates.withLock { $0.removeValue(forKey: id) }
         let subPath = subscriptionFileURL(id: id).path
         let inlinePath = inlineOverrideFileURL(subscriptionID: id).path
         _ = Darwin.unlink(subPath)
         _ = Darwin.unlink(inlinePath)
         saveQueue.async { [weak self] in
-            _ = self?.cachedInlineOverrideDigests.withLock { $0.removeValue(forKey: id) }
+            _ = self?.inlineFileStates.withLock { $0.removeValue(forKey: id) }
             _ = Darwin.unlink(subPath)
             _ = Darwin.unlink(inlinePath)
         }
     }
 
-    /// Creates a zero-copy APFS clone backup of an existing subscription file for transactional rollback (`[3.2]`).
-    func cloneSubscriptionBackup(id: UUID) -> URL? {
-        let src = subscriptionFileURL(id: id)
-        guard Darwin.access(src.path, F_OK) == 0 else { return nil }
-        let backupURL = subscriptionsDir.appendingPathComponent(
+    enum SubscriptionBackup: Sendable {
+        case unchanged
+        case absent
+        case file(URL)
+    }
+
+    private func cloneSubscriptionBackup(id: UUID) throws -> SubscriptionBackup {
+        let source = subscriptionFileURL(id: id)
+        var info = stat()
+        if Darwin.lstat(source.path, &info) != 0 {
+            if errno == ENOENT { return .absent }
+            throw AppError.storage("Cannot inspect \(source.lastPathComponent) (errno \(errno)).")
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw AppError.storage(
+                "Cannot back up non-regular subscription file \(source.lastPathComponent).")
+        }
+        let copy = subscriptionsDir.appendingPathComponent(
             ".\(id.uuidString).rollback-\(UUID().uuidString).yaml")
-        if Darwin.copyfile(
-            src.path,
-            backupURL.path,
-            nil,
-            copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA)) == 0
-        {
-            _ = Darwin.chmod(backupURL.path, 0o600)
-            return backupURL
+        guard
+            Darwin.copyfile(source.path, copy.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA))
+                == 0,
+            Darwin.chmod(copy.path, 0o600) == 0
+        else {
+            let code = errno
+            _ = Darwin.unlink(copy.path)
+            throw AppError.storage("Cannot back up \(source.lastPathComponent) (errno \(code)).")
         }
-        _ = Darwin.unlink(backupURL.path)
-        return nil
+        return .file(copy)
     }
 
-    func restoreSubscriptionBackup(_ backupURL: URL, id: UUID) {
-        let dst = subscriptionFileURL(id: id)
-        if Darwin.rename(backupURL.path, dst.path) != 0 {
-            _ = Darwin.unlink(backupURL.path)
+    private func removeFileIfPresent(_ url: URL) throws {
+        if Darwin.unlink(url.path) != 0 && errno != ENOENT {
+            throw AppError.storage("Cannot remove \(url.lastPathComponent) (errno \(errno)).")
         }
-    }
-
-    func removeSubscriptionBackup(_ backupURL: URL?) {
-        guard let backupURL else { return }
-        _ = Darwin.unlink(backupURL.path)
     }
 
     func overrideFileURL(id: UUID) -> URL {
@@ -577,12 +645,11 @@ final class AppStorage: @unchecked Sendable {
     }
 
     func readOverrideBody(id: UUID) -> String {
-        guard
-            case .success(let bytes) = SafeFileIO.readRegularFile(
-                atPath: overrideFileURL(id: id).path, maxBytes: YAMLCodec.maxBytes, allowEmpty: true),
-            let text = String(data: bytes, encoding: .utf8)
-        else { return "" }
-        return text
+        (try? readRequiredOverrideBody(id: id)) ?? ""
+    }
+
+    func readRequiredOverrideBody(id: UUID) throws -> String {
+        try readTextFile(overrideFileURL(id: id), maxBytes: YAMLCodec.maxBytes)
     }
 
     func writeOverrideBody(_ body: String, id: UUID) throws {
@@ -591,80 +658,94 @@ final class AppStorage: @unchecked Sendable {
         try Self.writePrivateStringAtomically(body, to: url)
     }
 
-    func deleteOverrideBody(id: UUID) {
-        pendingSaveMutex.withLock { s in
-            s.state?.overrides.removeAll { $0.id == id }
-            s.state?.globalOverrideIDs?.removeAll { $0 == id }
-        }
-        let path = overrideFileURL(id: id).path
-        _ = Darwin.unlink(path)
-        saveQueue.async {
-            _ = Darwin.unlink(path)
-        }
-    }
-
-    func restoreOverrideBody(_ body: String, id: UUID) throws {
-        saveQueue.sync {}
-        try writeOverrideBody(body, id: id)
-    }
-
-    func writeSubscriptionWithBackupAsync(yaml: String, id: UUID) async throws -> URL? {
+    func writeSubscriptionWithBackupAsync(yaml: String, id: UUID) async throws -> SubscriptionBackup {
         try await Task.detached(priority: .userInitiated) { [self] in
-            let clone = self.cloneSubscriptionBackup(id: id)
-            try self.writeSubscriptionBody(yaml, id: id)
-            return clone
-        }.value
-    }
-
-    func restoreSubscriptionBackupAsync(_ backupURL: URL?, id: UUID) async {
-        guard let backupURL else { return }
-        await Task.detached(priority: .userInitiated) { [self] in
-            self.restoreSubscriptionBackup(backupURL, id: id)
-        }.value
-    }
-
-    func removeSubscriptionBackupAsync(_ backupURL: URL?) {
-        guard let backupURL else { return }
-        Task.detached(priority: .utility) { [self] in
-            self.removeSubscriptionBackup(backupURL)
-        }
-    }
-
-    func commitOverrideBodiesAsync(
-        orderedWrites: [(UUID, String)],
-        backupTargetIDs: Set<UUID>,
-        newlyCreatedIDs: Set<UUID>,
-        removedIDs: Set<UUID>
-    ) async throws -> [UUID: String] {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            var backups: [UUID: String] = [:]
-            for id in backupTargetIDs { backups[id] = self.readOverrideBody(id: id) }
-            var writtenIDs: [UUID] = []
+            let backup = try cloneSubscriptionBackup(id: id)
             do {
-                for (id, yaml) in orderedWrites {
-                    try self.writeOverrideBody(yaml, id: id)
-                    writtenIDs.append(id)
-                }
+                try writeSubscriptionBody(yaml, id: id)
             } catch {
-                for id in writtenIDs {
-                    if let prev = backups[id] {
-                        try? self.restoreOverrideBody(prev, id: id)
-                    } else if newlyCreatedIDs.contains(id) {
-                        self.deleteOverrideBody(id: id)
-                    }
-                }
+                removeSubscriptionBackup(backup)
                 throw error
             }
-            for removed in removedIDs { self.deleteOverrideBody(id: removed) }
+            return backup
+        }.value
+    }
+
+    func restoreSubscriptionBackupAsync(_ backup: SubscriptionBackup, id: UUID) async throws {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            let target = subscriptionFileURL(id: id)
+            switch backup {
+            case .unchanged: break
+            case .absent: try removeFileIfPresent(target)
+            case .file(let url):
+                if Darwin.rename(url.path, target.path) != 0 {
+                    throw AppError.storage(
+                        "Could not restore \(target.lastPathComponent) (errno \(errno)). Backup: \(url.path)")
+                }
+            }
+        }.value
+    }
+
+    func removeSubscriptionBackup(_ backup: SubscriptionBackup) {
+        if case .file(let url) = backup { _ = Darwin.unlink(url.path) }
+    }
+
+    enum OverrideBodyBackup: Sendable {
+        case absent
+        case text(String)
+    }
+
+    func commitOverrideBodiesAsync(orderedWrites: [(UUID, String)], removedIDs: Set<UUID>) async throws
+        -> [UUID: OverrideBodyBackup]
+    {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            var backups: [UUID: OverrideBodyBackup] = [:]
+            for id in removedIDs.union(orderedWrites.map { $0.0 }) {
+                do { backups[id] = .text(try readRequiredOverrideBody(id: id)) } catch AppError.notFound {
+                    backups[id] = .absent
+                }
+            }
+            var modified: Set<UUID> = []
+            do {
+                for (id, yaml) in orderedWrites {
+                    try writeOverrideBody(yaml, id: id)
+                    modified.insert(id)
+                }
+                for id in removedIDs {
+                    try removeFileIfPresent(overrideFileURL(id: id))
+                    modified.insert(id)
+                }
+            } catch {
+                let original = error
+                do {
+                    try restoreOverrideBodies(backups.filter { modified.contains($0.key) })
+                } catch {
+                    throw AppError.storage("\(original.localizedDescription)\n\(error.localizedDescription)")
+                }
+                throw original
+            }
             return backups
         }.value
     }
 
-    func rollbackOverrideBodiesAsync(backups: [UUID: String], newlyCreatedIDs: Set<UUID>) async {
-        await Task.detached(priority: .userInitiated) { [self] in
-            for (id, prev) in backups { try? self.restoreOverrideBody(prev, id: id) }
-            for id in newlyCreatedIDs { self.deleteOverrideBody(id: id) }
-        }.value
+    func rollbackOverrideBodiesAsync(_ backups: [UUID: OverrideBodyBackup]) async throws {
+        try await Task.detached(priority: .userInitiated) { [self] in try restoreOverrideBodies(backups) }
+            .value
+    }
+
+    private func restoreOverrideBodies(_ backups: [UUID: OverrideBodyBackup]) throws {
+        var firstError: Error?
+        for (id, backup) in backups {
+            do {
+                switch backup {
+                case .absent: try removeFileIfPresent(overrideFileURL(id: id))
+                case .text(let body): try writeOverrideBody(body, id: id)
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     // MARK: - Core Binaries & PAC
@@ -673,18 +754,14 @@ final class AppStorage: @unchecked Sendable {
         coresDir.appendingPathComponent("\(engineID)-\(id.uuidString)")
     }
 
-    func readPACScript() -> String {
-        guard
-            case .success(let bytes) = SafeFileIO.readRegularFile(
-                atPath: pacFileURL.path, maxBytes: 1_048_576, allowEmpty: true),
-            let text = String(data: bytes, encoding: .utf8)
-        else {
-            return Self.defaultPACScript()
-        }
-        return text
+    func readPACScript() throws -> String {
+        do { return try readTextFile(pacFileURL, maxBytes: PACServer.maxScriptUTF8Bytes) } catch AppError
+            .notFound
+        { return Self.defaultPACScript() }
     }
 
-    func writePACScript(_ text: String) throws {
+    private func writePACScript(_ text: String) throws {
+        try PACServer.validateSize(text)
         try ensureDirectories()
         try Self.writePrivateStringAtomically(text, to: pacFileURL)
     }

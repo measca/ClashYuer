@@ -181,9 +181,7 @@ public final class HelperState: Sendable {
                 case .clearSystemProxy(let force):
                     try verifySameUIDOrUnowned(
                         s.proxyOwner?.uid, callerUID: clientUID, stage: "proxy.clear")
-                    try scNetwork.clearSystemProxy(force: force)
-                    s.proxyOwner = nil
-                    s.pendingProxyDisconnectClear = false
+                    try clearNetworkPreferencesLocked(&s, proxy: true, dns: false, force: force)
                     return .ok
 
                 case .setDNS(let servers):
@@ -197,9 +195,7 @@ public final class HelperState: Sendable {
                 case .clearDNS(let force):
                     try verifySameUIDOrUnowned(
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "dns.clear")
-                    try scNetwork.clearDNS(force: force)
-                    s.dnsOwner = nil
-                    s.pendingDNSDisconnectClear = false
+                    try clearNetworkPreferencesLocked(&s, proxy: false, dns: true, force: force)
                     return .ok
 
                 case .registerCoreProcess(let pid, let binaryPath):
@@ -248,26 +244,9 @@ public final class HelperState: Sendable {
                     {
                         closeActiveTunLocked(&s, sessionID: tun.sessionID)
                     }
-                    var firstError: Error?
-                    if clearProxy, s.proxyOwner == nil || s.proxyOwner?.uid == clientUID {
-                        do {
-                            try scNetwork.clearSystemProxy(force: false)
-                            s.proxyOwner = nil
-                            s.pendingProxyDisconnectClear = false
-                        } catch {
-                            firstError = error
-                        }
-                    }
-                    if clearDNS, s.dnsOwner == nil || s.dnsOwner?.uid == clientUID {
-                        do {
-                            try scNetwork.clearDNS(force: false)
-                            s.dnsOwner = nil
-                            s.pendingDNSDisconnectClear = false
-                        } catch {
-                            if firstError == nil { firstError = error }
-                        }
-                    }
-                    if let firstError { throw firstError }
+                    let canClearProxy = clearProxy && (s.proxyOwner == nil || s.proxyOwner?.uid == clientUID)
+                    let canClearDNS = clearDNS && (s.dnsOwner == nil || s.dnsOwner?.uid == clientUID)
+                    try clearNetworkPreferencesLocked(&s, proxy: canClearProxy, dns: canClearDNS)
                     return .ok
 
                 case .restoreAll:
@@ -279,9 +258,23 @@ public final class HelperState: Sendable {
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "restore")
                     try verifySameUIDOrUnowned(
                         s.registeredCore?.clientUID, callerUID: clientUID, stage: "restore")
-                    coreToTerminateSync = try restoreAllLocked(&s, force: true)
+                    coreToTerminateSync = s.registeredCore
+                    try restoreAllLocked(&s, force: true)
                     return .ok
                 }
+            } catch let error as CommittedNetworkSettingsError {
+                // Commit reached disk. Keep the originating lease even if live application or its
+                // acknowledgement failed, so disconnect recovery can restore this caller's changes.
+                switch command {
+                case .setSystemProxy:
+                    s.proxyOwner = (connectionID, clientUID)
+                    s.pendingProxyDisconnectClear = false
+                case .setDNS:
+                    s.dnsOwner = (connectionID, clientUID)
+                    s.pendingDNSDisconnectClear = false
+                default: break
+                }
+                return .failure(error.fault)
             } catch let fault as HelperFault {
                 return .failure(fault)
             } catch {
@@ -417,55 +410,64 @@ public final class HelperState: Sendable {
         tunNetwork.removeBatchIfUnchanged(teardownChanges, on: tun.interface)
     }
 
-    private func restoreAllLocked(_ s: inout State, force: Bool) throws -> RegisteredCoreProcess? {
+    private func restoreAllLocked(_ s: inout State, force: Bool) throws {
         if let tun = s.activeTun {
             closeActiveTunLocked(&s, sessionID: tun.sessionID)
         }
-        let core = s.registeredCore
-        core?.exitSource?.cancel()
+        s.registeredCore?.exitSource?.cancel()
         s.registeredCore = nil
 
-        s.disconnectRecoveryTimer?.cancel()
-        s.disconnectRecoveryTimer = nil
-        s.pendingProxyDisconnectClear = false
-        s.pendingDNSDisconnectClear = false
-        s.disconnectRecoveryAttempt = 0
+        try clearNetworkPreferencesLocked(&s, proxy: true, dns: true, force: force)
+    }
 
+    private func clearNetworkPreferencesLocked(
+        _ s: inout State, proxy: Bool, dns: Bool, force: Bool = false
+    ) throws {
         var firstError: Error?
-        do {
-            try scNetwork.clearSystemProxy(force: force)
-            s.proxyOwner = nil
-        } catch {
-            firstError = error
+        if proxy {
+            do {
+                try scNetwork.clearSystemProxy(force: force)
+                s.proxyOwner = nil
+                s.pendingProxyDisconnectClear = false
+            } catch {
+                s.pendingProxyDisconnectClear =
+                    s.proxyOwner.map { s.activeConnections[$0.connectionID] == nil }
+                    ?? scNetwork.hasProxyBackup
+                firstError = error
+            }
         }
-        do {
-            try scNetwork.clearDNS(force: force)
-            s.dnsOwner = nil
-        } catch {
-            if firstError == nil { firstError = error }
+        if dns {
+            do {
+                try scNetwork.clearDNS(force: force)
+                s.dnsOwner = nil
+                s.pendingDNSDisconnectClear = false
+            } catch {
+                s.pendingDNSDisconnectClear =
+                    s.dnsOwner.map { s.activeConnections[$0.connectionID] == nil } ?? scNetwork.hasDNSBackup
+                if firstError == nil { firstError = error }
+            }
+        }
+        if !s.isShuttingDown && (s.pendingProxyDisconnectClear || s.pendingDNSDisconnectClear) {
+            scheduleDisconnectRecoveryLocked(&s)
+        } else {
+            s.disconnectRecoveryTimer?.cancel()
+            s.disconnectRecoveryTimer = nil
+            s.disconnectRecoveryAttempt = 0
         }
         if let firstError { throw firstError }
-        return core
     }
 
     public func shutdownAndRestoreAll() {
         let (coreToKill, activityToRelease): (RegisteredCoreProcess?, NSObjectProtocol?) = withSerialState {
             s in
             s.isShuttingDown = true
-            s.disconnectRecoveryTimer?.cancel()
-            s.disconnectRecoveryTimer = nil
-            s.pendingProxyDisconnectClear = false
-            s.pendingDNSDisconnectClear = false
-            s.disconnectRecoveryAttempt = 0
             // Pass `force: false` on SIGTERM (reboot / service update) so manual or external VPN
             // proxy/DNS changes are never clobbered; hold `activeActivity` until cleanup finishes.
-            let core = try? restoreAllLocked(&s, force: false)
-            let fallbackCore = s.registeredCore
-            fallbackCore?.exitSource?.cancel()
-            s.registeredCore = nil
+            let core = s.registeredCore
+            try? restoreAllLocked(&s, force: false)
             let activity = s.activeActivity
             s.activeActivity = nil
-            return (core ?? fallbackCore, activity)
+            return (core, activity)
         }
         if let coreToKill {
             Self.terminateRegisteredCoreSync(coreToKill)
@@ -488,28 +490,9 @@ public final class HelperState: Sendable {
                 core = reg
                 s.registeredCore = nil
             }
-            if s.proxyOwner?.connectionID == connectionID {
-                do {
-                    try scNetwork.clearSystemProxy(force: false)
-                    s.proxyOwner = nil
-                    s.pendingProxyDisconnectClear = false
-                } catch {
-                    // Retain `proxyOwner` UID until clear succeeds so other desktop users cannot overtake it.
-                    s.pendingProxyDisconnectClear = true
-                }
-            }
-            if s.dnsOwner?.connectionID == connectionID {
-                do {
-                    try scNetwork.clearDNS(force: false)
-                    s.dnsOwner = nil
-                    s.pendingDNSDisconnectClear = false
-                } catch {
-                    s.pendingDNSDisconnectClear = true
-                }
-            }
-            if s.pendingProxyDisconnectClear || s.pendingDNSDisconnectClear {
-                scheduleDisconnectRecoveryLocked(&s)
-            }
+            let clearProxy = s.proxyOwner?.connectionID == connectionID
+            let clearDNS = s.dnsOwner?.connectionID == connectionID
+            try? clearNetworkPreferencesLocked(&s, proxy: clearProxy, dns: clearDNS)
             updateTransactionLocked(&s)
             return core
         }
@@ -547,30 +530,15 @@ public final class HelperState: Sendable {
                 return
             }
             s.disconnectRecoveryAttempt += 1
-            if s.pendingProxyDisconnectClear {
-                let ownerReconnected =
-                    s.proxyOwner.map { s.activeConnections[$0.connectionID] != nil } ?? false
-                if ownerReconnected {
-                    s.pendingProxyDisconnectClear = false
-                } else if (try? scNetwork.clearSystemProxy(force: false)) != nil {
-                    s.proxyOwner = nil
-                    s.pendingProxyDisconnectClear = false
-                }
+            if let owner = s.proxyOwner, s.activeConnections[owner.connectionID] != nil {
+                s.pendingProxyDisconnectClear = false
             }
-            if s.pendingDNSDisconnectClear {
-                let ownerReconnected = s.dnsOwner.map { s.activeConnections[$0.connectionID] != nil } ?? false
-                if ownerReconnected {
-                    s.pendingDNSDisconnectClear = false
-                } else if (try? scNetwork.clearDNS(force: false)) != nil {
-                    s.dnsOwner = nil
-                    s.pendingDNSDisconnectClear = false
-                }
+            if let owner = s.dnsOwner, s.activeConnections[owner.connectionID] != nil {
+                s.pendingDNSDisconnectClear = false
             }
-            if s.pendingProxyDisconnectClear || s.pendingDNSDisconnectClear {
-                scheduleDisconnectRecoveryLocked(&s)
-            } else {
-                s.disconnectRecoveryAttempt = 0
-            }
+            let clearProxy = s.pendingProxyDisconnectClear
+            let clearDNS = s.pendingDNSDisconnectClear
+            try? clearNetworkPreferencesLocked(&s, proxy: clearProxy, dns: clearDNS)
             updateTransactionLocked(&s)
         }
     }

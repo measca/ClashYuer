@@ -37,65 +37,14 @@ extension ClashYuerHelperTests {
 
         // 3. Broad foreign VPN tunnel (/3) throws .resourceOccupied, narrow split tunnel (/10) coexists,
         //    and physical route conflict recursively splits /0 -> /1 -> /2.
-        final class SplitRouteSyscalls: HelperTunNetworkSystemCalls, @unchecked Sendable {
-            let iface = HelperTunInterfaceIdentity(name: "utun42", index: 42)
-            var routeMessages: [[UInt8]] = []
-            var addedRoutes: [String] = []
-            var namesByIndex: [UInt16: String] = [3: "utun3", 5: "en0", 7: "utun7", 42: "utun42"]
-
-            func interface(named name: String) throws -> HelperTunInterfaceIdentity? {
-                name == iface.name ? iface : nil
-            }
-            func interfaceName(forIndex index: UInt16) -> String? { namesByIndex[index] }
-            func mtu(on name: String) throws -> Int32 { 1500 }
-            func setMTU(_ mtu: Int32, on name: String) throws {}
-            func addresses(on name: String) throws -> [HelperTunIPv4InterfaceAddress] { [] }
-            func ipv6Addresses(
-                matching local: HelperTunIPv6Value, on interface: HelperTunInterfaceIdentity
-            ) throws -> [HelperTunIPv6AddressEntry] { [] }
-            func dumpRouteTable() throws -> [UInt8] { routeMessages.flatMap { $0 } }
-            func dumpIPv6RouteTable() throws -> [UInt8] { [] }
-            func add(_ change: HelperTunNetworkChange, on interface: HelperTunInterfaceIdentity) throws {
-                if case .route(let r) = change {
-                    addedRoutes.append("\(r.destination.address)/\(r.destination.length)")
-                    routeMessages.append(Self.makeRTM(route: r, index: UInt16(interface.index)))
-                }
-            }
-            func delete(_ change: HelperTunNetworkChange, on interface: HelperTunInterfaceIdentity) throws {}
-
-            static func makeRTM(route: HelperTunIPv4Route, index: UInt16) -> [UInt8] {
-                func sock4(_ ip: UInt32) -> [UInt8] {
-                    var s = sockaddr_in()
-                    s.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    s.sin_family = sa_family_t(AF_INET)
-                    s.sin_addr.s_addr = ip.bigEndian
-                    return withUnsafeBytes(of: s) { Array($0) }
-                }
-                var body = sock4(route.destination.rawAddress) + sock4(route.gateway)
-                var mask = RTA_DST | RTA_GATEWAY
-                if route.destination.length < 32 {
-                    body += sock4(route.destination.netmask)
-                    mask |= RTA_NETMASK
-                }
-                var hdr = rt_msghdr2()
-                hdr.rtm_msglen = UInt16(MemoryLayout<rt_msghdr2>.size + body.count)
-                hdr.rtm_version = UInt8(RTM_VERSION)
-                hdr.rtm_type = UInt8(RTM_GET2)
-                hdr.rtm_index = index
-                hdr.rtm_flags = route.flags
-                hdr.rtm_addrs = mask
-                return withUnsafeBytes(of: hdr) { Array($0) } + body
-            }
-        }
-
-        let syscalls = SplitRouteSyscalls()
+        let syscalls = MockIPv4RoutingSystem()
         let applier = DarwinHelperTunNetworkApplying(calls: syscalls)
         let gw = TunIPv4.parse("198.18.0.1")!
 
         // Foreign /3 tunnel route conflicts -> .resourceOccupied
         let foreignBroad = HelperTunIPv4Route(
             destination: TunIPv4Prefix(address: "128.0.0.0", length: 3)!, gateway: gw)
-        syscalls.routeMessages = [SplitRouteSyscalls.makeRTM(route: foreignBroad, index: 3)]
+        syscalls.routeMessages = [ClashYuerHelperTests.routeTableMessage(route: foreignBroad, index: 3)]
         XCTAssertThrowsError(try applier.reconcileRoutes([.route(foreignBroad)], on: syscalls.iface)) { err in
             XCTAssertEqual((err as? HelperFault)?.code, .resourceOccupied)
         }
@@ -103,7 +52,7 @@ extension ClashYuerHelperTests {
         // Narrow split-tunnel /10 route on utun7 (e.g. Tailscale CGNAT) coexists cleanly
         let narrowTailscale = HelperTunIPv4Route(
             destination: TunIPv4Prefix(address: "100.64.0.0", length: 10)!, gateway: gw)
-        syscalls.routeMessages = [SplitRouteSyscalls.makeRTM(route: narrowTailscale, index: 7)]
+        syscalls.routeMessages = [ClashYuerHelperTests.routeTableMessage(route: narrowTailscale, index: 7)]
         let reconciled = try applier.reconcileRoutes([.route(narrowTailscale)], on: syscalls.iface)
         XCTAssertTrue(reconciled.isEmpty)
 
@@ -113,8 +62,8 @@ extension ClashYuerHelperTests {
         let halfRoute = HelperTunIPv4Route(
             destination: TunIPv4Prefix(address: "0.0.0.0", length: 1)!, gateway: gw)
         syscalls.routeMessages = [
-            SplitRouteSyscalls.makeRTM(route: defaultRoute, index: 5),
-            SplitRouteSyscalls.makeRTM(route: halfRoute, index: 5),
+            ClashYuerHelperTests.routeTableMessage(route: defaultRoute, index: 5),
+            ClashYuerHelperTests.routeTableMessage(route: halfRoute, index: 5),
         ]
         syscalls.addedRoutes.removeAll()
         try applier.addBatch([.route(defaultRoute)], on: syscalls.iface)
@@ -160,14 +109,8 @@ extension ClashYuerHelperTests {
 
         // 2. [Finding 9.1]: `.cleanupShutdown` from a reconnected connection of the same UID cleans up
         //                   residual TUN session even when `tunSessionID` is omitted or prior conn disconnected
-        let sc = MockSCNetwork()
-        let opener = MockTunOpener()
         let tunNet = MockTunNetwork()
-        let state = HelperState(
-            scNetwork: sc,
-            tunOpener: opener,
-            tunNetwork: tunNet,
-            observeInterface: { name in HelperTunInterfaceIdentity(name: name, index: 25) })
+        let state = makeHelperState(network: tunNet, index: 25)
         let connA = UUID()
         let connB = UUID()
         XCTAssertTrue(state.clientConnected(connectionID: connA, clientUID: 501))

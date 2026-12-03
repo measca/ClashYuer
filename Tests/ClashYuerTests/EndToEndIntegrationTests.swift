@@ -9,24 +9,8 @@ import XCTest
 private typealias AppStorage = ClashYuerKit.AppStorage
 
 final class EndToEndIntegrationTests: XCTestCase {
-    private func makeTempStorage() -> AppStorage {
-        TestNet.makeTempStorage(for: self, prefix: "clashyuer-e2e")
-    }
-
-    // MARK: - 1. Real Bundled `age` Decryption Round-Trip
-
     func testRealAgeCiphertextDecryptionRoundTrip() throws {
-        let fixtures = try XCTUnwrap(
-            Bundle.module.url(forResource: "Fixtures/AgeRoundTrip", withExtension: nil))
-        let ciphertext = try Data(contentsOf: fixtures.appendingPathComponent("ciphertext.age"))
-        let identity = try String(
-            contentsOf: fixtures.appendingPathComponent("identity.txt"), encoding: .utf8)
-        let expectedYAML = try String(
-            contentsOf: fixtures.appendingPathComponent("expected.yaml"), encoding: .utf8)
-        let expectedSHA = try String(
-            contentsOf: fixtures.appendingPathComponent("expected-sha256.txt"), encoding: .utf8
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-
+        let (ciphertext, identity, expectedYAML, expectedSHA) = try ageFixture()
         XCTAssertTrue(AgeDecryptor.isEncrypted(ciphertext))
         let decrypted = try AgeDecryptor.decryptIfNeeded(ciphertext, identityKey: identity)
         XCTAssertEqual(decrypted, expectedYAML)
@@ -42,8 +26,6 @@ final class EndToEndIntegrationTests: XCTestCase {
                 ciphertext,
                 identityKey: "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"))
     }
-
-    // MARK: - 2. Real Loopback PACServer HTTP GET / HEAD / 404 / Hot-Reload
 
     func testRealPACServerLoopbackHTTPGetHeadAndHotUpdate() async throws {
         let server = PACServer()
@@ -85,8 +67,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertTrue((String(data: updatedData, encoding: .utf8) ?? "").contains("127.0.0.1:7899"))
     }
 
-    // MARK: - 3. Real CoreManager + Process + HTTP/WebSocket MihomoSession
-
     func testRealCoreManagerLifecycleRestWebSocketsValidateBeforeStopAndStderr() async throws {
         let storage = makeTempStorage()
         try storage.ensureDirectories()
@@ -112,23 +92,14 @@ final class EndToEndIntegrationTests: XCTestCase {
         settings.controller.secret = "e2e-secret-key"
         settings.proxy.listeners.mixed = ListenerPort(number: 17890, enabled: true)
 
-        let validYAML = """
-            proxies:
-              - { name: HK-01, type: ss, server: 1.1.1.1, port: 443 }
-              - { name: JP-02, type: ss, server: 2.2.2.2, port: 443 }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [HK-01, JP-02] }
-            rules:
-              - DOMAIN-SUFFIX,google.com,Proxy
-              - MATCH,DIRECT
-            """
-
-        let first = try await manager.start(
-            installation: installation,
-            subscription: sub,
-            subscriptionYAML: validYAML,
-            overrideYAMLs: [],
-            settings: settings)
+        let validYAML = MockMihomoBinary.subscription(
+            nodes: ["HK-01", "JP-02"], rules: ["DOMAIN-SUFFIX,google.com,Proxy", "MATCH,DIRECT"])
+        func start(overrides: [String] = [], skipIfUnchanged: Bool = false) async throws -> CoreStartOutcome {
+            try await manager.start(
+                installation: installation, subscription: sub, subscriptionYAML: validYAML,
+                overrideYAMLs: overrides, settings: settings, skipIfUnchanged: skipIfUnchanged)
+        }
+        let first = try await start()
         XCTAssertFalse(first.reusedRunning)
         let firstPID = first.info.pid
         XCTAssertEqual(kill(firstPID, 0), 0)
@@ -173,53 +144,42 @@ final class EndToEndIntegrationTests: XCTestCase {
         try await session.refreshGeo()
         try await session.clearFakeIPCache()
 
-        var gotTraffic: TrafficSample?
-        for try await sample in session.streamTraffic() {
-            gotTraffic = sample
-            break
-        }
+        let gotTraffic = try await Self.awaitFirstStreamElement(named: "/traffic") { session.streamTraffic() }
         XCTAssertEqual(gotTraffic, TrafficSample(uploadBytesPerSec: 1234, downloadBytesPerSec: 5678))
 
-        var gotMemory: MemorySample?
-        for try await sample in session.streamMemory() {
-            gotMemory = sample
-            break
+        let socket = try LoopbackWebSocketClient(
+            endpoint: .init(port: controllerPort, secret: settings.controller.secret),
+            requestTarget: "/traffic", maxMessageBytes: 1024)
+        try await socket.connect(timeoutSeconds: 2)
+        _ = try await socket.receiveMessage()
+        socket.close()
+        do {
+            _ = try await socket.receiveMessage()
+            XCTFail("Closing a connected WebSocket must cancel subsequent reads")
+        } catch let error as AppError {
+            XCTAssertEqual(error, .cancelled)
         }
-        XCTAssertEqual(gotMemory?.inUseBytes, 16_777_216)
 
-        var gotConnSnap: ConnectionSnapshot?
-        for try await snap in session.streamConnections() {
-            gotConnSnap = snap
-            break
+        let gotMemory = try await Self.awaitFirstStreamElement(named: "/memory") { session.streamMemory() }
+        XCTAssertEqual(gotMemory.inUseBytes, 16_777_216)
+
+        let gotConnSnap = try await Self.awaitFirstStreamElement(named: "/connections") {
+            session.streamConnections()
         }
-        XCTAssertEqual(gotConnSnap?.connections.first?.host, "api.github.com")
+        XCTAssertEqual(gotConnSnap.connections.first?.host, "api.github.com")
 
-        var gotLog: LogEntry?
-        for try await entry in session.streamLogs(level: .debug) {
-            gotLog = entry
-            break
+        let gotLog = try await Self.awaitFirstStreamElement(named: "/logs") {
+            session.streamLogs(level: .debug)
         }
-        XCTAssertEqual(gotLog?.level, .debug)
-        XCTAssertTrue(gotLog?.message.contains("debug-stream-ok") == true)
+        XCTAssertEqual(gotLog.level, .debug)
+        XCTAssertTrue(gotLog.message.contains("debug-stream-ok"))
 
-        let skipped = try await manager.start(
-            installation: installation,
-            subscription: sub,
-            subscriptionYAML: validYAML,
-            overrideYAMLs: [],
-            settings: settings,
-            skipIfUnchanged: true)
+        let skipped = try await start(skipIfUnchanged: true)
         XCTAssertTrue(skipped.reusedRunning)
         XCTAssertEqual(skipped.info.pid, firstPID)
 
         do {
-            _ = try await manager.start(
-                installation: installation,
-                subscription: sub,
-                subscriptionYAML: validYAML,
-                overrideYAMLs: ["invalid-trigger: true"],
-                settings: settings,
-                skipIfUnchanged: true)
+            _ = try await start(overrides: ["invalid-trigger: true"], skipIfUnchanged: true)
             XCTFail("Expected validation error for invalid-trigger")
         } catch let error as AppError {
             guard case .coreValidationFailed(let msg) = error else {
@@ -236,12 +196,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: storage.corePIDURL.path))
 
         do {
-            _ = try await manager.start(
-                installation: installation,
-                subscription: sub,
-                subscriptionYAML: validYAML,
-                overrideYAMLs: ["crash-on-start: true"],
-                settings: settings)
+            _ = try await start(overrides: ["crash-on-start: true"])
             XCTFail("Expected startup failure")
         } catch let error as AppError {
             guard case .coreProcessFailed(let msg) = error else {
@@ -271,37 +226,115 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertNotEqual(kill(orphanPID, 0), 0)
     }
 
-    // MARK: - 4. Real @MainActor AppState Flow, Optimistic Rollback & Throttled Logs
+    @MainActor
+    func testSettingsSaveBindsCoreStartedDuringConfirmationAndSwitchedDuringProxyWrite() async throws {
+        let writes = DispatchQueue(label: "test.settings-confirmation")
+        let storage = AppStorage(rootURL: makeTempStorage().rootURL, saveQueueTarget: writes)
+        let preferences = GatedProxyPreferences()
+        let state = AppState(storage: storage, proxyPreferences: preferences)
+        try await state.addLocalSubscription(name: "A", yaml: "rules: ['MATCH,DIRECT']")
+        try await state.installMockCoreOnFreePorts()
+        let enabled = await state.saveSettingsAndSyncCore(applying: {
+            $0.systemProxy.enabled = true
+            $0.general.hotReloadOnSubscriptionSwitch = true
+        })
+        XCTAssertNil(enabled)
+        writes.suspend()
+        let appearanceSave = Task {
+            await state.saveSettingsAndSyncCore(applying: { $0.general.appearance = .dark })
+        }
+        try? await waitUntil(
+            state.coreOps.settingsForBackgroundSaves?.general.appearance == .dark, attempts: 200,
+            intervalMS: 5)
+        XCTAssertEqual(state.coreOps.settingsForBackgroundSaves?.general.appearance, .dark)
+        let start = await state.startCore()
+        writes.resume()
+        let saved = await appearanceSave.value
+        XCTAssertNil(start)
+        XCTAssertNil(saved)
+        let initial = try XCTUnwrap(state.coreState.runningInfo)
+        let startupProxy = await preferences.appliedFields
+        XCTAssertEqual(startupProxy?.http.port, initial.listeners.mixed.number)
+        try await state.addLocalSubscription(name: "B", yaml: "rules: ['MATCH,DIRECT']")
+        var other = try XCTUnwrap(state.subscriptions.last)
+        let otherPort = try TestNet.freeLoopbackPort()
+        other.inlineOverrideYAML = "mixed-port: \(otherPort)"
+        try await state.updateSubscription(other)
+        for (targetID, failSave) in [(other.id, false), (initial.subscriptionID, true)] {
+            await preferences.holdNextSet()
+            let bypass = [failSave ? "rejected.test" : "saved.test"]
+            let save = Task {
+                await state.saveSettingsAndSyncCore(applying: { $0.systemProxy.bypass = bypass })
+            }
+            try await preferences.waitForHeldSet()
+            let select = Task { await state.selectSubscription(targetID) }
+            try await waitUntil(
+                state.coreState.runningInfo?.subscriptionID == targetID, attempts: 500, intervalMS: 10)
+            XCTAssertEqual(state.coreState.runningInfo?.subscriptionID, targetID)
+            await preferences.releaseSet(failing: failSave)
+            let saveError = await save.value
+            let switchError = await select.value
+            XCTAssertEqual(saveError != nil, failSave)
+            XCTAssertNil(switchError)
+            XCTAssertEqual(state.coreState.runningInfo?.pid, initial.pid)
+            let livePort = try await state.coreManager.session()?.config().mixedPort
+            let applied = await preferences.appliedFields
+            XCTAssertEqual(livePort, targetID == other.id ? otherPort : initial.listeners.mixed.number)
+            XCTAssertEqual(applied?.http.port, livePort)
+            XCTAssertEqual(applied?.bypass, ["saved.test"])
+            XCTAssertEqual(applied?.bypass, state.settings.systemProxy.bypass)
+            XCTAssertEqual(
+                storage.loadStateWithNotice().data.settings.systemProxy, state.settings.systemProxy)
+        }
+        await state.shutdown()
+    }
+
+    @MainActor
+    func testPortSaveAndLastSubscriptionDeletionRespectStopOutcome() async throws {
+        let preferences = GatedProxyPreferences()
+        let state = AppState(storage: makeTempStorage(), proxyPreferences: preferences)
+        try await state.installMockCoreOnFreePorts()
+        try await state.addLocalSubscription(name: "Only subscription", yaml: "rules: ['MATCH,DIRECT']")
+        let subscriptionID = try XCTUnwrap(state.selectedSubscriptionID)
+        let enabled = await state.saveSettingsAndSyncCore(applying: { $0.systemProxy.enabled = true })
+        XCTAssertNil(enabled)
+        let original = state.settings
+        for failToStop in [true, false] {
+            let candidate = try TestNet.freeLoopbackPort()
+            await preferences.holdNextSet()
+            let save = Task {
+                await state.saveSettingsAndSyncCore(
+                    applying: { $0.proxy.listeners.mixed.number = candidate }, fromSettingsWindow: true)
+            }
+            try await preferences.waitForHeldSet()
+            XCTAssertEqual(state.coreState.runningInfo?.listeners.mixed.number, candidate)
+            let deletion = Task { await state.deleteSubscription(subscriptionID) }
+            try await waitUntil(state.coreOps.stopRequested, attempts: 200, intervalMS: 5)
+            XCTAssertTrue(state.coreOps.stopRequested)
+            await preferences.releaseSet(failNextClear: failToStop)
+            let saveError = await save.value
+            let deletionError = await deletion.value
+            XCTAssertNotNil(saveError)
+            XCTAssertEqual(deletionError != nil, failToStop)
+            XCTAssertEqual(state.settings, original)
+            XCTAssertEqual(state.storage.loadStateWithNotice().data.settings, original)
+            XCTAssertEqual(state.selectedSubscriptionID, failToStop ? subscriptionID : nil)
+            let session = await state.coreManager.session()
+            let livePort = try await session?.config().mixedPort
+            let applied = await preferences.appliedFields
+            XCTAssertEqual(livePort, failToStop ? original.proxy.listeners.mixed.number : nil)
+            XCTAssertEqual(applied?.http.port, livePort)
+        }
+        await state.shutdown()
+    }
 
     @MainActor
     func testRealAppStateEndToEndFlowNodeReplayProtectionsAndThrottledLogs() async throws {
-        let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let installID = UUID()
-        let binaryURL = storage.coreBinaryURL(engineID: "mihomo", id: installID)
-        try MockMihomoBinary.write(to: binaryURL)
-
-        let state = AppState(storage: storage)
-        state.data.settings.controller.port = try TestNet.freeLoopbackPort()
-        state.data.settings.proxy.listeners.mixed = ListenerPort(number: 17891, enabled: true)
-        state.data.installations = [
-            CoreInstallation(
-                id: installID, engineID: "mihomo", version: "v1.19.34-test",
-                binaryPath: binaryURL.path, sha256: "e2e-sha")
-        ]
-        state.data.selectedInstallationID = installID
+        let state = AppState(storage: makeTempStorage())
+        try await state.installMockCoreOnFreePorts()
 
         try await state.addLocalSubscription(
-            name: "Main Sub",
-            yaml: """
-                proxies:
-                  - { name: HK-01, type: ss }
-                  - { name: JP-02, type: ss }
-                proxy-groups:
-                  - { name: Proxy, type: select, proxies: [HK-01, JP-02] }
-                rules:
-                  - MATCH,Proxy
-                """)
+            name: "Main Sub", yaml: MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02"]))
         let subID = try XCTUnwrap(state.data.selectedSubscriptionID)
 
         await state.startCore()
@@ -321,33 +354,29 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertNotEqual(restartedPID, initialPID)
         XCTAssertEqual(state.proxySession.groups.first?.selected, "JP-02")
 
+        // First replay without a local selection must honor the core's current choice.
+        state.subscriptions[0].selectedNodes.removeAll()
+        await state.proxySession.loadAndReplay(for: subID)
+        XCTAssertEqual(state.proxySession.groups.first?.nodes.first?.name, "HK-01")
+        XCTAssertEqual(state.proxySession.groups.first?.selected, "JP-02")
+        XCTAssertEqual(state.selectedSubscription?.selectedNodes["Proxy"], "JP-02")
+
         state.telemetry.clearDisplayedLogs()
         state.isLogsWindowOpen = true
         await state.updateLogLevel(.debug)
-        let logDeadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < logDeadline {
-            if state.telemetry.logs.contains(where: {
+        func receivedDebugFrame() -> Bool {
+            state.telemetry.logs.contains {
                 $0.source == "core" && $0.level == .debug && $0.message.contains("debug-stream-ok")
-            }) {
-                break
             }
-            try? await Task.sleep(for: .milliseconds(80))
         }
-        XCTAssertTrue(state.telemetry.logs.contains { $0.source == "core" && $0.level == .debug })
+        try await waitUntil(receivedDebugFrame(), attempts: 40, intervalMS: 80)
+        XCTAssertTrue(receivedDebugFrame())
         state.isLogsWindowOpen = false
         XCTAssertEqual(
             state.telemetry.effectiveLogStreamLevel(configuredLevel: .debug, isRunning: true), .warning)
 
         try await state.addLocalSubscription(
-            name: "Backup Sub",
-            yaml: """
-                proxies:
-                  - { name: SG-01, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: test }
-                proxy-groups:
-                  - { name: Proxy, type: select, proxies: [SG-01, DIRECT] }
-                rules:
-                  - MATCH,Proxy
-                """)
+            name: "Backup Sub", yaml: MockMihomoBinary.subscription(nodes: ["SG-01"]))
         let backupSubID = try XCTUnwrap(
             state.data.subscriptions.first(where: { $0.name == "Backup Sub" })?.id)
         await state.deleteSubscription(subID)
@@ -376,8 +405,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.shutdown()
     }
 
-    // MARK: - 5. Official Mihomo Binary End-to-End (`CLASHYUER_REAL_MIHOMO_PATH` or installed core)
-
     private static func resolveRealMihomoBinaryPath() -> String? {
         let fm = FileManager.default
         if let envPath = ProcessInfo.processInfo.environment["CLASHYUER_REAL_MIHOMO_PATH"],
@@ -394,19 +421,14 @@ final class EndToEndIntegrationTests: XCTestCase {
                 includingPropertiesForKeys: [.contentModificationDateKey],
                 options: [.skipsHiddenFiles])
         else { return nil }
-        return
-            entries
-            .filter { $0.lastPathComponent.hasPrefix("mihomo-") && fm.isExecutableFile(atPath: $0.path) }
-            .sorted {
-                let d0 =
-                    (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                    ?? .distantPast
-                let d1 =
-                    (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                    ?? .distantPast
-                return d0 > d1
-            }
-            .first?.path
+        func modified(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+        }
+        return entries.filter {
+            $0.lastPathComponent.hasPrefix("mihomo-") && fm.isExecutableFile(atPath: $0.path)
+        }
+        .max { modified($0) < modified($1) }?.path
     }
 
     private static func awaitFirstStreamElement<T: Sendable>(
@@ -432,6 +454,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testRealOfficialMihomoBinaryEndToEnd() async throws {
         guard let mihomoPath = Self.resolveRealMihomoBinaryPath() else {
             throw XCTSkip(
@@ -439,29 +462,17 @@ final class EndToEndIntegrationTests: XCTestCase {
             )
         }
 
-        let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let controllerPort = try TestNet.freeLoopbackPort()
-        let mixedPort = try TestNet.freeLoopbackPort()
-
-        let installID = UUID()
-        let binaryURL = storage.coreBinaryURL(engineID: "mihomo", id: installID)
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: mihomoPath), to: binaryURL)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryURL.path)
-
-        let driver = MihomoDriver()
-        let probedVersion = try await driver.probeVersion(binaryURL: binaryURL)
-        XCTAssertFalse(probedVersion.isEmpty)
-
-        let manager = CoreManager(storage: storage)
+        let state = AppState(storage: makeTempStorage())
+        try await state.installTestCoreBinary(url: URL(fileURLWithPath: mihomoPath))
+        let installation = try XCTUnwrap(state.selectedInstallation)
+        XCTAssertFalse(installation.version.isEmpty)
+        let manager = state.coreManager
         defer { Task { await manager.stop() } }
-
-        let installation = CoreInstallation(
-            id: installID, engineID: "mihomo", version: probedVersion,
-            binaryPath: binaryURL.path, sha256: "real-mihomo")
+        let mixedPort = try TestNet.freeLoopbackPort()
         let sub = Subscription(name: "Real Mihomo Test", kind: .local)
+        state.subscriptions = [sub]
         var settings = AppSettings()
-        settings.controller.port = controllerPort
+        settings.controller.port = try TestNet.freeLoopbackPort()
         settings.controller.secret = "real-mihomo-secret"
         settings.proxy.listeners.mixed = ListenerPort(number: mixedPort, enabled: true)
         settings.geo.autoUpdate = false
@@ -471,6 +482,7 @@ final class EndToEndIntegrationTests: XCTestCase {
               - { name: Dummy-Direct, type: http, server: 127.0.0.1, port: 1 }
             proxy-groups:
               - { name: Proxy, type: select, proxies: [DIRECT, REJECT, Dummy-Direct] }
+              - { name: Block, type: select, proxies: [REJECT, Dummy-Direct] }
             rules:
               - DOMAIN,reject.example.invalid,REJECT
               - MATCH,Proxy
@@ -486,6 +498,11 @@ final class EndToEndIntegrationTests: XCTestCase {
         let session = try XCTUnwrap(rawSession)
         let cfg = try await session.config()
         XCTAssertEqual(cfg.mixedPort, mixedPort)
+        await state.proxySession.loadAndReplay(for: sub.id)
+        let block = try await session.proxyGroups().first { $0.name == "Block" }
+        XCTAssertEqual(block?.nodes.first?.name, "Dummy-Direct")
+        XCTAssertEqual(block?.selected, "REJECT")
+        XCTAssertEqual(state.subscriptions[0].selectedNodes["Block"], "REJECT")
 
         let subServer = try await TestLoopbackHTTPServer.start()
         defer { subServer.stop() }
@@ -527,40 +544,17 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertNotEqual(kill(pid, 0), 0)
     }
 
-    // MARK: - 6. Remote Add, `age`, Refresh, Switch, Rollback, Concurrency, Meta UA & Param Refetch
-
     @MainActor
     func testRealRemoteSubscriptionLifecycleMetaUAAndParamRefetch() async throws {
         let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let mockBin = storage.rootURL.appendingPathComponent("mock-mihomo-sub")
-        try MockMihomoBinary.write(to: mockBin)
-
         let subServer = try await TestLoopbackHTTPServer.start()
         defer { subServer.stop() }
 
-        let subAYamlV1 = """
-            mode: rule
-            proxies:
-              - { name: HK-01, type: http, server: 127.0.0.1, port: 1 }
-              - { name: JP-02, type: http, server: 127.0.0.1, port: 2 }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [HK-01, JP-02] }
-            rules:
-              - MATCH,Proxy
-            """
-        let subAYamlV2 = """
-            mode: rule
-            proxies:
-              - { name: HK-01, type: http, server: 127.0.0.1, port: 1 }
-              - { name: JP-02, type: http, server: 127.0.0.1, port: 2 }
-              - { name: SG-03, type: http, server: 127.0.0.1, port: 3 }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [HK-01, JP-02, SG-03] }
-            rules:
-              - DOMAIN-SUFFIX,example.com,Proxy
-              - MATCH,Proxy
-            """
+        let subAYamlV1 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02"])
+        let subAYamlV2 =
+            "hold-refresh-edit: true\n"
+            + MockMihomoBinary.subscription(
+                nodes: ["HK-01", "JP-02", "SG-03"], rules: ["DOMAIN-SUFFIX,example.com,Proxy", "MATCH,Proxy"])
         let invalidCoreYAML = "mode: rule\ninvalid-trigger: true\nrules:\n  - MATCH,DIRECT\n"
 
         subServer.setRoute(
@@ -572,14 +566,8 @@ final class EndToEndIntegrationTests: XCTestCase {
                 "Profile-Update-Interval": "6",
             ])
 
-        let fixtureDir = try XCTUnwrap(
-            Bundle.module.url(forResource: "AgeRoundTrip", withExtension: nil, subdirectory: "Fixtures"))
-        let ageIdentity = try String(
-            contentsOf: fixtureDir.appendingPathComponent("identity.txt"), encoding: .utf8
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        let ageCiphertext = try Data(contentsOf: fixtureDir.appendingPathComponent("ciphertext.age"))
-        let expectedAgePlain = try String(
-            contentsOf: fixtureDir.appendingPathComponent("expected.yaml"), encoding: .utf8)
+        let (ageCiphertext, identity, expectedAgePlain, _) = try ageFixture()
+        let ageIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         subServer.setRoute(
             "/subB-age",
             body: ageCiphertext,
@@ -588,9 +576,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         let state = AppState(storage: storage)
         defer { Task { @MainActor in await state.shutdown() } }
         state.isPopoverVisible = true
-        state.settings.controller.port = try TestNet.freeLoopbackPort()
-        state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
-        try await state.installTestCoreBinary(url: mockBin)
+        try await state.installMockCoreOnFreePorts()
 
         // 1. Add Remote Sub A (Content-Disposition, Usage, Profile-Update-Interval) & `age` Sub B
         try await state.addRemoteSubscription(name: "", url: subServer.url(for: "/subA"), proxyRoute: .direct)
@@ -613,25 +599,49 @@ final class EndToEndIntegrationTests: XCTestCase {
         let pidA1 = try XCTUnwrap(state.coreState.runningInfo?.pid)
         await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
 
-        subServer.setRoute(
-            "/subA",
-            body: Data(subAYamlV2.utf8),
-            headers: ["Subscription-Userinfo": "upload=5000; download=9000; total=10485760"])
-        await state.refreshSubscription(subA.id)
+        func refreshWhileEditFails(_ yaml: String) async throws -> String? {
+            let gate = storage.runtimeDir.appendingPathComponent("refresh-edit.gate")
+            try Data().write(to: gate)
+            defer { try? FileManager.default.removeItem(at: gate) }
+            subServer.setRoute(
+                "/subA", body: Data(yaml.utf8),
+                headers: ["Subscription-Userinfo": "upload=5000; download=9000; total=10485760"])
+            let refresh = Task { await state.refreshSubscription(subA.id, showErrorToast: false) }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (try? String(contentsOf: gate, encoding: .utf8)) != "ready"
+                && ContinuousClock.now < deadline
+            { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(try String(contentsOf: gate, encoding: .utf8), "ready")
+            var invalid = subA
+            invalid.url = subServer.url(for: "/missing-edit")
+            let edit = Task { try await state.updateSubscription(invalid) }
+            while !state.subscriptionScheduler.hasQueuedTransactionForTesting(subA.id)
+                && ContinuousClock.now < deadline
+            { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(state.subscriptionScheduler.hasQueuedTransactionForTesting(subA.id))
+            try FileManager.default.removeItem(at: gate)
+            do {
+                try await edit.value
+                XCTFail("Expected URL edit to fail")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("404")) }
+            XCTAssertEqual(state.selectedSubscription?.url, subA.url)
+            return await refresh.value
+        }
+        let committed = try await refreshWhileEditFails(subAYamlV2)
+        XCTAssertNil(committed)
+        XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), subAYamlV2)
         let pidA2 = try XCTUnwrap(state.coreState.runningInfo?.pid)
         XCTAssertNotEqual(pidA2, pidA1)
         XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
 
         // 3. HTTP 500 & `-t` invalid remote refreshes preserve running core and disk YAML
-        subServer.setRoute("/subA", status: 500, body: Data("server error".utf8))
-        await state.refreshSubscription(subA.id)
-        XCTAssertEqual(state.coreState.runningInfo?.pid, pidA2)
-        XCTAssertTrue((try storage.readSubscriptionBody(id: subA.id)).contains("SG-03"))
-
-        subServer.setRoute("/subA", status: 200, body: Data(invalidCoreYAML.utf8))
-        await state.refreshSubscription(subA.id)
-        XCTAssertEqual(state.coreState.runningInfo?.pid, pidA2)
-        XCTAssertTrue((try storage.readSubscriptionBody(id: subA.id)).contains("SG-03"))
+        for (status, payload) in [(500, "server error"), (200, invalidCoreYAML)] {
+            subServer.setRoute("/subA", status: status, body: Data(payload.utf8))
+            let error = await state.refreshSubscription(subA.id)
+            XCTAssertNotNil(error)
+            XCTAssertEqual(state.coreState.runningInfo?.pid, pidA2)
+            XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), subAYamlV2)
+        }
 
         // 4. Switch Sub A -> Broken-C rolls back to Sub A while keeping core alive
         try await state.addLocalSubscription(name: "Broken-C", yaml: invalidCoreYAML)
@@ -640,6 +650,26 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertNotNil(switchErr)
         XCTAssertEqual(state.data.selectedSubscriptionID, subA.id)
         XCTAssertEqual(state.coreState.runningInfo?.pid, pidA2)
+
+        let runtimeFailure = try await refreshWhileEditFails(subAYamlV2 + "\nruntime-fail-trigger: true\n")
+        XCTAssertNotNil(runtimeFailure)
+        XCTAssertEqual(state.coreState.runningInfo?.subscriptionID, subA.id)
+        XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), subAYamlV2)
+        var overdue = subA
+        overdue.updatedAt = .distantPast
+        let retry = try XCTUnwrap(state.subscriptionScheduler.nextDueDate(for: overdue))
+        XCTAssertGreaterThan(retry.timeIntervalSinceNow, 59 * 60)
+
+        let stoppedCandidate = subAYamlV2 + "\nslow-reload-trigger: true\n"
+        subServer.setRoute("/subA", body: Data(stoppedCandidate.utf8))
+        let interrupted = Task { await state.refreshSubscription(subA.id, showErrorToast: false) }
+        for _ in 0..<300 where !state.isCoreLifecycleBusy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(state.isCoreLifecycleBusy)
+        await state.stopCore()
+        _ = await interrupted.value
+        XCTAssertFalse(state.coreState.isRunning)
+        XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), stoppedCandidate)
+        XCTAssertEqual(state.subscriptionScheduler.nextDueDate(for: overdue), retry)
 
         // 5. Concurrent double-click refresh dedupe + deleting sibling subscription mid-download
         subServer.setRoute("/subD", body: Data(subAYamlV1.utf8))
@@ -659,6 +689,21 @@ final class EndToEndIntegrationTests: XCTestCase {
         _ = await (r1, r2)
         XCTAssertEqual(subServer.requestCount(for: "/subD"), 1)
         XCTAssertEqual(state.data.subscriptions.first { $0.id == subD.id }?.usage?.uploadBytes, 777)
+        let scheduled = try await state.subscriptionScheduler.withSubscriptionLock(subD.id) {
+            let idx = try XCTUnwrap(state.subscriptions.firstIndex { $0.id == subD.id })
+            state.subscriptions[idx].autoUpdateEnabled = true
+            state.subscriptions[idx].autoUpdateIntervalMinutes = 1
+            state.subscriptions[idx].updatedAt = .distantPast
+            let task = Task { await state.refreshSubscription(subD.id, fromScheduler: true) }
+            for _ in 0..<200 where !state.subscriptionScheduler.hasQueuedTransactionForTesting(subD.id) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(state.subscriptionScheduler.hasQueuedTransactionForTesting(subD.id))
+            state.subscriptions[idx].autoUpdateEnabled = false
+            return task
+        }
+        _ = await scheduled.value
+        XCTAssertEqual(subServer.requestCount(for: "/subD"), 1)
 
         // 6. Meta User-Agent negotiation & HTTP 422 JSON error detail extraction + param edit refetch
         subServer.setDynamicRoute("/v2board-sub") { headers in
@@ -713,31 +758,14 @@ final class EndToEndIntegrationTests: XCTestCase {
                 == true)
     }
 
-    // MARK: - 7. Latency Concurrency Pool, Hot Reload Sync & Scoped Connection Closing
-
     @MainActor
     func testLatencyConcurrencyPoolHotReloadAndScopedConnectionClosing() async throws {
-        let storage = makeTempStorage()
-        try storage.ensureDirectories()
-        let controllerPort = try TestNet.freeLoopbackPort()
-        let mixedPort = try TestNet.freeLoopbackPort()
-
-        let installID = UUID()
-        let binaryURL = storage.coreBinaryURL(engineID: "mihomo", id: installID)
-        try MockMihomoBinary.write(to: binaryURL, options: .init(scopedConnectionsMode: true))
-
-        let state = AppState(storage: storage)
+        let state = AppState(storage: makeTempStorage())
         defer { Task { @MainActor in await state.shutdown() } }
         state.isPopoverVisible = true
-        state.settings.controller.port = controllerPort
         state.settings.controller.secret = "hr-secret"
-        state.settings.proxy.listeners.mixed = ListenerPort(number: mixedPort, enabled: true)
-        state.installations = [
-            CoreInstallation(
-                id: installID, engineID: "mihomo", version: "v1.19.34-test",
-                binaryPath: binaryURL.path, sha256: "hr-sha")
-        ]
-        state.selectedInstallationID = installID
+        try await state.installMockCoreOnFreePorts(options: .init(scopedConnectionsMode: true))
+        let controllerPort = state.settings.controller.port
 
         func fetchStats() async throws -> [String: Any] {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(controllerPort)/test-stats")!)
@@ -755,30 +783,10 @@ final class EndToEndIntegrationTests: XCTestCase {
             _ = try await URLSession.shared.data(for: req)
         }
 
-        let subAYAML = """
-            mode: rule
-            proxies:
-              - { name: Node-1, type: ss }
-              - { name: Node-2, type: ss }
-              - { name: Node-3, type: ss }
-              - { name: Node-4, type: ss }
-              - { name: Node-5, type: ss }
-              - { name: Node-6, type: ss }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [Node-1, Node-2, Node-3, Node-4, Node-5, Node-6] }
-            rules:
-              - MATCH,Proxy
-            """
-        let subBYAML = """
-            mode: rule
-            proxies:
-              - { name: US-01, type: ss }
-              - { name: SG-02, type: ss }
-            proxy-groups:
-              - { name: Proxy, type: select, proxies: [US-01, SG-02] }
-            rules:
-              - MATCH,Proxy
-            """
+        let subAYAML = MockMihomoBinary.subscription(nodes: [
+            "Node-1", "Node-2", "Node-3", "Node-4", "Node-5", "Node-6",
+        ])
+        let subBYAML = MockMihomoBinary.subscription(nodes: ["US-01", "SG-02"])
 
         try await state.addLocalSubscription(name: "Sub-A", yaml: subAYAML)
         let subAID = try XCTUnwrap(state.subscriptions.first?.id)

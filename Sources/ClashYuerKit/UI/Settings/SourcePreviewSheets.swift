@@ -73,8 +73,9 @@ struct SavedTextSheet: View {
             if let age = ctx.ageIdentityKey {
                 feed("age:\(age)")
             }
-            if let ids = ctx.enabledOverrideIDs {
-                feed("ids:\(ids.map(\.uuidString).joined(separator: ","))")
+            if let edits = ctx.bindingEdits {
+                feed("originalIDs:\(edits.original.map(\.uuidString).joined(separator: ","))")
+                feed("editedIDs:\(edits.edited.map(\.uuidString).joined(separator: ","))")
             }
             if let inline = ctx.inlineOverrideYAML {
                 feed("inline:\(inline)")
@@ -156,6 +157,7 @@ struct SavedTextSheet: View {
             loading = true
             let preview = await ConfigPreviewReader.readSubscriptionPreview(
                 id: subscription.id, state: state, context: previewContext)
+            guard !Task.isCancelled else { return }
             rawText = preview.rawText
             compiledText = preview.compiledText
             loading = false

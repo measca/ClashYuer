@@ -50,8 +50,15 @@ final class CoreUpgradeController {
     ) async -> String? {
         guard !isDownloading, let state else { return nil }
         isDownloading = true
+        defer {
+            isDownloading = false
+            downloadProgress = nil
+        }
         downloadGeneration &+= 1
         let downloadGen = downloadGeneration
+        let stopGeneration = state.coreOps.stopGeneration
+        let initialSubscription = state.selectedSubscriptionID
+        let initialInstallation = state.selectedInstallationID
         downloadProgress = 0
         state.lastError = nil
         let driver = state.coreManager.driver
@@ -68,7 +75,7 @@ final class CoreUpgradeController {
                 runningListeners: state.coreState.runningInfo?.listeners
             ) { [weak self] fraction in
                 Task { @MainActor [weak self] in
-                    guard let self, self.downloadGeneration == downloadGen else { return }
+                    guard let self, self.isDownloading, self.downloadGeneration == downloadGen else { return }
                     self.downloadProgress = fraction
                 }
             }
@@ -101,9 +108,13 @@ final class CoreUpgradeController {
         }
 
         if downloadGeneration == downloadGen { downloadProgress = nil }
-        isDownloading = false
         if let downloadError { return downloadError }
         guard let record = installedRecord else { return nil }
+        guard !Task.isCancelled, !state.isShuttingDown, !state.coreOps.stopRequested,
+            state.coreOps.stopGeneration == stopGeneration,
+            state.selectedSubscriptionID == initialSubscription,
+            state.selectedInstallationID == initialInstallation
+        else { return CoreOperationCoordinator.abortedSyncError }
 
         let previousInstallationID = state.selectedInstallationID
         var switchError: String?
@@ -156,17 +167,17 @@ final class CoreUpgradeController {
             state.installations.contains(where: { $0.id == id })
         else { return nil }
         let previous = state.selectedInstallationID
+        let recovery = CoreRecoveryPoint(state: state)
         state.selectedInstallationID = id
         state.saveData()
         if state.coreState.isRunning || state.coreOps.isLocked {
             let err = await state.syncRunningCoreIfNeeded(showErrorToast: showErrorToast)
-            if err != nil
-                || (!state.coreOps.isShuttingDown
-                    && state.coreState.isRunning
-                    && state.coreState.runningInfo?.installationID != id)
+            if state.selectedInstallationID == id,
+                err != nil || (state.coreState.isRunning && state.coreState.runningInfo?.installationID != id)
             {
                 state.selectedInstallationID = previous
                 state.saveData()
+                if let err { return await recovery.recover(after: err, in: state) }
             }
             return err
         }

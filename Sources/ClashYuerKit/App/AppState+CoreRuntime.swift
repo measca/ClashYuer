@@ -14,7 +14,8 @@ extension AppState {
         await performCoreStartOrSync(skipIfUnchanged: false, showErrorToast: showErrorToast)
     }
 
-    func stopCore() async {
+    @discardableResult
+    func stopCore(forNetworkRecovery: Bool = false) async -> String? {
         coreOps.pushStopRequest()
         defer { coreOps.popStopRequest() }
         await coreManager.requestPreemptiveStop()
@@ -22,24 +23,42 @@ extension AppState {
         if !coreOps.tryAcquire() {
             let deadline = ContinuousClock.now + .seconds(15)
             while !coreOps.tryAcquire() {
-                guard !isShuttingDown, !Task.isCancelled, ContinuousClock.now < deadline else { return }
+                guard !isShuttingDown, !Task.isCancelled, ContinuousClock.now < deadline else {
+                    return CoreOperationCoordinator.abortedSyncError
+                }
                 await coreOps.waitUntilIdle(timeout: .seconds(1))
             }
         }
         coreOps.pendingValidatedCompile = nil
-        networkManager.reachability.lastObservedTunIPv6Available = nil
         defer { coreOps.release() }
 
-        _ = await runCoreBusy {
+        return await runCoreBusy {
+            if self.coreState.isRunning {
+                do {
+                    try await self.networkManager.clearSystemProxyBeforeStoppingCore(
+                        forNetworkRecovery: forNetworkRecovery)
+                } catch {
+                    let message = self.tr(
+                        "系统代理恢复待确认，可重试停止内核。",
+                        "System proxy restoration is unconfirmed. Retry stopping the core.")
+                    throw AppError.helper("\(message)\n\(error.localizedDescription)")
+                }
+            }
+            self.networkManager.reachability.lastObservedTunIPv6Available = nil
             self.proxySession.cancelActiveTasks()
             self.telemetry.stopAllStreams()
             await self.coreManager.stop()
+            self.coreOps.completedStopGeneration = self.coreOps.stopGeneration
             self.handleCoreStateChange(.stopped)
-            await self.networkManager.cleanupAll()
             self.proxySession.releaseTransientData()
             self.telemetry.resetLiveMetrics()
             MemoryReclamation.shared.notify(.coreStopped)
             self.appendLog(.info, "Core stopped.")
+            if forNetworkRecovery {
+                try await self.networkManager.restoreAll()
+            } else if let cleanupError = await self.networkManager.cleanupAll() {
+                throw AppError.helper(cleanupError)
+            }
         }
     }
 
@@ -153,8 +172,9 @@ extension AppState {
         let engineDriver = coreManager.driver
 
         return try await Task.detached(priority: .userInitiated) {
+            try storageRef.requireReadableInlineOverride(for: subID)
             let body = try storageRef.readSubscriptionBody(id: subID)
-            var yamls = orderedOverrideIDs.map { storageRef.readOverrideBody(id: $0) }
+            var yamls = try orderedOverrideIDs.map { try storageRef.readRequiredOverrideBody(id: $0) }
             if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 yamls.append(inlineYAML)
             }
@@ -548,59 +568,67 @@ extension AppState {
     // MARK: - Live Hot Patching & Core Maintenance
 
     func setMode(_ mode: CoreMode) async {
-        let previousPreference = settings.mode
-        let previousRunning = coreState.runningInfo
-        let previousEffectiveMode = previousRunning?.observedConfig.mode ?? previousPreference
-        coreOps.modePatchGeneration &+= 1
-        let patchGen = coreOps.modePatchGeneration
-
-        settings.mode = mode
-        if let info = previousRunning, info.observedConfig.mode != mode {
-            coreState = .running(info.with(observedConfig: info.observedConfig.with(mode: mode)))
-        }
-
-        guard let runningAtStart = coreState.runningInfo else {
-            coreOps.lastSyncedSettings.mode = mode
-            saveData()
-            return
-        }
-        guard let session = await coreManager.session() else {
-            if coreOps.modePatchGeneration == patchGen {
-                settings.mode = previousPreference
-                if let prev = previousRunning, coreState.runningInfo?.pid == prev.pid {
-                    coreState = .running(prev)
+        let stopGeneration = coreOps.stopGeneration
+        await coreOps.settingsGate.withLockUncancellable {
+            guard !isShuttingDown, !coreOps.stopRequested, !Task.isCancelled,
+                coreOps.stopGeneration == stopGeneration
+            else { return }
+            let previous = settings
+            let previousRunning = coreState.runningInfo
+            let effectiveMode = previousRunning?.observedConfig.mode ?? previous.mode
+            coreOps.modePatchGeneration &+= 1
+            let generation = coreOps.modePatchGeneration
+            @MainActor func checkGeneration() throws {
+                guard !isShuttingDown, !Task.isCancelled, coreOps.stopGeneration == stopGeneration,
+                    coreOps.modePatchGeneration == generation
+                else { throw AppError.cancelled }
+            }
+            let session = await coreManager.session()
+            guard coreOps.modePatchGeneration == generation, previousRunning == nil || session != nil else {
+                return
+            }
+            var patched = false
+            coreOps.settingsForBackgroundSaves = previous
+            defer { coreOps.settingsForBackgroundSaves = nil }
+            do {
+                settings.mode = mode
+                if let info = previousRunning, let session {
+                    coreState = .running(info.with(observedConfig: info.observedConfig.with(mode: mode)))
+                    try await session.setMode(mode)
+                    patched = true
+                    try checkGeneration()
+                    await syncHotPatchedRunningConfig(session: session)
                 }
-            }
-            return
-        }
-        do {
-            try await session.setMode(mode)
-            if previousEffectiveMode != mode && settings.general.autoCloseConnections {
-                try? await session.closeAllConnections()
-            }
-            guard coreOps.modePatchGeneration == patchGen else { return }
-            if let latestInfo = await coreManager.currentState().runningInfo,
-                latestInfo.pid == runningAtStart.pid
-            {
-                let patchedObserved = latestInfo.observedConfig.with(mode: mode)
-                if let synced = await coreManager.updateActiveCompiledSHA(observedConfig: patchedObserved),
-                    synced.info.pid == runningAtStart.pid,
-                    coreOps.modePatchGeneration == patchGen
+                try checkGeneration()
+                try await confirmSettingsSave()
+                try checkGeneration()
+                coreOps.lastSyncedSettings.mode = mode
+                if let session, effectiveMode != mode, settings.general.autoCloseConnections {
+                    try? await session.closeAllConnections()
+                }
+            } catch {
+                settings.mode = previous.mode
+                coreOps.settingsForBackgroundSaves = settings
+                var message = error.localizedDescription
+                if coreOps.modePatchGeneration == generation, let info = previousRunning,
+                    coreState.runningInfo?.pid == info.pid
                 {
-                    coreOps.lastStateSequence = max(coreOps.lastStateSequence, synced.sequence)
-                    coreState = .running(synced.info)
+                    if patched, let session {
+                        do {
+                            try await session.setMode(effectiveMode)
+                            await syncHotPatchedRunningConfig(session: session)
+                        } catch { message += "\n" + error.localizedDescription }
+                    } else {
+                        coreState = .running(info)
+                    }
+                }
+                do { try await confirmSettingsSave() } catch {
+                    if message != error.localizedDescription { message += "\n" + error.localizedDescription }
+                }
+                if message != CoreOperationCoordinator.abortedSyncError {
+                    reportError(AppError.coreProcessFailed(message))
                 }
             }
-            coreOps.lastSyncedSettings.mode = mode
-            saveData()
-        } catch {
-            if coreOps.modePatchGeneration == patchGen {
-                settings.mode = previousPreference
-                if let prev = previousRunning, coreState.runningInfo?.pid == prev.pid {
-                    coreState = .running(prev)
-                }
-            }
-            reportError(error)
         }
     }
 

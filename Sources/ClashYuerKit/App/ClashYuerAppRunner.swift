@@ -287,6 +287,13 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let (core, net) = appState.prepareShutdown()
+        Task { @MainActor in
+            await appState.persistFinalState()
+            stopServicesForTermination(core: core, net: net)
+        }
+    }
+
+    private func stopServicesForTermination(core: CoreManager, net: SystemNetworkManager) {
         let completionGate = Mutex(false)
         let finishOnMain: @Sendable () -> Void = { [weak self] in
             let first = completionGate.withLock { fired -> Bool in
@@ -307,7 +314,7 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
             await core.markShuttingDown()
             // Race `core.stop()` against a 3.5s cap using an unstructured detached task rather than
             // `withTaskGroup` (which implicitly awaits blocked child tasks before exiting scope),
-            // guaranteeing `net.cleanupAll()` ALWAYS restores system proxy / DNS / TUN before exit.
+            // so final network cleanup gets a chance even if the core does not stop in time.
             let stopRace = Mutex<(done: Bool, cont: CheckedContinuation<Void, Never>?)>((false, nil))
             let finishStopRace: @Sendable () -> Void = {
                 let cont = stopRace.withLock { state -> CheckedContinuation<Void, Never>? in
@@ -340,7 +347,7 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
             stopTimeout.cancel()
             stopWorker.cancel()
 
-            await net.cleanupAll()
+            await net.cleanupAll(finalShutdown: true)
             finishOnMain()
         }
         Task.detached(priority: .userInitiated) {

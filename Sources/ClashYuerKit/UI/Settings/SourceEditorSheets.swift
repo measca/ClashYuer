@@ -468,7 +468,10 @@ struct SourceEditorSheet: View {
                 state: state, subscription: subscription,
                 displayName: trimmedName.isEmpty ? subscription.name : trimmedName,
                 previewContext: SubscriptionPreviewContext(
-                    ageIdentityKey: isRemote ? ageKey : nil, enabledOverrideIDs: boundOverrideIDs,
+                    ageIdentityKey: isRemote ? ageKey : nil,
+                    bindingEdits: .init(
+                        original: initialSnapshot?.boundOverrideIDs ?? subscription.enabledOverrideIDs,
+                        edited: boundOverrideIDs),
                     inlineOverrideYAML: inlineDraft.currentText, settings: previewSettings),
                 hasUnsavedChanges: hasChanges || hasWindowDraftChanges)
         }
@@ -698,16 +701,16 @@ struct SourceEditorSheet: View {
         updated.enabledOverrideIDs = boundOverrideIDs
 
         do {
+            var reloadedYAML: String?
             if !isRemote && hasExternalSourceChanges {
                 let storageRef = state.storage
                 let subID = subscription.id
-                let reloadedYAML = try await Task.detached(priority: .userInitiated) {
+                reloadedYAML = try await Task.detached(priority: .userInitiated) {
                     try storageRef.readSubscriptionBody(id: subID)
                 }.value
-                try await state.updateSubscription(updated, localYAML: reloadedYAML)
-            } else {
-                try await state.updateSubscription(updated)
             }
+            try await state.updateSubscription(
+                updated, localYAML: reloadedYAML, originalBindingIDs: initialSnapshot?.boundOverrideIDs)
             dismiss()
         } catch {
             errorText = error.localizedDescription

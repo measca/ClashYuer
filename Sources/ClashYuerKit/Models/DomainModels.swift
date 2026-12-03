@@ -54,6 +54,58 @@ struct Subscription: Identifiable, Codable, Equatable, Sendable {
     var usage: SubscriptionUsage?
     var websiteURL: URL?
 
+    func rebasingBindings(from base: [UUID], onto latest: Subscription, in library: [OverrideItem]) -> Self {
+        let known = Set(library.map(\.id))
+        let edited = enabledOverrideIDs.filter(known.contains)
+        let live = latest.enabledOverrideIDs.filter(known.contains)
+        var result = self
+        if base == latest.enabledOverrideIDs || enabledOverrideIDs == base {
+            result.enabledOverrideIDs = base == latest.enabledOverrideIDs ? edited : live
+            return result
+        }
+        let before = Set(base)
+        let liveSet = Set(live)
+        let editedSet = Set(edited)
+        let shared = before.intersection(editedSet).intersection(liveSet)
+        if edited.filter(shared.contains) == base.filter(shared.contains) {
+            // The editor retained the original order. Keep any intervening reorder or restoration.
+            let retained = live.filter { !before.contains($0) || editedSet.contains($0) }
+            result.enabledOverrideIDs = Self.insertingMissingBindings(
+                from: edited, to: retained, including: editedSet.subtracting(before),
+                unanchoredAt: retained.count)
+        } else {
+            let reordered = edited.filter { !before.contains($0) || liveSet.contains($0) }
+            result.enabledOverrideIDs = Self.insertingMissingBindings(
+                from: live, to: reordered, including: liveSet.subtracting(before))
+        }
+        return result
+    }
+
+    static func insertingMissingBindings(
+        from original: [UUID], to current: [UUID], including addedIDs: Set<UUID>, unanchoredAt: Int = 0
+    ) -> [UUID] {
+        guard !addedIDs.isEmpty else { return current }
+        let positions = Dictionary(
+            current.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        // Anchor missing bindings beside surviving original neighbors without reordering current edits.
+        var insertion = original.lazy.compactMap { positions[$0] }.first ?? unanchoredAt
+        var additions: [Int: [UUID]] = [:]
+        for id in original {
+            if let position = positions[id] {
+                insertion = position + 1
+            } else if addedIDs.contains(id) {
+                additions[insertion, default: []].append(id)
+            }
+        }
+        var result: [UUID] = []
+        for (index, id) in current.enumerated() {
+            if let restored = additions[index] { result.append(contentsOf: restored) }
+            result.append(id)
+        }
+        if let trailing = additions[current.count] { result.append(contentsOf: trailing) }
+        return result
+    }
+
     var effectiveAutoUpdateIntervalMinutes: Int? {
         guard kind == .remote, autoUpdateEnabled else { return nil }
         if autoUpdateIntervalMinutes > 0 { return autoUpdateIntervalMinutes }

@@ -5,6 +5,16 @@ import Foundation
 import Network
 import Synchronization
 
+protocol SystemProxyPreferences: Sendable {
+    func setSystemProxy(_ fields: HelperProxyFields) async throws
+    func clearSystemProxy(force: Bool, timeoutSeconds: Double) async throws
+    func cleanupShutdown(
+        corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool, timeoutSeconds: Double)
+        async throws
+}
+
+extension HelperClient: SystemProxyPreferences {}
+
 /// Coordinates macOS system proxy (Manual or local PAC server), automatic DNS, TUN FD handoff,
 /// and core crash-cleanup registration via `HelperClient`.
 ///
@@ -15,42 +25,47 @@ actor SystemNetworkManager {
     nonisolated let reachability = NetworkReachabilityMonitor()
     private let gate = AsyncSerialGate()
     private let helper: HelperClient
+    private let proxyPreferences: any SystemProxyPreferences
     private let pacServer: PACServer
     private let storage: AppStorage
     private let onHelperLog: (@Sendable (LogLevel, String) -> Void)?
 
     private var activeTunSessionID: UUID?
     private var registeredCorePID: Int32?
-    private var proxyApplied = false
+    private var mayHaveProxyOverride = false
     private var appliedProxyMode: ProxyMode?
-    private var dnsApplied = false
+    private var mayHaveDNSOverride = false
     private var lastLeaseEpoch: UInt64 = 0
+    private var cleanupUnconfirmed = false
 
     init(
         helper: HelperClient = HelperClient(),
+        proxyPreferences: (any SystemProxyPreferences)? = nil,
         pacServer: PACServer = PACServer(),
         storage: AppStorage,
         onHelperLog: (@Sendable (LogLevel, String) -> Void)? = nil
     ) {
         self.helper = helper
+        self.proxyPreferences = proxyPreferences ?? helper
         self.pacServer = pacServer
         self.storage = storage
         self.onHelperLog = onHelperLog
     }
 
-    func applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
+    func applySystemProxy(
+        settings: SystemProxySettings, listeners: ListenerSettings, restoringAfterFailedWrite: Bool = false
+    ) async throws {
         try await gate.withLock {
-            try await self._applySystemProxy(settings: settings, listeners: listeners)
+            if settings.enabled {
+                try await self._applySystemProxy(settings: settings, listeners: listeners)
+            } else {
+                try await self.clearAppliedSystemProxy(checkHelper: restoringAfterFailedWrite)
+            }
         }
     }
 
     private func _applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
-        guard settings.enabled else {
-            await _clearSystemProxy(timeoutSeconds: 10, force: false)
-            return
-        }
         guard listeners.hasProxyListener else {
-            await pacServer.stop()
             throw AppError.notConfigured(
                 "Enable at least one HTTP, SOCKS, or Mixed port before enabling System Proxy.")
         }
@@ -71,7 +86,7 @@ actor SystemNetworkManager {
                 bypass: settings.bypass)
 
         case .pac:
-            let template = storage.readPACScript()
+            let template = try storage.readPACScript()
             let pacURL = try await pacServer.start(template: template, listeners: listeners)
             fields = HelperProxyFields(
                 pacEnabled: true,
@@ -79,57 +94,51 @@ actor SystemNetworkManager {
                 bypass: [])
         }
         do {
-            try await helper.setSystemProxy(fields)
+            try await proxyPreferences.setSystemProxy(fields)
             lastLeaseEpoch = await helper.activeConnectionEpoch()
             // Stop PACServer AFTER switching SCPreferences to manual so a failed Helper write never leaves
             // macOS pointing at a dead local PAC port (`[5.3]`).
             if settings.mode == .manual {
                 await pacServer.stop()
             }
-            proxyApplied = true
+            mayHaveProxyOverride = true
             appliedProxyMode = settings.mode
         } catch {
-            if settings.mode == .pac && appliedProxyMode != .pac {
-                await pacServer.stop()
-            }
+            // A failed acknowledgement can follow a committed write. Keep the PAC URL usable
+            // until a confirmed clear or replacement establishes what macOS is using.
+            mayHaveProxyOverride = true
             onHelperLog?(.error, "Failed to apply system proxy: \(error.localizedDescription)")
             throw error
         }
     }
 
-    func clearSystemProxy(timeoutSeconds: Double = 10, force: Bool = false) async {
-        await gate.withLockUncancellable {
-            await self._clearSystemProxy(timeoutSeconds: timeoutSeconds, force: force)
+    func clearSystemProxyBeforeStoppingCore(forNetworkRecovery: Bool = false) async throws {
+        try await gate.withLock {
+            try await self.clearAppliedSystemProxy(force: forNetworkRecovery)
         }
     }
 
     /// Disconnects XPC ONLY when zero network overrides, TUN sessions, or registered core processes remain active (`[1.1]`).
     private func disconnectHelperIfIdle() async {
-        guard activeTunSessionID == nil && !proxyApplied && !dnsApplied && registeredCorePID == nil else {
+        guard
+            activeTunSessionID == nil && !mayHaveProxyOverride && !mayHaveDNSOverride
+                && registeredCorePID == nil
+        else {
             return
         }
         await helper.disconnect()
+        lastLeaseEpoch = 0
     }
 
-    private func _clearSystemProxy(timeoutSeconds: Double, force: Bool, disconnectIfIdle: Bool = true) async {
+    private func clearAppliedSystemProxy(checkHelper: Bool = false, force: Bool = false) async throws {
+        let isServingPAC = await pacServer.currentURL != nil
+        if checkHelper || mayHaveProxyOverride || isServingPAC {
+            try await proxyPreferences.clearSystemProxy(force: force, timeoutSeconds: 10)
+        }
         await pacServer.stop()
-        guard force || proxyApplied else {
-            appliedProxyMode = nil
-            if disconnectIfIdle {
-                await disconnectHelperIfIdle()
-            }
-            return
-        }
-        do {
-            try await helper.clearSystemProxy(force: force, timeoutSeconds: timeoutSeconds)
-            proxyApplied = false
-            appliedProxyMode = nil
-            if disconnectIfIdle {
-                await disconnectHelperIfIdle()
-            }
-        } catch {
-            onHelperLog?(.warning, "Failed to clear system proxy: \(error.localizedDescription)")
-        }
+        mayHaveProxyOverride = false
+        appliedProxyMode = nil
+        await disconnectHelperIfIdle()
     }
 
     func reloadPAC(
@@ -150,10 +159,11 @@ actor SystemNetworkManager {
         listeners: ListenerSettings,
         applyLive: Bool
     ) async throws {
-        let rendered = PACServer.render(template: template, listeners: listeners)
         try Task.checkCancellation()
+        try PACServer.validateSize(template)
+        let rendered = PACServer.render(template: template, listeners: listeners)
         try PACServer.validate(script: rendered)
-        let previousTemplate = storage.readPACScript()
+        let previousTemplate = try storage.readPACScript()
         try await storage.writePACScriptAsync(template)
         if applyLive {
             do {
@@ -173,9 +183,9 @@ actor SystemNetworkManager {
         skipValidation: Bool,
         forceCacheBust: Bool
     ) async throws {
-        let template = storage.readPACScript()
+        let template = try storage.readPACScript()
         let previousURL = await pacServer.currentURL
-        if proxyApplied, appliedProxyMode == .pac, listeners.hasProxyListener {
+        if mayHaveProxyOverride, appliedProxyMode == .pac, listeners.hasProxyListener {
             let pacURL: URL
             if previousURL == nil {
                 pacURL = try await pacServer.start(template: template, listeners: listeners)
@@ -194,7 +204,7 @@ actor SystemNetworkManager {
                     pacEnabled: true,
                     pacURL: pacURL,
                     bypass: [])
-                try await helper.setSystemProxy(fields)
+                try await proxyPreferences.setSystemProxy(fields)
                 lastLeaseEpoch = await helper.activeConnectionEpoch()
             }
         } else {
@@ -218,14 +228,15 @@ actor SystemNetworkManager {
             do {
                 try await helper.setDNS(effective)
                 lastLeaseEpoch = await helper.activeConnectionEpoch()
-                dnsApplied = true
+                mayHaveDNSOverride = true
             } catch {
+                mayHaveDNSOverride = true
                 onHelperLog?(.warning, "Failed to apply Auto-DNS: \(error.localizedDescription)")
             }
-        } else if dnsApplied {
+        } else if mayHaveDNSOverride {
             do {
                 try await helper.clearDNS(force: false)
-                dnsApplied = false
+                mayHaveDNSOverride = false
                 await disconnectHelperIfIdle()
             } catch {
                 onHelperLog?(.warning, "Failed to clear Auto-DNS: \(error.localizedDescription)")
@@ -314,14 +325,9 @@ actor SystemNetworkManager {
         }
     }
 
-    private func _closeTun(
-        matchingSessionID: UUID?, timeoutSeconds: Double, disconnectIfIdle: Bool = true
-    ) async {
-        let targetID = matchingSessionID ?? activeTunSessionID
-        guard let id = targetID else {
-            if disconnectIfIdle {
-                await disconnectHelperIfIdle()
-            }
+    private func _closeTun(matchingSessionID: UUID?, timeoutSeconds: Double) async {
+        guard let id = matchingSessionID ?? activeTunSessionID else {
+            await disconnectHelperIfIdle()
             return
         }
         do {
@@ -329,26 +335,26 @@ actor SystemNetworkManager {
             if activeTunSessionID == id {
                 activeTunSessionID = nil
             }
-            if disconnectIfIdle {
-                await disconnectHelperIfIdle()
-            }
+            await disconnectHelperIfIdle()
         } catch {
             onHelperLog?(.warning, "Failed to close TUN session: \(error.localizedDescription)")
         }
     }
 
-    /// Reset cached local ownership flags when XPC session drops unexpectedly before full resync (`[1.3]`).
-    /// Serialized on `gate` and guarded by `lastLeaseEpoch` so stale interruptions never wipe newer leases.
-    func handleHelperSessionInterrupted(epoch: UInt64? = nil) async {
+    /// An XPC interruption invalidates its live TUN handles. Only a successful clear confirms
+    /// that the persistent proxy and DNS settings no longer need restoration.
+    @discardableResult
+    func handleHelperSessionInterrupted(epoch: UInt64? = nil) async -> Bool {
         await gate.withLockUncancellable {
-            if let epoch, epoch < self.lastLeaseEpoch {
-                return
+            if let epoch, epoch != self.lastLeaseEpoch {
+                return false
             }
-            self.activeTunSessionID = nil
-            self.registeredCorePID = nil
-            self.proxyApplied = false
-            self.appliedProxyMode = nil
-            self.dnsApplied = false
+            self.lastLeaseEpoch = 0
+            if !self.cleanupUnconfirmed {
+                self.activeTunSessionID = nil
+                self.registeredCorePID = nil
+            }
+            return true
         }
     }
 
@@ -356,65 +362,69 @@ actor SystemNetworkManager {
     /// made by the user while ClashYuer was offline are never clobbered on next launch.
     func restoreResidualOnLaunch(timeoutSeconds: Double = 8) async throws {
         try await gate.withLock {
-            await self.pacServer.stop()
             try await self.helper.cleanupShutdown(
                 corePID: nil,
                 tunSessionID: nil,
                 clearProxy: true,
                 clearDNS: true,
                 timeoutSeconds: timeoutSeconds)
-            self.activeTunSessionID = nil
-            self.registeredCorePID = nil
-            self.proxyApplied = false
-            self.appliedProxyMode = nil
-            self.dnsApplied = false
-            await self.helper.disconnect()
+            await self.finishNetworkCleanup()
         }
     }
 
     func restoreAll(timeoutSeconds: Double = 10) async throws {
         try await gate.withLock {
-            await self.pacServer.stop()
             try await self.helper.restoreAll(timeoutSeconds: timeoutSeconds)
-            self.activeTunSessionID = nil
-            self.registeredCorePID = nil
-            self.proxyApplied = false
-            self.appliedProxyMode = nil
-            self.dnsApplied = false
-            await self.helper.disconnect()
+            await self.finishNetworkCleanup()
         }
     }
 
-    func cleanupAll() async {
+    @discardableResult
+    func cleanupAll(finalShutdown: Bool = false) async -> String? {
         await gate.withLockUncancellable {
-            await self.pacServer.stop()
-            let pid = self.registeredCorePID
-            let tunID = self.activeTunSessionID
-            let needProxyClear = self.proxyApplied
-            let needDNSClear = self.dnsApplied
+            // An interrupted core start can already be cancelled. Finish its cleanup while holding the gate.
+            await Task { await self.cleanupStoppedCore(finalShutdown: finalShutdown) }.value
+        }
+    }
 
-            self.registeredCorePID = nil
-            self.activeTunSessionID = nil
-            self.proxyApplied = false
-            self.appliedProxyMode = nil
-            self.dnsApplied = false
-
-            if pid != nil || tunID != nil || needProxyClear || needDNSClear {
+    private func cleanupStoppedCore(finalShutdown: Bool) async -> String? {
+        let servingPAC = await pacServer.currentURL != nil
+        let clearProxy = mayHaveProxyOverride || servingPAC
+        var failure: String?
+        if registeredCorePID != nil || activeTunSessionID != nil || clearProxy || mayHaveDNSOverride {
+            for attempt in 0..<(finalShutdown ? 1 : 2) {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(150)) }
                 do {
-                    try await self.helper.cleanupShutdown(
-                        corePID: pid,
-                        tunSessionID: tunID,
-                        clearProxy: needProxyClear,
-                        clearDNS: needDNSClear,
-                        timeoutSeconds: 5)
+                    try await proxyPreferences.cleanupShutdown(
+                        corePID: registeredCorePID, tunSessionID: activeTunSessionID,
+                        clearProxy: clearProxy, clearDNS: mayHaveDNSOverride, timeoutSeconds: 5)
+                    failure = nil
+                    break
                 } catch {
-                    self.onHelperLog?(
-                        .warning,
-                        "Failed to clean up Helper session on shutdown: \(error.localizedDescription)")
+                    failure = error.localizedDescription
                 }
             }
-            await self.helper.disconnect()
         }
+        if let failure {
+            onHelperLog?(.warning, "Failed to restore Helper network settings: \(failure)")
+            cleanupUnconfirmed = true
+            if !finalShutdown { return failure }
+        }
+        await finishNetworkCleanup()
+        return failure
+    }
+
+    private func finishNetworkCleanup() async {
+        // On final exit a failed clear is retried by the Helper when the XPC owner disconnects.
+        await helper.disconnect()
+        await pacServer.stop()
+        activeTunSessionID = nil
+        registeredCorePID = nil
+        mayHaveProxyOverride = false
+        appliedProxyMode = nil
+        mayHaveDNSOverride = false
+        cleanupUnconfirmed = false
+        lastLeaseEpoch = 0
     }
 
     func helperStatus() async throws -> HelperStatus {

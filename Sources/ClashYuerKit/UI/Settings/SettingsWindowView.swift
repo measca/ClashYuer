@@ -73,9 +73,8 @@ struct SettingsWindowView: View {
         dirtyTabs.union(Set(pendingAddressEditors.values))
     }
 
-    private var hasUnsavedWindowState: Bool {
-        !modifiedOrPendingTabs.isEmpty || !rawFieldErrors.isEmpty
-    }
+    private var hasPendingEdits: Bool { !modifiedOrPendingTabs.isEmpty || !rawFieldErrors.isEmpty }
+    private var hasUnsavedWindowState: Bool { isSaving || hasPendingEdits }
 
     private var effectivePreviewSettings: AppSettings {
         guard didLoadDraft else { return state.settings }
@@ -250,7 +249,7 @@ struct SettingsWindowView: View {
     private func installCloseGuard() {
         let guardBox = closeGuard
         let actions = windowActions
-        actions?.shouldClose = { [weak guardBox, weak actions] window in
+        actions?.shouldClose = { [weak guardBox, weak actions, weak state] window in
             guard let guardBox,
                 !guardBox.allowCloseWithoutPrompt,
                 guardBox.hasUnsavedState
@@ -270,11 +269,13 @@ struct SettingsWindowView: View {
             alert.beginSheetModal(for: window) { [weak guardBox, weak actions] response in
                 Task { @MainActor in
                     guard let guardBox else { return }
-                    guardBox.isConfirmingUnsavedClose = false
                     if response == .alertSecondButtonReturn {
+                        await state?.coreOps.discardSettingsWindowSaveAndWait()
                         guardBox.allowCloseWithoutPrompt = true
+                        guardBox.isConfirmingUnsavedClose = false
                         window.close()
                     } else {
+                        guardBox.isConfirmingUnsavedClose = false
                         actions?.onClosePromptCancelled?()
                     }
                 }
@@ -450,7 +451,7 @@ struct SettingsWindowView: View {
                         isPresented: $showingValidationPopover)
                 }
                 Button {
-                    Task { await commitAllDirtyTabs() }
+                    state.coreOps.startSettingsWindowSave { await commitAllDirtyTabs() }
                 } label: {
                     Text(saveButtonTitle).contentTransition(.opacity)
                 }
@@ -496,24 +497,12 @@ struct SettingsWindowView: View {
         candidate.controller = draft.controller
 
         let settingsChanged = candidate != previous
-        let pacChanged = pacDraft.isDirty
+        let submittedPAC = pacDraft.isDirty ? pacDraft.currentScript : nil
         let overridesChanged = overridesDraft.isDirty
 
         if settingsChanged {
             do {
                 try candidate.validate()
-            } catch {
-                state.reportError(error, showToast: false)
-                presentLocalError(error)
-                return
-            }
-        }
-
-        let previousPAC = pacDraft.previousSavedScript
-        if pacChanged {
-            do {
-                try await state.savePACScript(pacDraft.currentScript)
-                pacDraft.markSaved()
             } catch {
                 state.reportError(error, showToast: false)
                 presentLocalError(error)
@@ -531,10 +520,6 @@ struct SettingsWindowView: View {
                     draft.general.launchAtLogin = false
                 }
             } catch {
-                if pacChanged {
-                    try? await state.savePACScript(previousPAC)
-                    pacDraft.restoreSavedSnapshot(previousPAC)
-                }
                 candidate.general.launchAtLogin = previous.general.launchAtLogin
                 draft.general.launchAtLogin = previous.general.launchAtLogin
                 state.reportError(error, showToast: false)
@@ -546,22 +531,24 @@ struct SettingsWindowView: View {
         isCommittingSettings = true
         defer { isCommittingSettings = false }
 
-        func rollbackSideEffects() async {
+        func rollbackChanges(_ staged: OverridesDraftModel.StagedCommit? = nil) async
+            -> (overrides: String?, loginItem: String?)
+        {
+            var errors: (overrides: String?, loginItem: String?) = (nil, nil)
+            do { try await staged?.rollback() } catch { errors.overrides = error.localizedDescription }
             if loginItemChanged {
                 do {
                     try SystemServices.setLoginItemEnabled(previous.general.launchAtLogin)
                     state.settings.general.launchAtLogin = previous.general.launchAtLogin
                 } catch {
+                    errors.loginItem = error.localizedDescription
                     let actualEnabled = SystemServices.isLoginItemEnabled()
                     state.settings.general.launchAtLogin = actualEnabled
                     draft.general.launchAtLogin = actualEnabled
                 }
                 state.saveData()
             }
-            if pacChanged {
-                try? await state.savePACScript(previousPAC)
-                pacDraft.restoreSavedSnapshot(previousPAC)
-            }
+            return errors
         }
 
         var stagedOverrides: OverridesDraftModel.StagedCommit?
@@ -571,35 +558,37 @@ struct SettingsWindowView: View {
                     into: state,
                     candidateSettings: settingsChanged ? candidate : nil)
             } catch {
-                await rollbackSideEffects()
-                state.reportError(error, showToast: false)
-                presentLocalError(error)
+                let errors = await rollbackChanges()
+                let message = [error.localizedDescription, errors.loginItem].compactMap { $0 }.joined(
+                    separator: "\n")
+                presentLocalError(state.reportError(AppError.storage(message), showToast: false))
                 return
             }
         }
 
-        let syncErr: String?
-        if settingsChanged {
-            state.settings = candidate
-            syncErr = await state.saveSettingsAndSyncCore(
-                forceCoreSync: stagedOverrides?.activeOverridesChanged ?? false,
-                showErrorToast: false,
-                showSavedToast: false)
-        } else if let stagedOverrides, stagedOverrides.activeOverridesChanged {
-            syncErr = await state.syncRunningCoreIfNeeded(showErrorToast: false)
-        } else {
-            syncErr = nil
-        }
+        let syncErr = await state.saveSettingsAndSyncCore(
+            applying: { current in
+                candidate.systemProxy.enabled = current.systemProxy.enabled
+                candidate.tunEnabled = current.tunEnabled
+                candidate.mode = current.mode
+                if candidate.proxy.logLevel == previous.proxy.logLevel {
+                    candidate.proxy.logLevel = current.proxy.logLevel
+                }
+                current = candidate
+            },
+            forceCoreSync: stagedOverrides?.activeOverridesChanged ?? false,
+            pacScript: submittedPAC,
+            showErrorToast: false,
+            showSavedToast: false, fromSettingsWindow: true,
+            rollbackStagedChanges: { await rollbackChanges(stagedOverrides) })
         state.coreOps.pendingValidatedCompile = nil
 
-        if let err = syncErr, !err.isEmpty, err != CoreOperationCoordinator.abortedSyncError {
-            await stagedOverrides?.rollback()
-            await rollbackSideEffects()
-            presentLocalError(err)
+        if let err = syncErr {
+            if err != CoreOperationCoordinator.abortedSyncError { presentLocalError(err) }
         } else {
-            if overridesChanged { overridesDraft.markSaved(from: state) }
-            if settingsChanged { rawFieldTexts.removeAll() }
-            savedFeedback.trigger()
+            if let submittedPAC { pacDraft.markSaved(submittedPAC) }
+            if let stagedOverrides { overridesDraft.markSaved(stagedOverrides.editedYAML, from: state) }
+            if !hasPendingEdits { savedFeedback.trigger() }
         }
     }
 }

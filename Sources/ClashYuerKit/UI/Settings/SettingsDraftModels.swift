@@ -42,21 +42,32 @@ final class OverridesDraftModel {
     @ObservationIgnored private var savedLibrary: [OverrideDraftItem] = []
     @ObservationIgnored private var savedGlobalIDs: [UUID] = []
     @ObservationIgnored private var initialSavedYAMLByID: [UUID: String] = [:]
-    @ObservationIgnored private(set) var editedYAMLByID: [UUID: String] = [:]
+    @ObservationIgnored private var editedYAMLByID: [UUID: String] = [:]
 
     func loadIfNeeded(from state: AppState) {
-        if !isLoaded { applySnapshot(from: state) }
+        if !isLoaded { reset(from: state) }
     }
 
     func syncIfClean(from state: AppState) {
-        if isLoaded && !isDirty { applySnapshot(from: state) }
+        if isLoaded && !isDirty { reset(from: state) }
     }
 
-    func markSaved(from state: AppState) {
-        applySnapshot(from: state)
+    func markSaved(_ submittedEdits: [UUID: String], from state: AppState) {
+        savedLibrary = state.overrides.map { OverrideDraftItem(id: $0.id, name: $0.name) }
+        savedGlobalIDs = state.resolvedGlobalOverrideIDs
+        let currentIDs = Set(library.map(\.id))
+        for (id, saved) in submittedEdits {
+            // Reverting to the old baseline during the save removes that entry from editedYAMLByID.
+            let current = editedYAMLByID[id] ?? initialSavedYAMLByID[id]
+            editedYAMLByID[id] = currentIDs.contains(id) && current != saved ? current : nil
+            initialSavedYAMLByID[id] = saved
+        }
+        let savedIDs = Set(savedLibrary.map(\.id))
+        initialSavedYAMLByID = initialSavedYAMLByID.filter { savedIDs.contains($0.key) }
+        recomputeDirty()
     }
 
-    private func applySnapshot(from state: AppState) {
+    func reset(from state: AppState) {
         let items = state.overrides.map { OverrideDraftItem(id: $0.id, name: $0.name) }
         let globals = state.resolvedGlobalOverrideIDs
         savedLibrary = items
@@ -137,7 +148,8 @@ final class OverridesDraftModel {
 
     struct StagedCommit {
         let activeOverridesChanged: Bool
-        let rollback: @MainActor () async -> Void
+        let editedYAML: [UUID: String]
+        let rollback: @MainActor () async throws -> Void
     }
 
     func stage(into state: AppState, candidateSettings: AppSettings? = nil) async throws -> StagedCommit {
@@ -188,11 +200,12 @@ final class OverridesDraftModel {
                 where !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     _ = try YAMLCodec.parseOptionalMapping(yaml)
                 }
-                guard let subID = candidateSubID,
-                    let subYAML = try? storageRef.readSubscriptionBody(id: subID)
-                else { return nil }
-                var yamls = newActiveIDs.map { id in
-                    relevantEdits[id] ?? storageRef.readOverrideBody(id: id)
+                guard let subID = candidateSubID else { return nil }
+                try storageRef.requireReadableInlineOverride(for: subID)
+                let subYAML = try storageRef.readSubscriptionBody(id: subID)
+                var yamls = try newActiveIDs.map { id in
+                    if let edit = relevantEdits[id] { return edit }
+                    return try storageRef.readRequiredOverrideBody(id: id)
                 }
                 if !candidateInlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     yamls.append(candidateInlineYAML)
@@ -222,19 +235,14 @@ final class OverridesDraftModel {
         let previousGlobals = state.globalOverrideIDs
         let oldIDs = Set(previousOverrides.map(\.id))
         let removedIDs = oldIDs.subtracting(validIDs)
-        let newlyCreatedIDs = validIDs.subtracting(oldIDs)
-        let backupTargetIDs = Set(relevantEdits.keys).intersection(oldIDs).union(removedIDs)
         let orderedWrites: [(UUID, String)] = cleanLibrary.compactMap { entry in
             relevantEdits[entry.id].map { (entry.id, $0) }
         }
 
-        let backupYAMLs: [UUID: String]
+        let backups: [UUID: AppStorage.OverrideBodyBackup]
         do {
-            backupYAMLs = try await storageRef.commitOverrideBodiesAsync(
-                orderedWrites: orderedWrites,
-                backupTargetIDs: backupTargetIDs,
-                newlyCreatedIDs: newlyCreatedIDs,
-                removedIDs: removedIDs)
+            backups = try await storageRef.commitOverrideBodiesAsync(
+                orderedWrites: orderedWrites, removedIDs: removedIDs)
         } catch {
             state.coreOps.pendingValidatedCompile = nil
             throw error
@@ -242,8 +250,7 @@ final class OverridesDraftModel {
 
         if state.isShuttingDown {
             state.coreOps.pendingValidatedCompile = nil
-            await storageRef.rollbackOverrideBodiesAsync(
-                backups: backupYAMLs, newlyCreatedIDs: newlyCreatedIDs)
+            try await storageRef.rollbackOverrideBodiesAsync(backups)
             throw AppError.cancelled
         }
 
@@ -270,22 +277,36 @@ final class OverridesDraftModel {
         }
 
         state.applyNormalizedOverrides(nextOverrides, explicitGlobalIDs: cleanGlobalIDs)
-        state.saveData()
+        let stopGeneration = state.coreOps.stopGeneration
 
         return StagedCommit(
-            activeOverridesChanged: activeOverridesChanged,
+            activeOverridesChanged: activeOverridesChanged, editedYAML: relevantEdits,
             rollback: { [weak state] in
-                guard let state, !state.isShuttingDown else { return }
+                guard let state else { return }
                 state.coreOps.pendingValidatedCompile = nil
+                var bodyError: Error?
+                do { try await storageRef.rollbackOverrideBodiesAsync(backups) } catch { bodyError = error }
+                let activeIDs = state.selectedSubscription.map { state.orderedEnabledOverrideIDs(for: $0) }
                 state.applyNormalizedOverrides(previousOverrides, explicitGlobalIDs: previousGlobals)
                 for (subID, prevRefs) in previousSubRefs {
                     if let idx = state.subscriptions.firstIndex(where: { $0.id == subID }) {
-                        state.subscriptions[idx].enabledOverrideIDs = prevRefs
+                        state.subscriptions[idx].enabledOverrideIDs = Subscription.insertingMissingBindings(
+                            from: prevRefs, to: state.subscriptions[idx].enabledOverrideIDs,
+                            including: removedIDs)
                     }
                 }
-                await storageRef.rollbackOverrideBodiesAsync(
-                    backups: backupYAMLs, newlyCreatedIDs: newlyCreatedIDs)
-                state.saveData()
+                if let bodyError { throw bodyError }
+                guard !state.isShuttingDown, !state.coreOps.stopRequested,
+                    state.coreOps.stopGeneration == stopGeneration,
+                    let running = state.coreState.runningInfo, let selected = state.selectedSubscription,
+                    running.subscriptionID == selected.id
+                else { return }
+                let restoredIDs = state.orderedEnabledOverrideIDs(for: selected)
+                if activeIDs != restoredIDs || restoredIDs.contains(where: { relevantEdits[$0] != nil }),
+                    let error = await state.syncRunningCoreIfNeeded(silent: true, showErrorToast: false)
+                {
+                    throw AppError.coreProcessFailed(error)
+                }
             })
     }
 }
@@ -295,6 +316,7 @@ final class OverridesDraftModel {
 @MainActor
 final class PACScriptDraftModel {
     private(set) var isLoaded = false
+    private(set) var loadError: String?
     private(set) var isDirty = false
     private(set) var isDefault = true
     private(set) var externalRevision = 0
@@ -305,7 +327,12 @@ final class PACScriptDraftModel {
 
     func loadIfNeeded(from storage: AppStorage) {
         guard !isLoaded else { return }
-        let loaded = storage.readPACScript()
+        let loaded: String
+        do { loaded = try storage.readPACScript() } catch {
+            loadError = error.localizedDescription
+            return
+        }
+        loadError = nil
         savedSnapshot = loaded
         currentScript = loaded
         isLoaded = true
@@ -325,15 +352,8 @@ final class PACScriptDraftModel {
         externalRevision &+= 1
     }
 
-    var previousSavedScript: String { savedSnapshot }
-
-    func markSaved() {
-        savedSnapshot = currentScript
-        if isDirty { isDirty = false }
-    }
-
-    func restoreSavedSnapshot(_ previous: String) {
-        savedSnapshot = previous
+    func markSaved(_ submitted: String) {
+        savedSnapshot = submitted
         syncFlags()
     }
 

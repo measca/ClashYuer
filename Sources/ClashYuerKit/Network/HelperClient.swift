@@ -10,8 +10,13 @@ actor HelperClient {
     private var connectionEpoch: UInt64 = 0
     private var connectionHoldsLease = false
     private let onInterrupted: (@Sendable (UInt64) -> Void)?
+    private let makeConnection: @Sendable () throws -> NSXPCConnection
 
-    init(onSequencedInterrupted: (@Sendable (UInt64) -> Void)? = nil) {
+    init(
+        makeConnection: @escaping @Sendable () throws -> NSXPCConnection = HelperClient.privilegedConnection,
+        onSequencedInterrupted: (@Sendable (UInt64) -> Void)? = nil
+    ) {
+        self.makeConnection = makeConnection
         self.onInterrupted = onSequencedInterrupted
     }
 
@@ -175,10 +180,16 @@ actor HelperClient {
         timeoutSeconds: Double = 15
     ) async throws -> HelperReply {
         let requestData = try HelperXPC.encode(command)
+        let preserveConnectionOnReplyFailure: Bool =
+            switch command {
+            case .ping, .setSystemProxy, .clearSystemProxy, .setDNS, .clearDNS: true
+            default: false
+            }
         return try await requestGate.withLock {
             try await self.executeWithRetry(
                 establishesLease: establishesLease,
                 allowRetryWhenLeased: allowRetryWhenLeased,
+                preserveConnectionOnReplyFailure: preserveConnectionOnReplyFailure,
                 timeoutSeconds: timeoutSeconds,
                 fallbackError: AppError.helper("Helper XPC request failed."),
                 call: { proxy, finish in
@@ -197,6 +208,7 @@ actor HelperClient {
     private func executeWithRetry<Raw: Sendable, Extra, Output>(
         establishesLease: Bool,
         allowRetryWhenLeased: Bool = false,
+        preserveConnectionOnReplyFailure: Bool = false,
         timeoutSeconds: Double,
         fallbackError: AppError,
         call: (HelperXPCInterface, @escaping @Sendable (Result<Raw, Error>) -> Bool) -> Void,
@@ -210,8 +222,9 @@ actor HelperClient {
             let hadExisting = (connection != nil)
             let hadLease = connectionHoldsLease
             let (conn, connID) = try ensureConnection()
+            if preserveConnectionOnReplyFailure && establishesLease { connectionHoldsLease = true }
             do {
-                let raw: Raw = try await performXPC(connID: connID, timeoutSeconds: timeoutSeconds) {
+                let raw: Raw = try await performXPC(timeoutSeconds: timeoutSeconds) {
                     finish in
                     let proxy =
                         conn.remoteObjectProxyWithErrorHandler { error in
@@ -244,9 +257,22 @@ actor HelperClient {
                 return output
             } catch {
                 lastError = error
+                if error is ReplyDeadlineExceeded {
+                    let timeout = AppError.helper("Helper request timed out after \(Int(timeoutSeconds))s.")
+                    // A late status reply needs no cleanup. Keep pending preference writes ordered
+                    // with their eventual restore without dropping an existing TUN lease.
+                    if preserveConnectionOnReplyFailure { throw timeout }
+                    if connectionID == connID { resetConnection(notifyIfLeased: true) }
+                    if !hadLease && hadExisting && attempt == 0 {
+                        try await Task.sleep(for: .milliseconds(50))
+                        continue
+                    }
+                    throw timeout
+                }
                 if error is CancellationError || (error as? AppError) == .cancelled {
                     throw error
                 }
+                if preserveConnectionOnReplyFailure, case AppError.helperFault = error { throw error }
                 if hadLease {
                     let isTransient = Self.isTransientXPCError(error)
                     if isTransient {
@@ -277,36 +303,37 @@ actor HelperClient {
         return false
     }
 
+    private struct ReplyDeadlineExceeded: Error {}
+
     private func performXPC<T: Sendable>(
-        connID: UUID,
         timeoutSeconds: Double,
         invoke: (@escaping @Sendable (Result<T, Error>) -> Bool) -> Void
     ) async throws -> T {
         try await withAsyncTimeoutAndCancellation(
             timeoutSeconds: timeoutSeconds,
-            timeoutError: {
-                AppError.helper("Helper request timed out after \(Int(timeoutSeconds))s.")
-            },
-            onTimeout: { [weak self] in
-                Task { await self?.invalidateTimedOutConnection(id: connID) }
-            },
+            timeoutError: { ReplyDeadlineExceeded() },
             start: invoke)
     }
 
-    private func ensureConnection() throws -> (NSXPCConnection, UUID) {
-        if let existing = connection, let id = connectionID { return (existing, id) }
+    private static func privilegedConnection() throws -> NSXPCConnection {
         let requirement =
             SystemServices.helperServerSigningRequirement()
             ?? SystemServices.helperLocalServerSigningRequirement()
         guard let requirement else {
             throw AppError.notConfigured("Privileged Helper is not authorized.")
         }
-        let id = UUID()
-        connectionEpoch &+= 1
         let conn = NSXPCConnection(
             machServiceName: HelperProductIdentity.serviceIdentifier, options: .privileged)
-        conn.remoteObjectInterface = HelperXPC.makeInterface()
         conn.setCodeSigningRequirement(requirement)
+        return conn
+    }
+
+    private func ensureConnection() throws -> (NSXPCConnection, UUID) {
+        if let existing = connection, let id = connectionID { return (existing, id) }
+        let conn = try makeConnection()
+        let id = UUID()
+        connectionEpoch &+= 1
+        conn.remoteObjectInterface = HelperXPC.makeInterface()
         conn.invalidationHandler = { [weak self] in
             Task { await self?.handleConnectionClosed(id: id) }
         }
@@ -330,11 +357,6 @@ actor HelperClient {
         if shouldNotify {
             onInterrupted?(interruptedEpoch)
         }
-    }
-
-    private func invalidateTimedOutConnection(id: UUID) {
-        guard connectionID == id else { return }
-        resetConnection(notifyIfLeased: true)
     }
 
     private func handleConnectionClosed(id: UUID) {

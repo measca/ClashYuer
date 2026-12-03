@@ -157,7 +157,10 @@ final class AppState {
         }
     }
 
-    init(storage: AppStorage = AppStorage(), driver: MihomoDriver = MihomoDriver()) {
+    init(
+        storage: AppStorage = AppStorage(), driver: MihomoDriver = MihomoDriver(),
+        proxyPreferences: (any SystemProxyPreferences)? = nil
+    ) {
         self.storage = storage
         self.telemetry = TelemetryStore()
         self.proxySession = ProxySessionStore()
@@ -195,8 +198,11 @@ final class AppState {
                 state.appendLog(
                     .warning, "Privileged Helper XPC connection interrupted; re-syncing network bindings.",
                     source: "helper")
-                await state.networkManager.handleHelperSessionInterrupted(epoch: interruptedEpoch)
-                if let info = state.coreState.runningInfo {
+                await state.coreOps.settingsGate.withLockUncancellable {
+                    guard await state.networkManager.handleHelperSessionInterrupted(epoch: interruptedEpoch),
+                        !state.isShuttingDown, !state.coreOps.stopRequested,
+                        let info = state.coreState.runningInfo
+                    else { return }
                     if info.tunEnabled {
                         _ = await state.restartCore(showErrorToast: false)
                     } else {
@@ -207,6 +213,7 @@ final class AppState {
         })
         self.networkManager = SystemNetworkManager(
             helper: helperClient,
+            proxyPreferences: proxyPreferences,
             storage: storage,
             onHelperLog: { level, message in
                 Task { @MainActor in weakBox.value?.appendLog(level, message, source: "helper") }
@@ -287,24 +294,44 @@ final class AppState {
         ConfigPreviewReader.clearCachedProviderPaths()
         telemetry.stopAllStreams()
         MemoryReclamation.shared.notify(.shutdown)
-        storage.flushLogsSync()
-        try? storage.saveState(data)
         return (coreManager, networkManager)
+    }
+
+    func persistFinalState() async {
+        await coreOps.discardSettingsWindowSaveAndWait()
+        await coreOps.settingsGate.withLockUncancellable {
+            do { try await storage.saveStateConfirmed(persistableData) } catch {
+                appendLog(.error, error.localizedDescription)
+            }
+        }
+        storage.flushLogsSync()
     }
 
     func shutdown() async {
         let (core, net) = prepareShutdown()
+        await persistFinalState()
         await core.markShuttingDown()
         await core.stop()
-        await net.cleanupAll()
+        await net.cleanupAll(finalShutdown: true)
+    }
+
+    var persistableData: PersistedData {
+        var snapshot = data
+        if let settings = coreOps.settingsForBackgroundSaves { snapshot.settings = settings }
+        return snapshot
     }
 
     func saveData() {
         guard !isShuttingDown else { return }
-        let snapshot = data
-        storage.saveStateAsync(snapshot) { [weak self] error in
+        storage.saveStateAsync(persistableData) { [weak self] error in
             Task { @MainActor [weak self] in self?.reportError(error) }
         }
+    }
+
+    func confirmSettingsSave() async throws {
+        // Any metadata writes queued after this confirmation must include the same settings.
+        coreOps.settingsForBackgroundSaves = settings
+        try await storage.saveStateConfirmed(data)
     }
 
     func applyAppearance() {
@@ -316,89 +343,122 @@ final class AppState {
 
     @discardableResult
     func saveSettingsAndSyncCore(
-        forceCoreSync: Bool = false,
-        showErrorToast: Bool = true,
-        showSavedToast: Bool = true
+        applying edit: (@MainActor (inout AppSettings) -> Void)? = nil,
+        forceCoreSync: Bool = false, pacScript: String? = nil, showErrorToast: Bool = true,
+        showSavedToast: Bool = true, fromSettingsWindow: Bool = false,
+        rollbackStagedChanges: (@MainActor () async -> (overrides: String?, loginItem: String?))? = nil
     ) async -> String? {
-        lastError = nil
-        do {
-            try settings.validate()
-        } catch {
-            coreOps.pendingValidatedCompile = nil
-            var restored = coreOps.lastSyncedSettings
-            restored.general = settings.general
-            settings = restored
-            return reportError(error, showToast: showErrorToast)
-        }
-        let previousSynced = coreOps.lastSyncedSettings
-        var autoDisabledSystemProxy = false
-        if settings.systemProxy.enabled && !settings.proxy.listeners.hasProxyListener {
-            settings.systemProxy.enabled = false
-            autoDisabledSystemProxy = true
-        }
-        applyAppearance()
-        updateTelemetryStreams()
-        if autoDisabledSystemProxy {
-            await networkManager.clearSystemProxy()
-            appendLog(
-                .info,
-                "System proxy disabled automatically because no HTTP, SOCKS, or Mixed listener is enabled.")
-        }
-
-        let currentSettings = settings
-        var curWithoutGeneral = currentSettings
-        curWithoutGeneral.general = previousSynced.general
-        let coreSettingsUnchanged = curWithoutGeneral == previousSynced
-
-        let hasActiveOverrides: Bool = {
-            guard let sub = selectedSubscription else { return !resolvedGlobalOverrideIDs.isEmpty }
-            return !resolvedGlobalOverrideIDs.isEmpty
-                || !sub.enabledOverrideIDs.isEmpty
-                || !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }()
-
-        let onlyLogLevelChanged: Bool = {
-            guard coreState.isRunning, !coreSettingsUnchanged, !hasActiveOverrides else { return false }
-            var probe = curWithoutGeneral
-            probe.proxy.logLevel = previousSynced.proxy.logLevel
-            return probe == previousSynced && currentSettings.proxy.logLevel != previousSynced.proxy.logLevel
-        }()
-
-        var syncError: String?
-        if !forceCoreSync && onlyLogLevelChanged {
-            syncError = await updateLogLevel(settings.proxy.logLevel, showErrorToast: showErrorToast)
-        } else if forceCoreSync || !coreSettingsUnchanged || autoDisabledSystemProxy {
-            syncError = await syncRunningCoreIfNeeded(showErrorToast: showErrorToast)
-        }
-
-        if let syncError {
-            var rollback = previousSynced
-            rollback.general = settings.general
-            settings = rollback
-            applyAppearance()
-            updateTelemetryStreams()
-            if autoDisabledSystemProxy,
-                rollback.systemProxy.enabled,
-                let info = coreState.runningInfo,
-                info.listeners.hasProxyListener
-            {
-                try? await networkManager.applySystemProxy(
-                    settings: rollback.systemProxy, listeners: info.listeners)
+        let stopGeneration = coreOps.stopGeneration
+        return await coreOps.settingsGate.withLockUncancellable {
+            let previous = coreOps.lastSyncedSettings
+            edit?(&settings)
+            let originalInfo = coreState.runningInfo
+            let recovery = CoreRecoveryPoint(state: self)
+            @MainActor func stillCurrent() -> Bool {
+                !isShuttingDown && !Task.isCancelled && !coreOps.stopRequested
+                    && stopGeneration == coreOps.stopGeneration
             }
-            saveData()
-            return syncError
+            @MainActor func checkCommit() throws {
+                guard stillCurrent(), !(fromSettingsWindow && coreOps.discardSettingsWindowSaveRequested)
+                else { throw AppError.cancelled }
+            }
+            var previousPAC: String?
+            var previousLiveLogLevel: LogLevel?
+            let proxyTransaction = SettingsProxyTransaction()
+            coreOps.settingsProxyTransaction = proxyTransaction
+            coreOps.settingsForBackgroundSaves = previous
+            defer { coreOps.settingsForBackgroundSaves = nil }
+            lastError = nil
+            do {
+                try checkCommit()
+                try settings.validate()
+                if let pacScript {
+                    let original = try storage.readPACScript()
+                    try await savePACScript(pacScript, applyLiveIfRunning: false)
+                    previousPAC = original
+                    try checkCommit()
+                }
+                var coreSettings = settings
+                coreSettings.general = previous.general
+                coreSettings.systemProxy = previous.systemProxy
+                let coreChanges = coreSettings != previous || forceCoreSync
+                if coreChanges {
+                    let activeOverrides =
+                        selectedSubscription.map {
+                            !orderedEnabledOverrideIDs(for: $0).isEmpty
+                                || !$0.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty
+                        } ?? false
+                    let logLevel = coreSettings.proxy.logLevel
+                    coreSettings.proxy.logLevel = previous.proxy.logLevel
+                    let onlyLog =
+                        !forceCoreSync && !activeOverrides && coreState.isRunning && coreSettings == previous
+                    let error =
+                        onlyLog
+                        ? await updateLogLevel(logLevel, showErrorToast: false)
+                        : await syncRunningCoreIfNeeded(showErrorToast: false)
+                    if let error { throw AppError.coreProcessFailed(error) }
+                    if onlyLog { previousLiveLogLevel = originalInfo?.observedConfig.logLevel }
+                }
+                try checkCommit()
+                let target = settings.systemProxy
+                let refreshBinding =
+                    target.enabled && (coreChanges || (pacScript != nil && target.mode == .pac))
+                let autoDisable = try await proxyTransaction.commit(
+                    in: self, forceBinding: target != previous.systemProxy || refreshBinding,
+                    checkCommit: checkCommit)
+                coreOps.lastSyncedSettings = settings
+                applyAppearance()
+                updateTelemetryStreams()
+                if autoDisable {
+                    showToast(
+                        tr(
+                            "已保存，无可用代理端口已自动关闭系统代理",
+                            "Saved. System proxy disabled (no proxy listener enabled)."), style: .info)
+                } else if showSavedToast {
+                    showToast(t("state.saved", fallback: "Saved"))
+                }
+                return nil
+            } catch {
+                settings = previous
+                coreOps.settingsForBackgroundSaves = previous
+                coreOps.pendingValidatedCompile = nil
+                let rollback = await rollbackStagedChanges?()
+                var rollbackErrors = [rollback?.overrides, rollback?.loginItem].compactMap { $0 }
+                if let previousPAC {
+                    do { try await storage.writePACScriptAsync(previousPAC) } catch {
+                        rollbackErrors.append(error.localizedDescription)
+                    }
+                }
+                let primary = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                var message = ([primary] + rollbackErrors).joined(separator: "\n")
+                // A rejected proxy cleanup leaves the candidate core running and still needing rollback.
+                await coreOps.waitForStopCompletion()
+                if rollback?.overrides == nil {
+                    message = await recovery.recover(after: message, in: self, restoreChangedConfig: true)
+                }
+                if let previousLiveLogLevel, recovery.canRestoreRunningService(in: self),
+                    coreState.runningInfo?.pid == originalInfo?.pid,
+                    let session = await coreManager.session()
+                {
+                    do {
+                        try await session.setLogLevel(previousLiveLogLevel)
+                        await syncHotPatchedRunningConfig(session: session)
+                    } catch { message += "\n" + error.localizedDescription }
+                }
+                do {
+                    _ = try await proxyTransaction.commit(
+                        in: self, forceBinding: proxyTransaction.attemptedWrite, restoring: true)
+                } catch {
+                    let detail = error.localizedDescription
+                    if detail != primary { message += "\n" + detail }
+                }
+                coreOps.lastSyncedSettings = settings
+                applyAppearance()
+                updateTelemetryStreams()
+                return reportError(AppError.coreProcessFailed(message), showToast: showErrorToast)
+            }
         }
-
-        saveData()
-        coreOps.lastSyncedSettings = settings
-        if autoDisabledSystemProxy {
-            showToast(
-                tr("已保存，无可用代理端口已自动关闭系统代理", "Saved. System proxy disabled (no proxy listener enabled)."),
-                style: .info)
-        } else if showSavedToast {
-            showToast(t("state.saved", fallback: "Saved"))
-        }
-        return nil
     }
 
     // MARK: - Privileged Helper, System Proxy, PAC & TUN
@@ -436,8 +496,10 @@ final class AppState {
         defer { helperState.isBusy = false }
 
         await coreOps.waitUntilIdle()
-        if coreState.runningInfo?.tunEnabled == true { await stopCore() }
-        await networkManager.cleanupAll()
+        if coreState.runningInfo?.tunEnabled == true, let failure = await stopCore() { return failure }
+        if let failure = await networkManager.cleanupAll() {
+            return reportError(AppError.helper(failure))
+        }
         try? await networkManager.restoreResidualOnLaunch(timeoutSeconds: 5)
         settings.systemProxy.enabled = false
         settings.tunEnabled = false
@@ -541,10 +603,13 @@ final class AppState {
         helperState.isRecoveryBusy = true
         defer { helperState.isRecoveryBusy = false }
 
-        if coreState.runningInfo?.tunEnabled == true { await stopCore() }
         lastError = nil
         do {
-            try await networkManager.restoreAll()
+            if coreState.runningInfo?.tunEnabled == true {
+                if let failure = await stopCore(forNetworkRecovery: true) { return failure }
+            } else {
+                try await networkManager.restoreAll()
+            }
             settings.systemProxy.enabled = false
             coreOps.lastSyncedSettings.systemProxy.enabled = false
             saveData()
@@ -557,32 +622,24 @@ final class AppState {
     }
 
     func syncNetworkBindings(for info: RunningCoreInfo) async {
-        if settings.systemProxy.enabled {
-            if !info.listeners.hasProxyListener {
-                settings.systemProxy.enabled = false
-                saveData()
-                await networkManager.clearSystemProxy()
-                appendLog(
-                    .info, "System proxy disabled because no HTTP, SOCKS, or Mixed listener is enabled.")
-            } else {
-                do {
-                    try await networkManager.applySystemProxy(
-                        settings: settings.systemProxy, listeners: info.listeners)
-                } catch {
-                    settings.systemProxy.enabled = false
-                    saveData()
-                    await networkManager.clearSystemProxy()
-                    appendLog(
-                        .warning, "System proxy disabled after apply failure: \(error.localizedDescription)")
-                    showToast(
-                        tr(
-                            "系统代理已自动关闭：\(error.localizedDescription)",
-                            "System proxy disabled: \(error.localizedDescription)"),
-                        style: .error)
-                }
-            }
+        if let transaction = coreOps.settingsProxyTransaction {
+            transaction.needsSync = true
         } else {
-            await networkManager.clearSystemProxy()
+            let requested = settings.systemProxy
+            var target = requested
+            if !info.listeners.hasProxyListener { target.enabled = false }
+            do {
+                try await networkManager.applySystemProxy(settings: target, listeners: info.listeners)
+                if requested != target, settings.systemProxy == requested,
+                    coreState.runningInfo?.listeners.hasProxyListener == false
+                {
+                    settings.systemProxy = target
+                    coreOps.lastSyncedSettings.systemProxy = target
+                    saveData()
+                }
+            } catch {
+                reportError(error)
+            }
         }
         await networkManager.applyAutoDNSIfNeeded(
             enabled: settings.tun.autoDNS,
@@ -592,6 +649,7 @@ final class AppState {
 
     func setSystemProxyEnabled(_ enabled: Bool) async {
         guard !coreOps.isSystemProxyInFlight else { return }
+        let stopGeneration = coreOps.stopGeneration
         coreOps.isSystemProxyInFlight = true
         defer { coreOps.isSystemProxyInFlight = false }
 
@@ -611,37 +669,25 @@ final class AppState {
             }
         }
 
-        let previous = settings.systemProxy.enabled
-        settings.systemProxy.enabled = enabled
-        saveData()
-        guard let info = coreState.runningInfo else {
-            coreOps.lastSyncedSettings.systemProxy.enabled = enabled
-            if enabled {
-                showToast(
-                    t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
-            } else {
-                await networkManager.clearSystemProxy()
-            }
+        guard !isShuttingDown, !coreOps.stopRequested, stopGeneration == coreOps.stopGeneration else {
             return
         }
-        do {
-            try await networkManager.applySystemProxy(
-                settings: settings.systemProxy, listeners: info.listeners)
-            coreOps.lastSyncedSettings.systemProxy.enabled = enabled
-        } catch {
-            settings.systemProxy.enabled = previous
-            coreOps.lastSyncedSettings.systemProxy.enabled = previous
-            saveData()
-            reportError(error, showToast: false)
-            let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            presentHelperPrompt(.error(title: tr("无法启用系统代理", "System Proxy Failed"), message: raw))
+        if let error = await saveSettingsAndSyncCore(
+            applying: { $0.systemProxy.enabled = enabled }, showErrorToast: false, showSavedToast: false)
+        {
+            if error != CoreOperationCoordinator.abortedSyncError {
+                presentHelperPrompt(.error(title: tr("无法更改系统代理", "System Proxy Failed"), message: error))
+            }
+        } else if enabled && !coreState.isRunning {
+            showToast(t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
         }
     }
 
-    func savePACScript(_ template: String) async throws {
+    func savePACScript(_ template: String, applyLiveIfRunning: Bool = true) async throws {
         let listeners = coreState.runningInfo?.listeners ?? settings.proxy.listeners
         let applyLive =
-            coreState.isRunning && settings.systemProxy.enabled && settings.systemProxy.mode == .pac
+            applyLiveIfRunning && !isShuttingDown && !coreOps.stopRequested && coreState.isRunning
+            && settings.systemProxy.enabled && settings.systemProxy.mode == .pac
             && listeners.hasProxyListener
         try await networkManager.savePACScript(template, listeners: listeners, applyLive: applyLive)
         appendLog(.info, "PAC script validated and saved.")
@@ -652,49 +698,26 @@ final class AppState {
         coreOps.isTunToggleInFlight = true
         defer { coreOps.isTunToggleInFlight = false }
 
+        let stopGeneration = coreOps.stopGeneration
         if enabled {
             guard await ensureHelperReady(featureZh: "TUN", featureEn: "TUN", interactive: true) else {
                 return
             }
         }
-        if coreOps.isLocked { await coreOps.waitUntilIdle(timeout: .seconds(6)) }
-        guard !isShuttingDown, !coreOps.stopRequested else { return }
-
-        let previous = settings.tunEnabled
-        let willPresentTunAlertOnFailure = enabled && !previous
-        settings.tunEnabled = enabled
-        saveData()
-        if coreState.isRunning || coreOps.isLocked {
-            let syncErr = await syncRunningCoreIfNeeded(showErrorToast: !willPresentTunAlertOnFailure)
-            if let info = coreState.runningInfo, info.tunEnabled != enabled {
-                settings.tunEnabled = previous
-                saveData()
-                if willPresentTunAlertOnFailure,
-                    let syncErr, !syncErr.isEmpty, syncErr != CoreOperationCoordinator.abortedSyncError
-                {
-                    presentHelperPrompt(
-                        .tunEnableFailed(errText: syncErr, restoredNormalProxy: true, language: language))
-                }
-            } else if !isShuttingDown, !Task.isCancelled, case .failed(let failMsg) = coreState {
-                let errText: String? = syncErr ?? (failMsg.isEmpty ? lastError : failMsg)
-                if willPresentTunAlertOnFailure {
-                    settings.tunEnabled = previous
-                    saveData()
-                    let restoreErr = await performCoreStartOrSync(
-                        skipIfUnchanged: false, showErrorToast: false)
-                    presentHelperPrompt(
-                        .tunEnableFailed(
-                            errText: errText,
-                            restoredNormalProxy: restoreErr == nil && coreState.isRunning,
-                            language: language))
-                }
+        guard !isShuttingDown, !coreOps.stopRequested, stopGeneration == coreOps.stopGeneration else {
+            return
+        }
+        let error = await saveSettingsAndSyncCore(
+            applying: { $0.tunEnabled = enabled }, showErrorToast: !enabled, showSavedToast: false)
+        if let error {
+            if enabled, error != CoreOperationCoordinator.abortedSyncError {
+                presentHelperPrompt(
+                    .tunEnableFailed(
+                        errText: error,
+                        restoredNormalProxy: coreState.runningInfo?.tunEnabled == false, language: language))
             }
-        } else {
-            coreOps.lastSyncedSettings.tunEnabled = settings.tunEnabled
-            if enabled {
-                showToast(
-                    t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
-            }
+        } else if enabled && !coreState.isRunning {
+            showToast(t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
         }
     }
 
@@ -705,8 +728,14 @@ final class AppState {
             guard self.coreState.isRunning else { return }
             self.updateTelemetryStreams(forceRestart: true)
             if self.isPopoverVisible { await self.proxySession.refresh() }
-            guard let latestInfo = self.coreState.runningInfo else { return }
-            await self.networkManager.reapplyActiveBindings(for: latestInfo, settings: self.settings)
+            await self.reapplyCurrentNetworkBindings()
+        }
+    }
+
+    private func reapplyCurrentNetworkBindings() async {
+        await coreOps.settingsGate.withLockUncancellable {
+            guard !isShuttingDown, !coreOps.stopRequested, let info = coreState.runningInfo else { return }
+            await networkManager.reapplyActiveBindings(for: info, settings: settings)
         }
     }
 
@@ -731,7 +760,7 @@ final class AppState {
                         return
                     }
                 }
-                await self.networkManager.reapplyActiveBindings(for: info, settings: self.settings)
+                await self.reapplyCurrentNetworkBindings()
             })
     }
 

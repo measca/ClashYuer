@@ -210,12 +210,8 @@ final class LoopbackWebSocketClient: Sendable {
     private func receiveNextCompleteMessage() async throws -> Data {
         while true {
             try Task.checkCancellation()
-            try await ensureBufferedBytes(2)
-            let (b0, b1) = state.withLock { s -> (UInt8, UInt8) in
-                let base = s.readBuffer.startIndex + s.readOffset
-                s.readOffset += 2
-                return (s.readBuffer[base], s.readBuffer[base + 1])
-            }
+            let header = try await readFrameBytes(2)
+            let (b0, b1) = (header[0], header[1])
             let fin = (b0 & 0x80) != 0
             let opcode = b0 & 0x0F
             let masked = (b1 & 0x80) != 0
@@ -226,19 +222,11 @@ final class LoopbackWebSocketClient: Sendable {
 
             let payloadLen: Int
             if len7 == 126 {
-                try await ensureBufferedBytes(2)
-                payloadLen = state.withLock { s in
-                    let base = s.readBuffer.startIndex + s.readOffset
-                    s.readOffset += 2
-                    return (Int(s.readBuffer[base]) << 8) | Int(s.readBuffer[base + 1])
-                }
+                let length = try await readFrameBytes(2)
+                payloadLen = (Int(length[0]) << 8) | Int(length[1])
             } else if len7 == 127 {
-                try await ensureBufferedBytes(8)
-                let rawLen: UInt64 = state.withLock { s in
-                    let base = s.readBuffer.startIndex + s.readOffset
-                    s.readOffset += 8
-                    return (0..<8).reduce(UInt64(0)) { ($0 << 8) | UInt64(s.readBuffer[base + $1]) }
-                }
+                let length = try await readFrameBytes(8)
+                let rawLen = length.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
                 guard rawLen <= UInt64(maxMessageBytes) else {
                     throw AppError.network("WebSocket frame exceeds \(maxMessageBytes) bytes.")
                 }
@@ -250,30 +238,10 @@ final class LoopbackWebSocketClient: Sendable {
                 throw AppError.network("WebSocket frame exceeds \(maxMessageBytes) bytes.")
             }
 
-            var maskKey: [UInt8] = []
+            let maskKey = masked ? try await readFrameBytes(4) : Data()
+            var payload = try await readFrameBytes(payloadLen)
             if masked {
-                try await ensureBufferedBytes(4)
-                maskKey = state.withLock { s in
-                    let base = s.readBuffer.startIndex + s.readOffset
-                    s.readOffset += 4
-                    return Array(s.readBuffer[base..<(base + 4)])
-                }
-            }
-            var payload = Data()
-            if payloadLen > 0 {
-                try await ensureBufferedBytes(payloadLen)
-                payload = state.withLock { s in
-                    let start = s.readBuffer.startIndex + s.readOffset
-                    let slice = Data(s.readBuffer[start..<(start + payloadLen)])
-                    s.readOffset += payloadLen
-                    Self.compactReadBuffer(&s)
-                    return slice
-                }
-                if masked {
-                    for i in payload.indices { payload[i] ^= maskKey[i & 3] }
-                }
-            } else {
-                state.withLock { Self.compactReadBuffer(&$0) }
+                for i in payload.indices { payload[i] ^= maskKey[i & 3] }
             }
 
             switch opcode {
@@ -286,16 +254,20 @@ final class LoopbackWebSocketClient: Sendable {
             case 0x0A:
                 continue
             case 0x01, 0x02:
-                if state.withLock({ $0.isFragmenting }) {
-                    throw AppError.network("Unexpected new WebSocket data frame before FIN.")
+                try state.withLock { s in
+                    guard !s.isClosed else { throw AppError.cancelled }
+                    guard !s.isFragmenting else {
+                        throw AppError.network("Unexpected new WebSocket data frame before FIN.")
+                    }
+                    if !fin {
+                        s.isFragmenting = true
+                        s.fragmentBuffer = payload
+                    }
                 }
                 if fin { return payload }
-                state.withLock {
-                    $0.isFragmenting = true
-                    $0.fragmentBuffer = payload
-                }
             case 0x00:
                 let completed: Data? = try state.withLock { s in
+                    guard !s.isClosed else { throw AppError.cancelled }
                     guard s.isFragmenting, s.fragmentBuffer.count + payload.count <= maxMessageBytes else {
                         throw AppError.network("Invalid or oversized fragmented WebSocket message.")
                     }
@@ -370,18 +342,30 @@ final class LoopbackWebSocketClient: Sendable {
                     }
                 }
             }
-            if !chunk.isEmpty { state.withLock { $0.readBuffer.append(chunk) } }
+            try appendReceivedBytes(chunk)
         }
     }
 
-    private func ensureBufferedBytes(_ needed: Int) async throws {
+    private func appendReceivedBytes(_ chunk: Data) throws {
+        try state.withLock { s in
+            guard !s.isClosed else { throw AppError.cancelled }
+            s.readBuffer.append(chunk)
+        }
+    }
+
+    private func readFrameBytes(_ needed: Int) async throws -> Data {
         while true {
             try Task.checkCancellation()
-            let satisfied = try state.withLock { s -> Bool in
-                if s.isClosed { throw AppError.cancelled }
-                return (s.readBuffer.count - s.readOffset) >= needed
+            let bytes = try state.withLock { s -> Data? in
+                guard !s.isClosed else { throw AppError.cancelled }
+                guard s.readBuffer.count - s.readOffset >= needed else { return nil }
+                let start = s.readBuffer.startIndex + s.readOffset
+                let result = Data(s.readBuffer[start..<(start + needed)])
+                s.readOffset += needed
+                Self.compactReadBuffer(&s)
+                return result
             }
-            if satisfied { return }
+            if let bytes { return bytes }
             let chunk: Data = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
                     let once = OnceContinuation(cont)
@@ -405,7 +389,7 @@ final class LoopbackWebSocketClient: Sendable {
             } onCancel: { [self] in
                 close()
             }
-            if !chunk.isEmpty { state.withLock { $0.readBuffer.append(chunk) } }
+            try appendReceivedBytes(chunk)
         }
     }
 

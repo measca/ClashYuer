@@ -4,7 +4,7 @@ import Network
 /// Lightweight loopback HTTP server that serves a rendered PAC script at `http://127.0.0.1:<port>/proxy.pac?v=<n>`.
 actor PACServer {
     private static let maxConcurrentSessions = 32
-    private static let maxScriptUTF8Bytes = 1_048_576
+    static let maxScriptUTF8Bytes = 1_048_576
 
     private var listener: NWListener?
     private var port: UInt16?
@@ -325,14 +325,18 @@ extension PACServer {
         "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "else", "do",
     ]
 
+    static func validateSize(_ script: String) throws {
+        guard script.utf8.count <= maxScriptUTF8Bytes else {
+            throw AppError.invalidInput("PAC script exceeds the 1 MiB limit.")
+        }
+    }
+
     /// Single-pass structural PAC check without booting `JSVirtualMachine`: verifies size, closed
     /// comments/strings/templates/regexes, balanced `()[]{}`, `FindProxyForURL` entry, and non-empty `return`.
     static func validate(script: String) throws {
+        try validateSize(script)
         guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AppError.invalidInput("PAC script cannot be empty.")
-        }
-        guard script.utf8.count <= maxScriptUTF8Bytes else {
-            throw AppError.invalidInput("PAC script exceeds maximum size (1 MB).")
         }
         let s = Array(script.unicodeScalars)
         let n = s.count

@@ -11,6 +11,7 @@ final class GroupIconCache {
     private static let maxCompressedBytes = 512 * 1024
     private static let maxThumbnailPixelSize = 32
     private static let negativeCacheTTL: Duration = .seconds(300)
+    private static let maxFailedEntries = 64
 
     private final class PublicIconRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(
@@ -253,12 +254,20 @@ final class GroupIconCache {
             return img
         }
         guard !Task.isCancelled && !task.isCancelled else { return nil }
-        if failedAt.count >= 64 {
-            let now = ContinuousClock.now
-            failedAt = failedAt.filter { $0.value.duration(to: now) < Self.negativeCacheTTL }
-        }
-        failedAt[urlString] = .now
+        Self.recordFailure(for: urlString, at: .now, in: &failedAt)
         return nil
+    }
+
+    static func recordFailure(
+        for key: String, at now: ContinuousClock.Instant, in entries: inout [String: ContinuousClock.Instant]
+    ) {
+        if entries[key] == nil, entries.count >= maxFailedEntries {
+            entries = entries.filter { $0.value.duration(to: now) < negativeCacheTTL }
+            if entries.count >= maxFailedEntries, let oldest = entries.min(by: { $0.value < $1.value }) {
+                entries.removeValue(forKey: oldest.key)
+            }
+        }
+        entries[key] = now
     }
 }
 

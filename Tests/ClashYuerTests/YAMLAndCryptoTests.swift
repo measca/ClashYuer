@@ -6,7 +6,12 @@ import XCTest
 @testable import ClashYuerKit
 
 final class YAMLAndCryptoTests: XCTestCase {
-    // MARK: - 1. YAMLCodec Parsing, Alias Bomb Guards, Scalar Fidelity & Serialization
+    private func requireMapping(
+        _ key: String, in parent: YAMLMapping, file: StaticString = #filePath, line: UInt = #line
+    ) throws -> YAMLMapping {
+        let child: YAMLMapping? = if case .mapping(let value) = parent[key] { value } else { nil }
+        return try XCTUnwrap(child, "Expected YAML mapping for '\(key)'", file: file, line: line)
+    }
 
     func testYAMLCodecParsingAliasSafetyAndScalarFidelity() throws {
         let base = try YAMLCodec.parseMapping(
@@ -25,12 +30,9 @@ final class YAMLAndCryptoTests: XCTestCase {
             """)
         let merged = YAMLCodec.merge(base, overlay: overlay)
         XCTAssertEqual(merged["ipv6"], .scalar(.boolean(true)))
-        if case .mapping(let dns) = merged["dns"] {
-            XCTAssertEqual(dns["enable"], .scalar(.boolean(true)))
-            XCTAssertNil(dns["enhanced-mode"])
-        } else {
-            XCTFail("Expected dns mapping")
-        }
+        let dns = try requireMapping("dns", in: merged)
+        XCTAssertEqual(dns["enable"], .scalar(.boolean(true)))
+        XCTAssertNil(dns["enhanced-mode"])
 
         // Safe anchor/alias, deferred `<<` merge-key precedence, and scalar key aliases
         let aliased = try YAMLCodec.parseMapping(
@@ -47,14 +49,11 @@ final class YAMLAndCryptoTests: XCTestCase {
               after: 2
             """)
         XCTAssertEqual(aliased["shared_key"], .scalar(.integer(1)))
-        if case .mapping(let tgt) = aliased["target"] {
-            XCTAssertEqual(tgt["shared_key"], .scalar(.integer(2)))
-            XCTAssertEqual(tgt["before"], .scalar(.integer(1)))
-            XCTAssertEqual(tgt["after"], .scalar(.integer(2)))
-            XCTAssertEqual(tgt["inherited"], .scalar(.integer(42)))
-        } else {
-            XCTFail("Expected target mapping")
-        }
+        let tgt = try requireMapping("target", in: aliased)
+        XCTAssertEqual(tgt["shared_key"], .scalar(.integer(2)))
+        XCTAssertEqual(tgt["before"], .scalar(.integer(1)))
+        XCTAssertEqual(tgt["after"], .scalar(.integer(2)))
+        XCTAssertEqual(tgt["inherited"], .scalar(.integer(42)))
         XCTAssertNoThrow(
             try YAMLCodec.validateMapping("base: &b\n  port: 7890\nseq: &s [*b]\nout:\n  <<: *s\n"))
 
@@ -137,8 +136,6 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertLessThanOrEqual(previewSlice.utf8.count, 512)
     }
 
-    // MARK: - 2. YAMLCodec 4-Phase Override Engine (`key -> key! -> +key -> key+`)
-
     func testYAMLCodecFourPhaseOverrideModifiers() throws {
         let base = try YAMLCodec.parseMapping(
             """
@@ -187,30 +184,16 @@ final class YAMLAndCryptoTests: XCTestCase {
                 .scalar(.string("DOMAIN,core-base.example.com,DIRECT")),
                 .scalar(.string("DOMAIN,bot.example.com,REJECT")),
             ]))
-        if case .mapping(let dns) = merged["dns"] {
-            XCTAssertNil(dns["ipv6"])
-            XCTAssertEqual(
-                dns["nameserver"],
-                .sequence([.scalar(.string("223.5.5.5")), .scalar(.string("119.29.29.29"))]))
-            if case .mapping(let policy) = dns["nameserver-policy"] {
-                XCTAssertEqual(
-                    policy["+.cn"],
-                    .sequence([.scalar(.string("223.5.5.5")), .scalar(.string("119.29.29.29"))]))
-            } else {
-                XCTFail("Expected nameserver-policy")
-            }
-        } else {
-            XCTFail("Expected dns mapping")
-        }
-        if case .mapping(let hosts) = merged["hosts"] {
-            XCTAssertEqual(hosts["regexp:^ad[0-9]+"], .scalar(.string("0.0.0.0")))
-            XCTAssertEqual(hosts.count, 3)
-        } else {
-            XCTFail("Expected hosts mapping")
-        }
+        let dns = try requireMapping("dns", in: merged)
+        XCTAssertNil(dns["ipv6"])
+        let servers = YAMLValue.sequence([.scalar(.string("223.5.5.5")), .scalar(.string("119.29.29.29"))])
+        XCTAssertEqual(dns["nameserver"], servers)
+        let policy = try requireMapping("nameserver-policy", in: dns)
+        XCTAssertEqual(policy["+.cn"], servers)
+        let hosts = try requireMapping("hosts", in: merged)
+        XCTAssertEqual(hosts["regexp:^ad[0-9]+"], .scalar(.string("0.0.0.0")))
+        XCTAssertEqual(hosts.count, 3)
     }
-
-    // MARK: - 3. MihomoDriver Compile, Security Seal, TunPlan & Streaming Gunzip
 
     func testMihomoDriverCompileSecuritySealTunPlanAndGunzip() throws {
         let driver = MihomoDriver()
@@ -268,12 +251,9 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertEqual(root["log-level"], .scalar(.string("debug")))
 
         // Empty allowedOrigins emits non-wildcard sentinel origin
-        if case .mapping(let cors) = root["external-controller-cors"] {
-            XCTAssertEqual(
-                cors["allow-origins"], .sequence([.scalar(.string("https://clashyuer.invalid"))]))
-        } else {
-            XCTFail("Expected external-controller-cors")
-        }
+        let cors = try requireMapping("external-controller-cors", in: root)
+        XCTAssertEqual(
+            cors["allow-origins"], .sequence([.scalar(.string("https://clashyuer.invalid"))]))
 
         // Sandboxed provider path & URL namespacing
         let escapedRel = try XCTUnwrap(compiled.providerPaths["rule-providers|escaped"])
@@ -298,12 +278,9 @@ final class YAMLAndCryptoTests: XCTestCase {
             inheritedTunFD: 3,
             tunDeviceName: "utun77")
         let spliced = try YAMLCodec.parseMapping(try XCTUnwrap(spec.configOverrideYAML))
-        if case .mapping(let splicedTun) = spliced["tun"] {
-            XCTAssertEqual(splicedTun["file-descriptor"], .scalar(.integer(3)))
-            XCTAssertEqual(splicedTun["device"], .scalar(.string("utun77")))
-        } else {
-            XCTFail("Expected spliced tun")
-        }
+        let splicedTun = try requireMapping("tun", in: spliced)
+        XCTAssertEqual(splicedTun["file-descriptor"], .scalar(.integer(3)))
+        XCTAssertEqual(splicedTun["device"], .scalar(.string("utun77")))
 
         // Strict-route IPv6 reject when ipv6 == false, TCP-only dns-hijack guard, port conflict rejection
         var strictV4 = AppSettings()
@@ -364,8 +341,6 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: outURL), exact64KB)
     }
 
-    // MARK: - 4. AgeDecryptor Armor, Slice & Stanza Hardening
-
     func testAgeDecryptorArmorSliceAndStanzaHardening() throws {
         XCTAssertEqual(
             try AgeDecryptor.decryptIfNeeded(Data("mode: rule\n".utf8), identityKey: nil),
@@ -375,14 +350,7 @@ final class YAMLAndCryptoTests: XCTestCase {
         bomArmored.append(Data("  \n-----BEGIN AGE ENCRYPTED FILE-----\n".utf8))
         XCTAssertTrue(AgeDecryptor.isEncrypted(bomArmored))
 
-        let fixtureDir = try XCTUnwrap(
-            Bundle.module.url(forResource: "Fixtures/AgeRoundTrip", withExtension: nil))
-        let cipherData = try Data(contentsOf: fixtureDir.appendingPathComponent("ciphertext.age"))
-        let identity = try String(
-            contentsOf: fixtureDir.appendingPathComponent("identity.txt"), encoding: .utf8)
-        let expectedYAML = try String(
-            contentsOf: fixtureDir.appendingPathComponent("expected.yaml"), encoding: .utf8)
-
+        let (cipherData, identity, expectedYAML, _) = try ageFixture()
         let armoredText =
             "-----BEGIN AGE ENCRYPTED FILE-----\n"
             + cipherData.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
@@ -405,7 +373,35 @@ final class YAMLAndCryptoTests: XCTestCase {
             try AgeDecryptor.decryptIfNeeded(Data(mixedScrypt.utf8), identityKey: identity))
     }
 
-    // MARK: - 5. PACServer Rendering, Request Classification & Structural Validation
+    @MainActor
+    func testPACTemplateSizeLimitAndLegacyFile() async throws {
+        let storage = makeTempStorage()
+        let network = SystemNetworkManager(storage: storage)
+        let prefix = "function FindProxyForURL(url, host) { return 'DIRECT'; }\n// 端口 %mixed-port%"
+        let limit = 1_048_576
+        let exact = prefix + String(repeating: " ", count: limit - prefix.utf8.count)
+        let listeners = ListenerSettings(mixed: .init(number: 7890, enabled: true))
+        try await network.savePACScript(exact, listeners: listeners, applyLive: false)
+        XCTAssertTrue(try storage.readPACScript() == exact)
+        let oversized = exact + " "
+        XCTAssertLessThan(PACServer.render(template: oversized, listeners: listeners).utf8.count, limit)
+        do {
+            try await network.savePACScript(oversized, listeners: listeners, applyLive: false)
+            XCTFail("An oversized template must fail even if its rendered script fits")
+        } catch { XCTAssertTrue(error is AppError) }
+        XCTAssertTrue(try storage.readPACScript() == exact)
+        try Data(oversized.utf8).write(to: storage.pacFileURL)
+        XCTAssertThrowsError(try storage.readPACScript())
+        let draft = PACScriptDraftModel()
+        draft.loadIfNeeded(from: storage)
+        XCTAssertNotNil(draft.loadError)
+        XCTAssertFalse(draft.isDirty)
+        XCTAssertTrue(try Data(contentsOf: storage.pacFileURL) == Data(oversized.utf8))
+        try Data(exact.utf8).write(to: storage.pacFileURL)
+        draft.loadIfNeeded(from: storage)
+        XCTAssertNil(draft.loadError)
+        XCTAssertTrue(draft.currentScript == exact)
+    }
 
     func testPACServerRenderClassificationAndValidation() async throws {
         let template = AppStorage.defaultPACScript()
@@ -431,70 +427,58 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertFalse(renderedSocks.contains("PROXY "))
         XCTAssertNoThrow(try PACServer.validate(script: renderedSocks))
 
-        // Valid arrow, regex character-class `[...]`, division `100 / 2`, & template literal PAC scripts
-        XCTAssertNoThrow(
-            try PACServer.validate(
-                script: """
-                    const FindProxyForURL = (url, host) => {
-                      const port = 15780 / 2;
-                      if (/^https?:\\/\\/[^/]+\\/[a-z()]+/.test(url)) return "DIRECT";
-                      return `PROXY 127.0.0.1:${port}`;
-                    };
-                    """))
-        XCTAssertNoThrow(
-            try PACServer.validate(script: "const FindProxyForURL = (url, host) => \"DIRECT\";"))
-        XCTAssertNoThrow(
-            try PACServer.validate(script: "const FindProxyForURL = url => \"DIRECT\";"))
-        XCTAssertNoThrow(
-            try PACServer.validate(
-                script: """
-                    function FindProxyForURL(url, host) {
-                      var i = 4;
-                      var half = i++ / 2;
-                      var quarter = i-- / 4;
-                      return /local/.test(host) ? "DIRECT" : "PROXY 127.0.0.1:7890";
-                    }
-                    """))
-        XCTAssertNoThrow(
-            try PACServer.validate(
-                script: #"const FindProxyForURL = (url = `${"http://a"}`, host) => `PROXY ${host}:7890`;"#))
-        XCTAssertNoThrow(
-            try PACServer.validate(
-                script: """
-                    function FindProxyForURL(url, host, opts = {}) {
-                      if (isPlainHostName(host)) { return "DIRECT"; }
-                      /[(]/.test(url);
-                      if (host) /[(]/.test(url);
-                      return "PROXY 127.0.0.1:7890; \\\r\nDIRECT";
-                    }
-                    """))
+        let validScripts = [
+            """
+            const FindProxyForURL = (url, host) => {
+              const port = 15780 / 2;
+              if (/^https?:\\/\\/[^/]+\\/[a-z()]+/.test(url)) return "DIRECT";
+              return `PROXY 127.0.0.1:${port}`;
+            };
+            """,
+            "const FindProxyForURL = (url, host) => \"DIRECT\";",
+            "const FindProxyForURL = url => \"DIRECT\";",
+            """
+            function FindProxyForURL(url, host) {
+              var i = 4;
+              var half = i++ / 2;
+              var quarter = i-- / 4;
+              return /local/.test(host) ? "DIRECT" : "PROXY 127.0.0.1:7890";
+            }
+            """,
+            #"const FindProxyForURL = (url = `${"http://a"}`, host) => `PROXY ${host}:7890`;"#,
+            """
+            function FindProxyForURL(url, host, opts = {}) {
+              if (isPlainHostName(host)) { return "DIRECT"; }
+              /[(]/.test(url);
+              if (host) /[(]/.test(url);
+              return "PROXY 127.0.0.1:7890; \\\r\nDIRECT";
+            }
+            """,
+        ]
+        for script in validScripts { XCTAssertNoThrow(try PACServer.validate(script: script), script) }
 
-        // Reject empty, >1 MB, missing/non-function FindProxyForURL, missing/empty return, `returned` identifier, unbalanced brackets, and unterminated comment/string/template/regex
-        XCTAssertThrowsError(try PACServer.validate(script: "const FindProxyForURL = (u, h) => ;"))
-        XCTAssertThrowsError(try PACServer.validate(script: "   "))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: String(repeating: " ", count: 1_048_577)))
-        XCTAssertThrowsError(try PACServer.validate(script: "var x = 1;"))
-        XCTAssertThrowsError(try PACServer.validate(script: "var FindProxyForURL = 42;"))
-        XCTAssertThrowsError(try PACServer.validate(script: "function FindProxyForURL( {"))
-        XCTAssertThrowsError(
-            try PACServer.validate(
-                script: "function FindProxyForURL(u, h) { const a = [1, 2); return \"DIRECT\"; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { /* unterminated }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { return \"unterminated; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { return `unterminated; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(
-                script: "function FindProxyForURL(u, h) { if (/unterminated) return \"DIRECT\"; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { const x = 1; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { const returned = \"DIRECT\"; }"))
-        XCTAssertThrowsError(
-            try PACServer.validate(script: "function FindProxyForURL(u, h) { return; }"))
+        let invalidScripts = [
+            ("empty arrow expression", "const FindProxyForURL = (u, h) => ;"),
+            ("blank script", "   "),
+            ("size limit", String(repeating: " ", count: 1_048_577)),
+            ("missing entry point", "var x = 1;"),
+            ("non-function entry point", "var FindProxyForURL = 42;"),
+            ("incomplete declaration", "function FindProxyForURL( {"),
+            ("mismatched bracket", "function FindProxyForURL(u, h) { const a = [1, 2); return \"DIRECT\"; }"),
+            ("unterminated comment", "function FindProxyForURL(u, h) { /* unterminated }"),
+            ("unterminated string", "function FindProxyForURL(u, h) { return \"unterminated; }"),
+            ("unterminated template", "function FindProxyForURL(u, h) { return `unterminated; }"),
+            (
+                "unterminated regex",
+                "function FindProxyForURL(u, h) { if (/unterminated) return \"DIRECT\"; }"
+            ),
+            ("missing return", "function FindProxyForURL(u, h) { const x = 1; }"),
+            ("returned identifier", "function FindProxyForURL(u, h) { const returned = \"DIRECT\"; }"),
+            ("empty return", "function FindProxyForURL(u, h) { return; }"),
+        ]
+        for (reason, script) in invalidScripts {
+            XCTAssertThrowsError(try PACServer.validate(script: script), reason)
+        }
 
         // Mid-handshake `MihomoSession.close()` / `LoopbackWebSocketClient.close()` must abort immediately (not hang until timeout)
         let stalled = try TestNet.openStalledLoopbackListener()
@@ -520,22 +504,17 @@ final class YAMLAndCryptoTests: XCTestCase {
         )
 
         // LoopbackWebSocketClient boundary inputs, `.waiting(ECONNREFUSED)` fast-fail, and non-101 HTTP rejection
-        XCTAssertThrowsError(
-            try LoopbackWebSocketClient(
-                endpoint: CoreControllerEndpoint(host: "", port: 9090, secret: ""),
-                requestTarget: "/traffic", maxMessageBytes: 4096))
-        XCTAssertThrowsError(
-            try LoopbackWebSocketClient(
-                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 0, secret: ""),
-                requestTarget: "/traffic", maxMessageBytes: 4096))
-        XCTAssertThrowsError(
-            try LoopbackWebSocketClient(
-                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 9090, secret: "bad\r\nhdr"),
-                requestTarget: "/traffic", maxMessageBytes: 4096))
-        XCTAssertThrowsError(
-            try LoopbackWebSocketClient(
-                endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: 9090, secret: ""),
-                requestTarget: "/traffic\r\nX: 1", maxMessageBytes: 4096))
+        let invalidRequests: [(String, CoreControllerEndpoint, String)] = [
+            ("empty host", .init(host: "", port: 9090, secret: ""), "/traffic"),
+            ("zero port", .init(port: 0, secret: ""), "/traffic"),
+            ("newline in secret", .init(port: 9090, secret: "bad\r\nhdr"), "/traffic"),
+            ("newline in target", .init(port: 9090, secret: ""), "/traffic\r\nX: 1"),
+        ]
+        for (reason, endpoint, target) in invalidRequests {
+            XCTAssertThrowsError(
+                try LoopbackWebSocketClient(endpoint: endpoint, requestTarget: target, maxMessageBytes: 4096),
+                reason)
+        }
 
         let unusedPort = try TestNet.freeLoopbackPort()
         let refusedClient = try LoopbackWebSocketClient(
@@ -566,19 +545,17 @@ final class YAMLAndCryptoTests: XCTestCase {
             XCTAssertEqual((error as? AppError)?.httpStatusCode, 200)
         }
 
-        // HTTP request-line classification
-        XCTAssertEqual(
-            PACServer.classifyHTTPRequestLine(from: Data("GET /proxy.pac?v=2 HTTP/1.1\r\n\r\n".utf8)),
-            .pac(isHead: false))
-        XCTAssertEqual(
-            PACServer.classifyHTTPRequestLine(from: Data("HEAD /proxy.pac HTTP/1.1\r\n\r\n".utf8)),
-            .pac(isHead: true))
-        XCTAssertEqual(
-            PACServer.classifyHTTPRequestLine(from: Data("POST /proxy.pac HTTP/1.1\r\n\r\n".utf8)),
-            .methodNotAllowed)
-        XCTAssertEqual(
-            PACServer.classifyHTTPRequestLine(from: Data("GET /proxy.pac.bak HTTP/1.1\r\n\r\n".utf8)),
-            .notFound)
+        let requestLines: [(String, PACServer.RequestClassification)] = [
+            ("GET /proxy.pac?v=2", .pac(isHead: false)),
+            ("HEAD /proxy.pac", .pac(isHead: true)),
+            ("POST /proxy.pac", .methodNotAllowed),
+            ("GET /proxy.pac.bak", .notFound),
+        ]
+        for (line, expected) in requestLines {
+            XCTAssertEqual(
+                PACServer.classifyHTTPRequestLine(from: Data("\(line) HTTP/1.1\r\n\r\n".utf8)), expected, line
+            )
+        }
 
         // ?v=N cache busting
         let server = PACServer()
@@ -591,8 +568,6 @@ final class YAMLAndCryptoTests: XCTestCase {
             template: template, listeners: ListenerSettings(), forceCacheBust: true)
         XCTAssertNotEqual(url1, urlBusted)
     }
-
-    // MARK: - 6. SyntaxHighlighter Tokenization & Dynamic Appearance
 
     @MainActor
     func testSyntaxHighlighterLanguagesAndDynamicColors() throws {

@@ -4,6 +4,11 @@ import Foundation
 import Synchronization
 import SystemConfiguration
 
+/// The preferences file was committed, so disconnect recovery must still own this change.
+struct CommittedNetworkSettingsError: Error {
+    let fault: HelperFault
+}
+
 protocol HelperSystemNetworkAdapting: Sendable {
     var hasProxyBackup: Bool { get }
     var hasDNSBackup: Bool { get }
@@ -56,7 +61,10 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         var appliedProxiesByService: [String: SavedProxyState]?
         var dnsByService: [String: [String]]?
         var appliedDNSByService: [String: [String]]?
+        var pendingApply: Set<PreferenceKind>?
     }
+
+    enum PreferenceKind: String, Codable, Sendable { case proxy, dns }
 
     private enum BaselineReadOutcome {
         case missing
@@ -83,8 +91,14 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         }
     }
 
-    var hasProxyBackup: Bool { loadBaseline().proxiesByService != nil }
-    var hasDNSBackup: Bool { loadBaseline().dnsByService != nil }
+    var hasProxyBackup: Bool {
+        let baseline = loadBaseline()
+        return baseline.proxiesByService != nil || baseline.pendingApply?.contains(.proxy) == true
+    }
+    var hasDNSBackup: Bool {
+        let baseline = loadBaseline()
+        return baseline.dnsByService != nil || baseline.pendingApply?.contains(.dns) == true
+    }
 
     static func validateProxyFields(_ fields: HelperProxyFields) throws {
         let allowedHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
@@ -270,32 +284,29 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
                     guard anyChanged else {
                         if wroteNewBaseline {
-                            try? saveBaselineLocked(&cachedBaseline, originalBaseline)
+                            try saveBaselineLocked(&cachedBaseline, originalBaseline)
                             wroteNewBaseline = false
                         }
+                        try commitAndApply(
+                            prefs, .proxy, changed: false, baseline: &cachedBaseline, committed: &committed)
                         return
                     }
 
                     var baseline = originalBaseline
                     var snapshot = baseline.proxiesByService ?? [:]
                     var appliedSnapshot = baseline.appliedProxiesByService ?? [:]
-                    var baselineChanged = false
                     for item in targetEntries {
                         if snapshot[item.id] == nil {
                             snapshot[item.id] = Self.decodeProxyState(item.existing)
-                            baselineChanged = true
                         }
                         let expectedApplied = Self.decodeProxyState(item.updated)
                         if appliedSnapshot[item.id] != expectedApplied {
                             appliedSnapshot[item.id] = expectedApplied
-                            baselineChanged = true
                         }
                     }
                     baseline.proxiesByService = snapshot
                     baseline.appliedProxiesByService = appliedSnapshot
-                    if (baselineChanged || originalBaseline.proxiesByService == nil)
-                        && baseline != precomputedBaseline
-                    {
+                    if baseline != cachedBaseline {
                         try saveBaselineLocked(&cachedBaseline, baseline)
                         wroteNewBaseline = true
                     }
@@ -307,7 +318,8 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                             throw fault(.io, "Failed to set proxy configuration for service \(item.id).")
                         }
                     }
-                    try commitAndApply(prefs, committed: &committed)
+                    try commitAndApply(
+                        prefs, .proxy, changed: true, baseline: &cachedBaseline, committed: &committed)
                 }
             } catch {
                 if wroteNewBaseline && !committed {
@@ -357,18 +369,32 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
     }
 
-    private static func hasResidualLoopbackProxy(_ state: SavedProxyState) -> Bool {
-        let eps = [state.fields.http, state.fields.https, state.fields.socks]
-        if eps.contains(where: { $0.enabled && isLoopbackProxyHost($0.host) }) {
-            return true
+    static func clearingResidualLoopbackProxies(in existing: [String: Any]) -> [String: Any]? {
+        let fields = decodeProxyState(existing).fields
+        var updated = existing
+        var changed = false
+        for (endpoint, enabled, host, port) in [
+            (fields.http, kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort),
+            (
+                fields.https, kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSProxy,
+                kSCPropNetProxiesHTTPSPort
+            ),
+            (
+                fields.socks, kSCPropNetProxiesSOCKSEnable, kSCPropNetProxiesSOCKSProxy,
+                kSCPropNetProxiesSOCKSPort
+            ),
+        ] where endpoint.enabled && isLoopbackProxyHost(endpoint.host) {
+            updated[enabled as String] = 0
+            updated[host as String] = nil
+            updated[port as String] = nil
+            changed = true
         }
-        if state.fields.pacEnabled {
-            let pacText = state.rawPACURLString ?? state.fields.pacURL?.absoluteString ?? ""
-            if let url = URL(string: pacText), let host = url.host, isLoopbackProxyHost(host) {
-                return true
-            }
+        if fields.pacEnabled, let host = fields.pacURL?.host, isLoopbackProxyHost(host) {
+            updated[kSCPropNetProxiesProxyAutoConfigEnable as String] = 0
+            updated[kSCPropNetProxiesProxyAutoConfigURLString as String] = nil
+            changed = true
         }
-        return false
+        return changed ? updated : nil
     }
 
     private static func isResidualTunAutoDNS(_ servers: [String]) -> Bool {
@@ -389,10 +415,10 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         try withBaselineLock { cachedBaseline in
             var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
             guard let saved = baseline.proxiesByService else {
-                guard force else { return }
+                guard force || baseline.pendingApply?.contains(.proxy) == true else { return }
                 // Baseline missing/corrupt during explicit System Network Recovery: sweep residual loopback proxies.
                 try withLockedPreferences { prefs in
-                    let activeIDs = try activeServiceIDs(in: prefs)
+                    let activeIDs = force ? try activeServiceIDs(in: prefs) : []
                     var anyModified = false
                     var firstSweepError: Error?
                     for id in activeIDs {
@@ -400,27 +426,19 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                             let entry = try? protocolEntry(
                                 serviceID: id, type: kSCNetworkProtocolTypeProxies, in: prefs)
                         else { continue }
-                        let currentDecoded = Self.decodeProxyState(entry.values)
-                        guard Self.hasResidualLoopbackProxy(currentDecoded) else { continue }
-                        let cleaned = Self.encodeProxy(
-                            HelperProxyFields(),
-                            rawPACURLOverride: nil,
-                            autoDiscoveryOverride: currentDecoded.autoDiscoveryEnabled,
-                            preserving: entry.values,
-                            preserveDisabledEndpoints: false)
-                        if !(entry.values as NSDictionary).isEqual(to: cleaned) {
-                            if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
-                                anyModified = true
-                            } else if firstSweepError == nil {
-                                firstSweepError = fault(
-                                    .io, "Failed to clear residual proxy configuration for service \(id).")
-                            }
+                        guard let cleaned = Self.clearingResidualLoopbackProxies(in: entry.values) else {
+                            continue
+                        }
+                        if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
+                            anyModified = true
+                        } else if firstSweepError == nil {
+                            firstSweepError = fault(
+                                .io, "Failed to clear residual proxy configuration for service \(id).")
                         }
                     }
-                    if anyModified {
-                        var committed = false
-                        try commitAndApply(prefs, committed: &committed)
-                    }
+                    var committed = false
+                    try commitAndApply(
+                        prefs, .proxy, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
                     if let firstSweepError { throw firstSweepError }
                 }
                 return
@@ -479,12 +497,12 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     }
                 }
 
-                if anyModified {
-                    var committed = false
-                    try commitAndApply(prefs, committed: &committed)
-                }
+                var committed = false
+                try commitAndApply(
+                    prefs, .proxy, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
             }
 
+            baseline.pendingApply = cachedBaseline?.pendingApply
             // Persist/unlink baseline OUTSIDE `SCPreferencesLock` (`[5.7]`).
             baseline.proxiesByService = remaining.isEmpty ? nil : remaining
             baseline.appliedProxiesByService =
@@ -591,32 +609,29 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
 
                     guard anyChanged else {
                         if wroteNewBaseline {
-                            try? saveBaselineLocked(&cachedBaseline, originalBaseline)
+                            try saveBaselineLocked(&cachedBaseline, originalBaseline)
                             wroteNewBaseline = false
                         }
+                        try commitAndApply(
+                            prefs, .dns, changed: false, baseline: &cachedBaseline, committed: &committed)
                         return
                     }
 
                     var baseline = originalBaseline
                     var snapshot = baseline.dnsByService ?? [:]
                     var appliedSnapshot = baseline.appliedDNSByService ?? [:]
-                    var baselineChanged = false
                     for item in targetEntries {
                         if snapshot[item.id] == nil {
                             snapshot[item.id] =
                                 item.existing[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
-                            baselineChanged = true
                         }
                         if appliedSnapshot[item.id] != servers {
                             appliedSnapshot[item.id] = servers
-                            baselineChanged = true
                         }
                     }
                     baseline.dnsByService = snapshot
                     baseline.appliedDNSByService = appliedSnapshot
-                    if (baselineChanged || originalBaseline.dnsByService == nil)
-                        && baseline != precomputedBaseline
-                    {
+                    if baseline != cachedBaseline {
                         try saveBaselineLocked(&cachedBaseline, baseline)
                         wroteNewBaseline = true
                     }
@@ -630,7 +645,8 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                             throw fault(.io, "Failed to set DNS configuration for service \(item.id).")
                         }
                     }
-                    try commitAndApply(prefs, committed: &committed)
+                    try commitAndApply(
+                        prefs, .dns, changed: true, baseline: &cachedBaseline, committed: &committed)
                 }
             } catch {
                 if wroteNewBaseline && !committed {
@@ -645,10 +661,10 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         try withBaselineLock { cachedBaseline in
             var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force)
             guard let saved = baseline.dnsByService else {
-                guard force else { return }
+                guard force || baseline.pendingApply?.contains(.dns) == true else { return }
                 // Baseline missing/corrupt during explicit System Network Recovery: sweep residual FakeIP/ULA DNS.
                 try withLockedPreferences { prefs in
-                    let activeIDs = try activeServiceIDs(in: prefs)
+                    let activeIDs = force ? try activeServiceIDs(in: prefs) : []
                     var anyModified = false
                     var firstSweepError: Error?
                     for id in activeIDs {
@@ -668,10 +684,9 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                                 .io, "Failed to clear residual DNS configuration for service \(id).")
                         }
                     }
-                    if anyModified {
-                        var committed = false
-                        try commitAndApply(prefs, committed: &committed)
-                    }
+                    var committed = false
+                    try commitAndApply(
+                        prefs, .dns, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
                     if let firstSweepError { throw firstSweepError }
                 }
                 return
@@ -721,12 +736,12 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     }
                 }
 
-                if anyModified {
-                    var committed = false
-                    try commitAndApply(prefs, committed: &committed)
-                }
+                var committed = false
+                try commitAndApply(
+                    prefs, .dns, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
             }
 
+            baseline.pendingApply = cachedBaseline?.pendingApply
             // Persist/unlink baseline OUTSIDE `SCPreferencesLock` (`[5.7]`).
             baseline.dnsByService = remaining.isEmpty ? nil : remaining
             baseline.appliedDNSByService =
@@ -836,13 +851,41 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         return (proto, dict)
     }
 
-    private func commitAndApply(_ prefs: SCPreferences, committed: inout Bool) throws {
-        guard SCPreferencesCommitChanges(prefs) else {
+    private func commitAndApply(
+        _ prefs: SCPreferences, _ kind: PreferenceKind, changed: Bool, baseline: inout Baseline?,
+        committed: inout Bool
+    ) throws {
+        try commitAndApply(
+            kind, changed: changed, baseline: &baseline, committed: &committed,
+            commit: { SCPreferencesCommitChanges(prefs) }, apply: { SCPreferencesApplyChanges(prefs) })
+    }
+
+    func commitAndApply(
+        _ kind: PreferenceKind, changed: Bool, baseline: inout Baseline?, committed: inout Bool,
+        commit: () -> Bool, apply: () -> Bool
+    ) throws {
+        let previous = baseline ?? Baseline()
+        let pending = previous.pendingApply?.contains(kind) == true
+        guard changed || pending else { return }
+        var recorded = previous
+        if !pending {
+            recorded.pendingApply = (recorded.pendingApply ?? []).union([kind])
+            try saveBaselineLocked(&baseline, recorded)
+        }
+        if changed && !commit() {
+            if !pending { try saveBaselineLocked(&baseline, previous) }
             throw fault(.io, "SCPreferencesCommitChanges failed.")
         }
         committed = true
-        guard SCPreferencesApplyChanges(prefs) else {
-            throw fault(.io, "SCPreferencesApplyChanges failed after commit.")
+        guard apply() else {
+            throw CommittedNetworkSettingsError(
+                fault: fault(.io, "SCPreferencesApplyChanges failed after commit."))
+        }
+        recorded.pendingApply?.remove(kind)
+        if recorded.pendingApply?.isEmpty == true { recorded.pendingApply = nil }
+        do { try saveBaselineLocked(&baseline, recorded) } catch {
+            throw CommittedNetworkSettingsError(
+                fault: fault(.io, "Could not acknowledge applied preferences: \(error.localizedDescription)"))
         }
     }
 
@@ -955,7 +998,9 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
     }
 
     private func saveBaselineLocked(_ cachedBaseline: inout Baseline?, _ baseline: Baseline) throws {
-        if baseline.proxiesByService == nil && baseline.dnsByService == nil {
+        if baseline.proxiesByService == nil && baseline.dnsByService == nil
+            && baseline.pendingApply?.isEmpty != false
+        {
             var st = stat()
             if lstat(baselineURL.path, &st) == 0 {
                 guard (st.st_mode & S_IFMT) == S_IFREG,
