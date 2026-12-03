@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import SwiftUI
+import Synchronization
 
 // MARK: - Lightweight Cached Group Icon View
 
@@ -224,14 +225,26 @@ final class GroupIconCache {
             task = created
         }
 
+        let released = Mutex(false)
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: { [weak self] in
+            guard
+                released.withLock({ state in
+                    defer { state = true }
+                    return !state
+                })
+            else { return }
             Task { @MainActor [weak self] in
                 self?.releaseWaiter(for: urlString, task: task, cancelIfEmpty: true)
             }
         }
-        releaseWaiter(for: urlString, task: task, cancelIfEmpty: false)
+        if released.withLock({ state in
+            defer { state = true }
+            return !state
+        }) {
+            releaseWaiter(for: urlString, task: task, cancelIfEmpty: false)
+        }
 
         if let (img, bytes) = result {
             if !Task.isCancelled {
