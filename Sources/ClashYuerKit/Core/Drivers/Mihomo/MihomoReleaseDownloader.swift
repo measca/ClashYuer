@@ -20,6 +20,8 @@ struct CoreReleaseInfo: Equatable, Sendable {
 }
 
 extension MihomoDriver {
+    static let maxDecompressedBytes = 128 * 1024 * 1024
+
     // MARK: - Release Discovery & Streaming Download
 
     private static func makeReleaseSession(
@@ -341,7 +343,6 @@ extension MihomoDriver {
         }
         defer { inflateEnd(&stream) }
 
-        let maxDecompressedBytes = 128 * 1024 * 1024
         let chunkSize = 64 * 1024
         var outBuffer = [UInt8](repeating: 0, count: chunkSize)
         var archiveHasher = expectedArchiveSHA256 != nil ? SHA256() : nil

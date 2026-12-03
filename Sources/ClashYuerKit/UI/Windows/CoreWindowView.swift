@@ -313,10 +313,14 @@ struct CoreMaintenancePage: View {
         let isChecking = upgrader.isChecking
         let isDownloading = upgrader.isDownloading
         return Group {
-            if state.selectedInstallation == nil {
+            if state.selectedInstallation.map({ FileManager.default.isExecutableFile(atPath: $0.binaryPath) })
+                != true
+            {
                 Button(action: triggerDownloadLatestCore) {
                     updateRowLabel(
-                        title: state.tr("下载内核", "Download Core"), detail: coreDownloadDetail,
+                        title: state.selectedInstallation == nil
+                            ? state.tr("下载内核", "Download Core") : state.tr("重新安装内核", "Reinstall Core"),
+                        detail: coreDownloadDetail,
                         detailColor: .secondary, loading: isChecking || isDownloading, accent: false,
                         trailing: "arrow.down.to.line")
                 }
@@ -327,7 +331,8 @@ struct CoreMaintenancePage: View {
                     triggerInstallCoreUpdate(release: release, asset: asset)
                 } label: {
                     updateRowLabel(
-                        title: state.tr("更新内核", "Update Core"),
+                        title: upgrader.damagedInstallationID == state.selectedInstallationID
+                            ? state.tr("重新安装内核", "Reinstall Core") : state.tr("更新内核", "Update Core"),
                         detail: isDownloading ? coreDownloadingText : release.version,
                         detailColor: isDownloading ? .secondary : AppTheme.accent(for: colorScheme),
                         loading: isDownloading, accent: true, trailing: "arrow.down.to.line")
