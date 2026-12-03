@@ -7,6 +7,13 @@ import XCTest
 @testable import ClashYuerKit
 
 extension XCTestCase {
+    // Unlike XCTest's autoclosure, an evaluated argument can contain an async call.
+    func expectEqual<T: Equatable>(
+        _ actual: T, _ expected: T, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(actual, expected, file: file, line: line)
+    }
+
     func ageFixture() throws -> (ciphertext: Data, identity: String, yaml: String, sha: String) {
         let dir = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/AgeRoundTrip", withExtension: nil))
         func read(_ name: String) throws -> String {
@@ -32,6 +39,15 @@ func waitUntil(_ ready: @autoclosure () -> Bool, attempts: Int, intervalMS: Int)
         if ready() { return }
         try await Task.sleep(for: .milliseconds(intervalMS))
     }
+}
+
+@MainActor
+func assertEventually(
+    _ ready: @autoclosure () -> Bool, attempts: Int = 100, intervalMS: Int = 10,
+    file: StaticString = #filePath, line: UInt = #line
+) async throws {
+    defer { XCTAssertTrue(ready(), file: file, line: line) }
+    try await waitUntil(ready(), attempts: attempts, intervalMS: intervalMS)
 }
 
 actor GatedProxyPreferences: SystemProxyPreferences {
@@ -523,24 +539,17 @@ enum MockMihomoBinary {
 
 final class TestLoopbackHTTPServer: @unchecked Sendable {
     struct RouteResponse: Sendable {
-        let status: Int
-        let headers: [String: String]
+        var status = 200
+        var headers: [String: String] = [:]
         let body: Data
-        let delayMs: Int
-
-        init(status: Int = 200, headers: [String: String] = [:], body: Data, delayMs: Int = 0) {
-            self.status = status
-            self.headers = headers
-            self.body = body
-            self.delayMs = delayMs
-        }
+        var includeContentLength = true
+        var delayMs = 0
     }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "com.clashyuer.tests.http")
     private let lock = NSLock()
-    private var routes: [String: RouteResponse] = [:]
-    private var dynamicRoutes: [String: @Sendable ([String: String]) -> RouteResponse] = [:]
+    private var routes: [String: @Sendable ([String: String]) -> RouteResponse] = [:]
     private var counts: [String: Int] = [:]
     private(set) var port: UInt16 = 0
 
@@ -553,43 +562,27 @@ final class TestLoopbackHTTPServer: @unchecked Sendable {
         let server = TestLoopbackHTTPServer(listener: listener)
         listener.newConnectionHandler = { [weak server] conn in server?.handle(conn) }
 
-        final class Once: @unchecked Sendable {
-            private let lock = NSLock()
-            private var fired = false
-            func take() -> Bool {
-                lock.withLock {
-                    guard !fired else { return false }
-                    fired = true
-                    return true
-                }
-            }
-        }
-        let bound: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let once = Once()
+        server.port = try await withAsyncTimeoutAndCancellation(
+            timeoutSeconds: 5, timeoutError: { AppError.network("Test listener timed out") },
+            onTimeout: { listener.cancel() }, onCancel: { listener.cancel() }
+        ) { finish in
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if let p = listener.port?.rawValue, once.take() { cont.resume(returning: p) }
-                case .failed(let err):
-                    if once.take() { cont.resume(throwing: err) }
+                    if let port = listener.port { _ = finish(.success(port.rawValue)) }
+                case .failed(let error): _ = finish(.failure(error))
+                case .cancelled: _ = finish(.failure(CancellationError()))
                 default: break
                 }
             }
             listener.start(queue: DispatchQueue(label: "com.clashyuer.tests.http.listener"))
         }
-        server.port = bound
+        listener.stateUpdateHandler = nil
         return server
     }
 
     func url(for path: String) -> URL {
         URL(string: "http://127.0.0.1:\(port)\(path)")!
-    }
-
-    func setRoute(_ path: String, response: RouteResponse) {
-        lock.withLock {
-            dynamicRoutes.removeValue(forKey: path)
-            routes[path] = response
-        }
     }
 
     func setRoute(
@@ -599,18 +592,15 @@ final class TestLoopbackHTTPServer: @unchecked Sendable {
         headers: [String: String] = [:],
         delayMs: Int = 0
     ) {
-        setRoute(
-            path, response: RouteResponse(status: status, headers: headers, body: body, delayMs: delayMs))
+        let response = RouteResponse(status: status, headers: headers, body: body, delayMs: delayMs)
+        setDynamicRoute(path) { _ in response }
     }
 
     func setDynamicRoute(
         _ path: String,
         handler: @escaping @Sendable ([String: String]) -> RouteResponse
     ) {
-        lock.withLock {
-            routes.removeValue(forKey: path)
-            dynamicRoutes[path] = handler
-        }
+        lock.withLock { routes[path] = handler }
     }
 
     func resetCount(for path: String) {
@@ -643,17 +633,15 @@ final class TestLoopbackHTTPServer: @unchecked Sendable {
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 reqHeaders[key] = value
             }
-            let (dyn, stat) = self.lock.withLock {
+            let handler = self.lock.withLock {
                 self.counts[path, default: 0] += 1
-                return (self.dynamicRoutes[path], self.routes[path])
+                return self.routes[path]
             }
-            let resp =
-                dyn?(reqHeaders)
-                ?? stat
-                ?? RouteResponse(status: 404, headers: [:], body: Data("not found".utf8))
+            let resp = handler?(reqHeaders) ?? RouteResponse(status: 404, body: Data("not found".utf8))
             let sendBlock: @Sendable () -> Void = {
                 var head = "HTTP/1.1 \(resp.status) \(resp.status == 200 ? "OK" : "Error")\r\n"
-                head += "Content-Length: \(resp.body.count)\r\nConnection: close\r\n"
+                if resp.includeContentLength { head += "Content-Length: \(resp.body.count)\r\n" }
+                head += "Connection: close\r\n"
                 for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
                 head += "\r\n"
                 var payload = Data(head.utf8)

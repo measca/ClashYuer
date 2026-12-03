@@ -3,9 +3,75 @@ import Foundation
 import Network
 import Synchronization
 
+/// A per-task delegate. URLSession delivers its callbacks on the session's serial delegate queue.
+private final class ControllerResponse: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let continuation: OnceContinuation<Data>
+    private var body = Data()
+    private var httpFailure: Int?
+    private static let errorLimit = 4096
+
+    init(maxBytes: Int, continuation: CheckedContinuation<Data, Error>) {
+        self.maxBytes = maxBytes
+        self.continuation = OnceContinuation(continuation)
+    }
+
+    private var tooLarge: AppError {
+        .network("Core controller response exceeds the \(maxBytes)-byte limit.")
+    }
+
+    private func httpError(_ status: Int) -> AppError {
+        .coreAPIError(statusCode: status, message: String(data: body, encoding: .utf8) ?? "HTTP \(status)")
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            continuation.resume(throwing: AppError.network("Invalid HTTP response from core controller."))
+            completionHandler(.cancel)
+            return
+        }
+        if !(200...299).contains(http.statusCode) { httpFailure = http.statusCode }
+        if httpFailure == nil && http.expectedContentLength > Int64(maxBytes) {
+            continuation.resume(throwing: tooLarge)
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let remaining = (httpFailure == nil ? maxBytes : Self.errorLimit) - body.count
+        guard data.count <= remaining else {
+            if let httpFailure {
+                body.append(data.prefix(remaining))
+                continuation.resume(throwing: httpError(httpFailure))
+            } else {
+                continuation.resume(throwing: tooLarge)
+            }
+            dataTask.cancel()
+            return
+        }
+        body.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            continuation.resume(throwing: error)
+        } else if let httpFailure {
+            continuation.resume(throwing: httpError(httpFailure))
+        } else {
+            continuation.resume(returning: body)
+        }
+    }
+}
+
 /// Mihomo REST & WebSocket session with `Mutex` synchronization and deterministic loopback TCP WebSocket streams.
 final class MihomoSession: Sendable {
     static let restMaxConnectionsPerHost = 128
+    private static let catalogResponseLimit = 32 * 1024 * 1024
 
     private struct SessionState {
         var restSession: URLSession?
@@ -72,7 +138,8 @@ final class MihomoSession: Sendable {
                 case logLevel = "log-level"
             }
         }
-        let dto = try await getJSON("/configs", timeoutSeconds: timeoutSeconds, as: DTO.self)
+        let dto = try await getJSON(
+            "/configs", timeoutSeconds: timeoutSeconds, maxBytes: 4 * 1024 * 1024, as: DTO.self)
         return CoreObservedConfig(
             mode: CoreMode(rawValue: (dto.mode ?? "rule").lowercased()) ?? .rule,
             tunEnabled: dto.tun?.enable ?? false,
@@ -116,7 +183,8 @@ final class MihomoSession: Sendable {
         }
         struct RootDTO: Decodable { let proxies: [String: ProxyDTO] }
 
-        let allMap = try await getJSON("/proxies", as: RootDTO.self).proxies
+        let allMap = try await getJSON("/proxies", maxBytes: Self.catalogResponseLimit, as: RootDTO.self)
+            .proxies
         let groupTypes: Set<String> = ["Selector", "URLTest", "Fallback", "LoadBalance", "Relay"]
 
         let orderedNames: [String]
@@ -192,7 +260,8 @@ final class MihomoSession: Sendable {
                 self.rules = out
             }
         }
-        return try await getJSON("/rules", as: StreamedRulesDTO.self).rules
+        return try await getJSON("/rules", maxBytes: Self.catalogResponseLimit, as: StreamedRulesDTO.self)
+            .rules
     }
 
     func providers() async throws -> [ProviderInfo] {
@@ -206,8 +275,9 @@ final class MihomoSession: Sendable {
         }
         struct RootDTO: Decodable { let providers: [String: ProviderDTO] }
 
-        async let proxyRes = getJSON("/providers/proxies", as: RootDTO.self)
-        async let ruleRes = getJSON("/providers/rules", as: RootDTO.self)
+        async let proxyRes = getJSON(
+            "/providers/proxies", maxBytes: Self.catalogResponseLimit, as: RootDTO.self)
+        async let ruleRes = getJSON("/providers/rules", maxBytes: Self.catalogResponseLimit, as: RootDTO.self)
         let (pRoot, rRoot) = try await (proxyRes, ruleRes)
 
         func mapProviders(_ map: [String: ProviderDTO], kind: ProviderKind) -> [ProviderInfo] {
@@ -268,7 +338,7 @@ final class MihomoSession: Sendable {
         let (items, reqTimeout) = delayQuery(url: url, timeoutMs: timeoutMs)
         let rawMap = try await getJSON(
             "/group/\(encodePathSegment(group))/delay",
-            query: items, timeoutSeconds: reqTimeout, as: [String: Int].self)
+            query: items, timeoutSeconds: reqTimeout, maxBytes: 4 * 1024 * 1024, as: [String: Int].self)
         return rawMap.filter { $0.value > 0 }
     }
 
@@ -292,7 +362,8 @@ final class MihomoSession: Sendable {
             }
             let connections: [ItemDTO]?
         }
-        let root = try await getJSON("/connections", timeoutSeconds: 10, as: MinimalRootDTO.self)
+        let root = try await getJSON(
+            "/connections", timeoutSeconds: 10, maxBytes: 4 * 1024 * 1024, as: MinimalRootDTO.self)
         let targetIDs = (root.connections ?? []).compactMap { item -> String? in
             item.chains?.contains(group) == true ? item.id : nil
         }
@@ -428,12 +499,26 @@ final class MihomoSession: Sendable {
         return req
     }
 
-    private func performDataTask(_ req: URLRequest) async throws -> (Data, URLResponse) {
-        guard let activeSession = state.withLock({ $0.isClosed ? nil : $0.restSession }) else {
-            throw AppError.cancelled
-        }
+    private func performDataTask(_ req: URLRequest, maxBytes: Int) async throws -> Data {
         do {
-            return try await activeSession.data(for: req)
+            let cancel = CancellationHookBox()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    // Foundation cannot create tasks once close() has invalidated the session.
+                    state.withLock { current in
+                        guard let session = current.restSession, !current.isClosed else {
+                            continuation.resume(throwing: AppError.cancelled)
+                            return
+                        }
+                        let task = session.dataTask(with: req)
+                        task.delegate = ControllerResponse(maxBytes: maxBytes, continuation: continuation)
+                        cancel.register { task.cancel() }
+                        task.resume()
+                    }
+                }
+            } onCancel: {
+                cancel.cancel()
+            }
         } catch {
             if state.withLock({ $0.isClosed }) { throw AppError.cancelled }
             throw error
@@ -444,11 +529,10 @@ final class MihomoSession: Sendable {
         _ path: String,
         query: [URLQueryItem] = [],
         timeoutSeconds: TimeInterval? = nil,
-        as type: T.Type
+        maxBytes: Int = 64 * 1024, as type: T.Type
     ) async throws -> T {
         let req = try makeRequest(method: "GET", path: path, query: query, timeoutSeconds: timeoutSeconds)
-        let (data, response) = try await performDataTask(req)
-        try validateHTTP(response, data: data)
+        let data = try await performDataTask(req, maxBytes: maxBytes)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
@@ -464,18 +548,7 @@ final class MihomoSession: Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(jsonBody)
         }
-        let (data, response) = try await performDataTask(req)
-        try validateHTTP(response, data: data)
-    }
-
-    private func validateHTTP(_ response: URLResponse, data: Data) throws {
-        guard let http = response as? HTTPURLResponse else {
-            throw AppError.network("Invalid HTTP response from core controller.")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw AppError.coreAPIError(statusCode: http.statusCode, message: msg)
-        }
+        _ = try await performDataTask(req, maxBytes: 64 * 1024)
     }
 
     private func makeWebSocketTarget(path: String, query: [URLQueryItem]) throws -> String {
@@ -755,13 +828,14 @@ private struct DecodedConnectionSnapshot: Decodable {
         let down = (try? c.decodeIfPresent(Int64.self, forKey: .downloadTotal)) ?? 0
         let up = (try? c.decodeIfPresent(Int64.self, forKey: .uploadTotal)) ?? 0
         var items: [ConnectionItem] = []
+        var seenIDs = Set<String>()
         if c.contains(.connections), (try? c.decodeNil(forKey: .connections)) != true,
             var list = try? c.nestedUnkeyedContainer(forKey: .connections)
         {
             if let est = list.count { items.reserveCapacity(est) }
             while !list.isAtEnd {
                 if let decoded = try? list.decode(DecodedItem.self) {
-                    items.append(decoded.item)
+                    if seenIDs.insert(decoded.item.id).inserted { items.append(decoded.item) }
                 } else {
                     _ = try list.decode(IgnoredJSONValue.self)
                 }

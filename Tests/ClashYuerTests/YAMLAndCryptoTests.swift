@@ -518,6 +518,46 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertNotEqual(url1, urlBusted)
     }
 
+    private static func versionError(_ session: MihomoSession) async -> AppError? {
+        do {
+            _ = try await session.version()
+            return nil
+        } catch { return error as? AppError }
+    }
+
+    func testControllerResponseSizeLimitAndHTTPErrorStatus() async throws {
+        let plainHTTP = try await TestLoopbackHTTPServer.start()
+        defer { plainHTTP.stop() }
+        let rest = MihomoSession(endpoint: .init(port: Int(plainHTTP.port), secret: ""))
+        defer { rest.close() }
+        for declared in [true, false] {
+            plainHTTP.setDynamicRoute("/version") { _ in
+                .init(body: Data(repeating: 32, count: 65_537), includeContentLength: declared)
+            }
+            expectEqual(
+                await Self.versionError(rest),
+                .network("Core controller response exceeds the 65536-byte limit."))
+        }
+        plainHTTP.setRoute("/version", status: 401, body: Data(repeating: 65, count: 8192))
+        expectEqual(await Self.versionError(rest)?.httpStatusCode, 401)
+    }
+
+    @MainActor
+    func testControllerCloseCancelsInflightAndConcurrentRequests() async throws {
+        let server = try await TestLoopbackHTTPServer.start()
+        defer { server.stop() }
+        server.setRoute("/version", body: Data(#"{"version":"test"}"#.utf8), delayMs: 5000)
+        let rest = MihomoSession(endpoint: .init(port: Int(server.port), secret: ""))
+        try await withThrowingTaskGroup(of: AppError?.self) { group in
+            group.addTask { await Self.versionError(rest) }
+            try await assertEventually(server.requestCount(for: "/version") > 0)
+            for _ in 0..<32 { group.addTask { await Self.versionError(rest) } }
+            rest.close()
+            expectEqual(await Self.versionError(rest), .cancelled)
+            for try await error in group { XCTAssertEqual(error, .cancelled) }
+        }
+    }
+
     @MainActor
     func testSyntaxHighlighterLanguagesAndDynamicColors() throws {
         let yamlSample = """
