@@ -162,7 +162,7 @@ actor SystemNetworkManager {
         try Task.checkCancellation()
         try PACServer.validateSize(template)
         let rendered = PACServer.render(template: template, listeners: listeners)
-        try PACServer.validate(script: rendered)
+        try await PACServer.validateForUse(script: rendered)
         let previousTemplate = try storage.readPACScript()
         try await storage.writePACScriptAsync(template)
         if applyLive {

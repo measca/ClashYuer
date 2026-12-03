@@ -329,16 +329,26 @@ final class YAMLAndCryptoTests: XCTestCase {
         let prefix = "function FindProxyForURL(url, host) { return 'DIRECT'; }\n// 端口 %mixed-port%"
         let limit = 1_048_576
         let exact = prefix + String(repeating: " ", count: limit - prefix.utf8.count)
-        let listeners = ListenerSettings(mixed: .init(number: 7890, enabled: true))
-        try await network.savePACScript(exact, listeners: listeners, applyLive: false)
-        XCTAssertTrue(try storage.readPACScript() == exact)
+        struct Cases: Decodable {
+            let valid: [String]
+            let invalid: [String]
+        }
+        let casesURL = try XCTUnwrap(
+            Bundle.module.url(forResource: "Fixtures/PACValidation", withExtension: "json"))
+        let cases = try JSONDecoder().decode(Cases.self, from: Data(contentsOf: casesURL))
+        for valid in cases.valid + [exact] {
+            try await network.savePACScript(valid, listeners: .init(), applyLive: false)
+            XCTAssertTrue(try storage.readPACScript() == valid)
+        }
         let oversized = exact + " "
-        XCTAssertLessThan(PACServer.render(template: oversized, listeners: listeners).utf8.count, limit)
-        do {
-            try await network.savePACScript(oversized, listeners: listeners, applyLive: false)
-            XCTFail("An oversized template must fail even if its rendered script fits")
-        } catch { XCTAssertTrue(error is AppError) }
-        XCTAssertTrue(try storage.readPACScript() == exact)
+        XCTAssertLessThan(PACServer.render(template: oversized, listeners: .init()).utf8.count, limit)
+        for invalid in cases.invalid + [oversized] {
+            do {
+                try await network.savePACScript(invalid, listeners: .init(), applyLive: false)
+                XCTFail("Invalid PAC replaced the saved script: \(invalid.prefix(80))")
+            } catch { XCTAssertTrue(error is AppError) }
+            XCTAssertTrue(try storage.readPACScript() == exact)
+        }
         try Data(oversized.utf8).write(to: storage.pacFileURL)
         XCTAssertThrowsError(try storage.readPACScript())
         let draft = PACScriptDraftModel()
@@ -352,105 +362,84 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertTrue(draft.currentScript == exact)
     }
 
-    func testPACServerRenderClassificationAndValidation() async throws {
+    func testSupersededPACValidationCannotPublish() async throws {
+        enum Action: CaseIterable { case stop, replace, cancel }
         let template = AppStorage.defaultPACScript()
-        let rendered = PACServer.render(
-            template: template, listeners: ListenerSettings(mixed: .init(number: 7895, enabled: true)))
-        XCTAssertTrue(rendered.contains("127.0.0.1:7895"))
-        XCTAssertFalse(rendered.contains("7895; DIRECT;"))
-        XCTAssertNoThrow(try PACServer.validate(script: rendered))
-
-        let socksOnly = ListenerSettings(
-            mixed: .init(number: 7890, enabled: false),
-            http: .init(number: 7891, enabled: false),
-            socks: .init(number: 7892, enabled: true))
-        let commentedPAC = """
-            // Tip: SOCKS5 is used when HTTP is off
-            function FindProxyForURL(url, host) {
-              if (/"/.test(url)) return "DIRECT";
-              return "PROXY %proxy-host%:%mixed-port%";
+        for action in Action.allCases {
+            let entered = expectation(description: "Validating PAC")
+            let gate = AsyncStream<Void>.makeStream()
+            let server = PACServer { _ in
+                entered.fulfill()
+                for await _ in gate.stream {}
             }
-            """
-        let renderedSocks = PACServer.render(template: commentedPAC, listeners: socksOnly)
-        XCTAssertTrue(renderedSocks.contains("SOCKS5 127.0.0.1:7892"))
-        XCTAssertFalse(renderedSocks.contains("PROXY "))
-        XCTAssertNoThrow(try PACServer.validate(script: renderedSocks))
-
-        let validScripts = [
-            """
-            const FindProxyForURL = (url, host) => {
-              const port = 15780 / 2;
-              if (/^https?:\\/\\/[^/]+\\/[a-z()]+/.test(url)) return "DIRECT";
-              return `PROXY 127.0.0.1:${port}`;
-            };
-            """,
-            "const FindProxyForURL = (url, host) => \"DIRECT\";",
-            "const FindProxyForURL = url => \"DIRECT\";",
-            """
-            function FindProxyForURL(url, host) {
-              var i = 4;
-              var half = i++ / 2;
-              var quarter = i-- / 4;
-              return /local/.test(host) ? "DIRECT" : "PROXY 127.0.0.1:7890";
+            let pending = Task {
+                if action == .replace { return try await server.update(template: "old", listeners: .init()) }
+                return try await server.start(template: "old", listeners: .init())
             }
-            """,
-            #"const FindProxyForURL = (url = `${"http://a"}`, host) => `PROXY ${host}:7890`;"#,
-            """
-            function FindProxyForURL(url, host, opts = {}) {
-              if (isPlainHostName(host)) { return "DIRECT"; }
-              /[(]/.test(url);
-              if (host) /[(]/.test(url);
-              return "PROXY 127.0.0.1:7890; \\\r\nDIRECT";
+            await fulfillment(of: [entered], timeout: 2)
+            var expected: URL?
+            switch action {
+            case .stop: await server.stop()
+            case .replace:
+                let url = try await server.start(template: template, listeners: .init())
+                let same = try await server.update(
+                    template: template, listeners: .init(), forceCacheBust: false)
+                XCTAssertEqual(url, same)
+                expected = try await server.update(template: template, listeners: .init())
+                XCTAssertNotEqual(url, expected)
+            case .cancel: pending.cancel()
             }
-            """,
-        ]
-        for script in validScripts { XCTAssertNoThrow(try PACServer.validate(script: script), script) }
+            gate.continuation.finish()
+            guard case .failure(let error) = await pending.result else {
+                return XCTFail("Stale PAC: \(action)")
+            }
+            XCTAssertEqual(error as? AppError, .cancelled)
+            let current = await server.currentURL
+            XCTAssertEqual(current, expected)
+            await server.stop()
+        }
+    }
 
-        let invalidScripts = [
-            ("empty arrow expression", "const FindProxyForURL = (u, h) => ;"),
-            ("blank script", "   "),
-            ("size limit", String(repeating: " ", count: 1_048_577)),
-            ("missing entry point", "var x = 1;"),
-            ("non-function entry point", "var FindProxyForURL = 42;"),
-            ("incomplete declaration", "function FindProxyForURL( {"),
-            ("mismatched bracket", "function FindProxyForURL(u, h) { const a = [1, 2); return \"DIRECT\"; }"),
-            ("unterminated comment", "function FindProxyForURL(u, h) { /* unterminated }"),
-            ("unterminated string", "function FindProxyForURL(u, h) { return \"unterminated; }"),
-            ("unterminated template", "function FindProxyForURL(u, h) { return `unterminated; }"),
-            (
-                "unterminated regex",
-                "function FindProxyForURL(u, h) { if (/unterminated) return \"DIRECT\"; }"
-            ),
-            ("missing return", "function FindProxyForURL(u, h) { const x = 1; }"),
-            ("returned identifier", "function FindProxyForURL(u, h) { const returned = \"DIRECT\"; }"),
-            ("empty return", "function FindProxyForURL(u, h) { return; }"),
-        ]
-        for (reason, script) in invalidScripts {
-            XCTAssertThrowsError(try PACServer.validate(script: script), reason)
+    func testPACServerRenderClassificationAndValidation() async throws {
+        let mixed = ListenerSettings(mixed: .init(number: 7895, enabled: true))
+        let socks = ListenerSettings(
+            mixed: .init(number: 7890, enabled: false), socks: .init(number: 7892, enabled: true))
+        for (template, ports, required, excluded) in [
+            (AppStorage.defaultPACScript(), mixed, "127.0.0.1:7895", "7895; DIRECT;"),
+            (try fixtureText("Example.pac"), socks, "SOCKS5 127.0.0.1:7892", "PROXY "),
+        ] {
+            let rendered = PACServer.render(template: template, listeners: ports)
+            XCTAssertTrue(rendered.contains(required))
+            XCTAssertFalse(rendered.contains(excluded))
+            try PACServer.validate(script: rendered)
         }
 
         // Mid-handshake `MihomoSession.close()` / `LoopbackWebSocketClient.close()` must abort immediately (not hang until timeout)
         let stalled = try TestNet.openStalledLoopbackListener()
         defer { Darwin.close(stalled.fd) }
-        let wsClient = try LoopbackWebSocketClient(
-            endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: stalled.port, secret: "s"),
-            requestTarget: "/traffic",
-            maxMessageBytes: 4096)
+        func trafficClient(port: Int, secret: String = "") throws -> LoopbackWebSocketClient {
+            try LoopbackWebSocketClient(
+                endpoint: .init(port: port, secret: secret), requestTarget: "/traffic", maxMessageBytes: 4096)
+        }
+        func assertConnectFailsPromptly(
+            _ client: LoopbackWebSocketClient, within limit: Duration,
+            line: UInt = #line
+        ) async {
+            let start = ContinuousClock.now
+            do {
+                try await client.connect(timeoutSeconds: 5)
+                XCTFail("Expected connection to fail", line: line)
+            } catch {
+                XCTAssertLessThan(start.duration(to: .now), limit, line: line)
+            }
+        }
+        let wsClient = try trafficClient(port: stalled.port, secret: "s")
         let closeTask = Task.detached {
             try? await Task.sleep(for: .milliseconds(40))
             wsClient.close()
         }
-        let hsStart = ContinuousClock.now
-        do {
-            try await wsClient.connect(timeoutSeconds: 2.5)
-            XCTFail("Expected mid-handshake close() to abort connect()")
-        } catch {}
+        await assertConnectFailsPromptly(wsClient, within: .milliseconds(500))
         _ = await closeTask.value
-        XCTAssertLessThan(
-            hsStart.duration(to: .now),
-            .milliseconds(500),
-            "Mid-handshake LoopbackWebSocketClient.close() hung waiting for timeout instead of aborting immediately"
-        )
 
         // LoopbackWebSocketClient boundary inputs, `.waiting(ECONNREFUSED)` fast-fail, and non-101 HTTP rejection
         let invalidRequests: [(String, CoreControllerEndpoint, String)] = [
@@ -465,28 +454,13 @@ final class YAMLAndCryptoTests: XCTestCase {
                 reason)
         }
 
-        let unusedPort = try TestNet.freeLoopbackPort()
-        let refusedClient = try LoopbackWebSocketClient(
-            endpoint: CoreControllerEndpoint(host: "127.0.0.1", port: unusedPort, secret: ""),
-            requestTarget: "/traffic", maxMessageBytes: 4096)
-        let refusedStart = ContinuousClock.now
-        do {
-            try await refusedClient.connect(timeoutSeconds: 5.0)
-            XCTFail("Expected ECONNREFUSED (.waiting) to fail immediately")
-        } catch {}
-        XCTAssertLessThan(
-            refusedStart.duration(to: .now),
-            .milliseconds(600),
-            "Unreachable loopback port must fail immediately on `.waiting(ECONNREFUSED)` instead of waiting for 5s timeout"
-        )
+        let refusedClient = try trafficClient(port: TestNet.freeLoopbackPort())
+        await assertConnectFailsPromptly(refusedClient, within: .milliseconds(600))
 
         let plainHTTP = try await TestLoopbackHTTPServer.start()
         defer { plainHTTP.stop() }
         plainHTTP.setRoute("/traffic", status: 200, body: Data("{}".utf8))
-        let nonUpgradeClient = try LoopbackWebSocketClient(
-            endpoint: CoreControllerEndpoint(
-                host: "127.0.0.1", port: try XCTUnwrap(plainHTTP.url(for: "/traffic").port), secret: ""),
-            requestTarget: "/traffic", maxMessageBytes: 4096)
+        let nonUpgradeClient = try trafficClient(port: Int(plainHTTP.port))
         do {
             try await nonUpgradeClient.connect(timeoutSeconds: 5.0)
             XCTFail("Expected HTTP 200 non-upgrade response to throw coreAPIError(200)")
@@ -495,10 +469,8 @@ final class YAMLAndCryptoTests: XCTestCase {
         }
 
         let requestLines: [(String, PACServer.RequestClassification)] = [
-            ("GET /proxy.pac?v=2", .pac(isHead: false)),
-            ("HEAD /proxy.pac", .pac(isHead: true)),
-            ("POST /proxy.pac", .methodNotAllowed),
-            ("GET /proxy.pac.bak", .notFound),
+            ("GET /proxy.pac?v=2", .pac(isHead: false)), ("HEAD /proxy.pac", .pac(isHead: true)),
+            ("POST /proxy.pac", .methodNotAllowed), ("GET /proxy.pac.bak", .notFound),
         ]
         for (line, expected) in requestLines {
             XCTAssertEqual(
@@ -506,16 +478,6 @@ final class YAMLAndCryptoTests: XCTestCase {
             )
         }
 
-        // ?v=N cache busting
-        let server = PACServer()
-        defer { Task { await server.stop() } }
-        let url1 = try await server.start(template: template, listeners: ListenerSettings())
-        let urlSame = try await server.update(
-            template: template, listeners: ListenerSettings(), forceCacheBust: false)
-        XCTAssertEqual(url1, urlSame)
-        let urlBusted = try await server.update(
-            template: template, listeners: ListenerSettings(), forceCacheBust: true)
-        XCTAssertNotEqual(url1, urlBusted)
     }
 
     private static func versionError(_ session: MihomoSession) async -> AppError? {

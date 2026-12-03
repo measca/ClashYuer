@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import Network
 
@@ -10,9 +11,15 @@ actor PACServer {
     private var port: UInt16?
     private var version: UInt64 = 1
     private var startGeneration: UInt64 = 0
+    private var scriptRevision: UInt64 = 0
+    private let validateScript: @Sendable (String) async throws -> Void
     private var renderedScript: Data = Data()
     private var activeSessions: [UUID: PACConnectionSession] = [:]
     private let queue = DispatchQueue(label: "com.clashyuer.pac-server")
+
+    init(validateScript: @escaping @Sendable (String) async throws -> Void = PACServer.validateForUse) {
+        self.validateScript = validateScript
+    }
 
     var currentURL: URL? {
         guard let port, listener != nil else { return nil }
@@ -20,13 +27,59 @@ actor PACServer {
     }
 
     func start(template: String, listeners: ListenerSettings) async throws -> URL {
-        if let url = try await update(template: template, listeners: listeners, forceCacheBust: false) {
-            return url
-        }
-        resetListener()
-        startGeneration &+= 1
-        let gen = startGeneration
+        guard let url = try await configure(template, listeners, bindIfNeeded: true, forceCacheBust: false)
+        else { throw AppError.cancelled }
+        return url
+    }
 
+    @discardableResult
+    func update(
+        template: String, listeners: ListenerSettings, skipValidation: Bool = false,
+        forceCacheBust: Bool = true
+    ) async throws -> URL? {
+        try await configure(
+            template, listeners, skipValidation: skipValidation, forceCacheBust: forceCacheBust)
+    }
+
+    private func configure(
+        _ template: String, _ listeners: ListenerSettings, bindIfNeeded: Bool = false,
+        skipValidation: Bool = false, forceCacheBust: Bool
+    ) async throws -> URL? {
+        guard !Task.isCancelled else { throw AppError.cancelled }
+        scriptRevision &+= 1
+        let revision = scriptRevision
+        func requireCurrent() throws {
+            guard revision == scriptRevision, !Task.isCancelled else { throw AppError.cancelled }
+        }
+        let rendered = Self.render(template: template, listeners: listeners)
+        let candidate = Data(rendered.utf8)
+        let changed = candidate != renderedScript
+        do {
+            if !skipValidation && changed && template != AppStorage.defaultPACScript() {
+                try await validateScript(rendered)
+            }
+            try requireCurrent()
+            if bindIfNeeded && listener == nil {
+                resetListener()
+                startGeneration &+= 1
+                let generation = startGeneration
+                let (newListener, boundPort) = try await bindListener(generation: generation)
+                guard revision == scriptRevision, startGeneration == generation, !Task.isCancelled else {
+                    newListener.cancel()
+                    throw AppError.cancelled
+                }
+                (listener, port) = (newListener, boundPort)
+            }
+        } catch {
+            try requireCurrent()
+            throw error
+        }
+        renderedScript = candidate
+        if changed || forceCacheBust { version &+= 1 }
+        return currentURL
+    }
+
+    private func bindListener(generation gen: UInt64) async throws -> (NWListener, UInt16) {
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         let newListener = try NWListener(using: params)
@@ -64,38 +117,16 @@ actor PACServer {
                 }
             }
             newListener.newConnectionHandler = { [weak self] conn in
-                Task { await self?.handle(connection: conn) }
+                Task { await self?.handle(connection: conn, generation: gen) }
             }
             newListener.start(queue: queue)
         }
 
-        guard startGeneration == gen else {
-            newListener.cancel()
-            throw AppError.cancelled
-        }
-        (self.listener, self.port) = (newListener, boundPort)
-        return URL(string: "http://127.0.0.1:\(boundPort)/proxy.pac?v=\(version)")!
-    }
-
-    @discardableResult
-    func update(
-        template: String,
-        listeners: ListenerSettings,
-        skipValidation: Bool = false,
-        forceCacheBust: Bool = true
-    ) async throws -> URL? {
-        let rendered = Self.render(template: template, listeners: listeners)
-        let candidateData = Data(rendered.utf8)
-        let changed = (candidateData != renderedScript)
-        if !skipValidation && changed && template != AppStorage.defaultPACScript() {
-            try Self.validate(script: rendered)
-        }
-        renderedScript = candidateData
-        if changed || forceCacheBust { version &+= 1 }
-        return currentURL
+        return (newListener, boundPort)
     }
 
     func stop() {
+        scriptRevision &+= 1
         startGeneration &+= 1
         renderedScript = Data()
         resetListener()
@@ -111,11 +142,15 @@ actor PACServer {
     }
 
     private func handleListenerClosed(generation: UInt64) {
-        if startGeneration == generation { resetListener() }
+        guard startGeneration == generation else { return }
+        startGeneration &+= 1
+        resetListener()
     }
 
-    private func handle(connection: NWConnection) {
-        guard listener != nil, activeSessions.count < Self.maxConcurrentSessions else {
+    private func handle(connection: NWConnection, generation: UInt64) {
+        guard startGeneration == generation, listener != nil,
+            activeSessions.count < Self.maxConcurrentSessions
+        else {
             connection.cancel()
             return
         }
@@ -319,150 +354,53 @@ extension PACServer {
             .replacingOccurrences(of: "%socks-port%", with: String(socksPort ?? mixed))
     }
 
-    // MARK: - Lightweight Zero-JSC Structural PAC Validation
-
-    private static let regexPrecedingWords: Set<String> = [
-        "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "else", "do",
-    ]
-
     static func validateSize(_ script: String) throws {
         guard script.utf8.count <= maxScriptUTF8Bytes else {
             throw AppError.invalidInput("PAC script exceeds the 1 MiB limit.")
         }
     }
 
-    /// Single-pass structural PAC check without booting `JSVirtualMachine`: verifies size, closed
-    /// comments/strings/templates/regexes, balanced `()[]{}`, `FindProxyForURL` entry, and non-empty `return`.
+    /// Execute custom scripts only in a disposable child, since PAC code can run indefinitely.
+    static func validateForUse(script: String) async throws {
+        try validateSize(script)
+        // In SwiftPM tests the production CLI is a sibling of the loaded test bundle.
+        let host = Bundle(for: PACServer.self).bundleURL
+        guard
+            let executable = host.pathExtension == "xctest"
+                ? host.deletingLastPathComponent().appendingPathComponent("ClashYuer")
+                : Bundle.main.executableURL
+        else { throw AppError.notFound("PAC validation executable unavailable.") }
+        let output = try await SubprocessRunner.run(
+            executable: executable, arguments: ["--validate-pac"], stdinData: Data(script.utf8),
+            timeoutSeconds: 3, maxOutputBytes: 4096)
+        guard output.exitCode == 0 else { throw invalidScript }
+    }
+
+    private static var invalidScript: AppError {
+        .invalidInput(
+            "PAC validation failed. FindProxyForURL(url, host) must return a proxy directive string.")
+    }
+
+    static func evaluateStandardInput() -> Bool {
+        var data = Data()
+        do {
+            while let chunk = try FileHandle.standardInput.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                guard data.count + chunk.count <= maxScriptUTF8Bytes else { return false }
+                data.append(chunk)
+            }
+        } catch { return false }
+        guard let script = String(data: data, encoding: .utf8) else { return false }
+        return (try? validate(script: script)) != nil
+    }
+
+    /// Called only by the validation worker and by resource verification for the bundled template.
     static func validate(script: String) throws {
         try validateSize(script)
-        guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AppError.invalidInput("PAC script cannot be empty.")
-        }
-        let s = Array(script.unicodeScalars)
-        let n = s.count
-        var (brackets, parenStmt, tplDepths): ([UnicodeScalar], [Bool], [Int]) = ([], [], [])
-        var stripped = String.UnicodeScalarView()
-        stripped.reserveCapacity(n)
-        var (canRegex, inTemplate, prevWord, i) = (true, false, "", 0)
-        func isIdent(_ u: UnicodeScalar) -> Bool {
-            Character(u).isLetter || Character(u).isNumber || u == "_" || u == "$"
-        }
-        while i < n {
-            if inTemplate {
-                let c = s[i]
-                i += 1
-                if c == "\\" {
-                    guard i < n else { throw AppError.invalidInput("Unterminated template literal.") }
-                    i += 1
-                } else if c == "`" {
-                    (inTemplate, canRegex, prevWord) = (false, false, "")
-                    stripped.append(contentsOf: " 0 ".unicodeScalars)
-                } else if c == "$" && i < n && s[i] == "{" {
-                    tplDepths.append(brackets.count)
-                    brackets.append("{")
-                    (inTemplate, canRegex, prevWord, i) = (false, true, "", i + 1)
-                }
-                continue
-            }
-            let c = s[i]
-            if c == "/" && i + 1 < n && (s[i + 1] == "/" || s[i + 1] == "*") {
-                if s[i + 1] == "/" {
-                    while i < n && s[i] != "\n" && s[i] != "\r" { i += 1 }
-                } else {
-                    i += 2
-                    while i + 1 < n && !(s[i] == "*" && s[i + 1] == "/") { i += 1 }
-                    guard i + 1 < n else { throw AppError.invalidInput("Unterminated block comment.") }
-                    i += 2
-                }
-                stripped.append(" ")
-            } else if c == "'" || c == "\"" {
-                i += 1
-                while i < n && s[i] != c && s[i] != "\n" && s[i] != "\r" {
-                    if s[i] == "\\" {
-                        i += 1
-                        if i < n && s[i] == "\r" && i + 1 < n && s[i + 1] == "\n" { i += 1 }
-                    }
-                    i += 1
-                }
-                guard i < n && s[i] == c else { throw AppError.invalidInput("Unterminated string literal.") }
-                stripped.append(contentsOf: " 0 ".unicodeScalars)
-                (canRegex, prevWord, i) = (false, "", i + 1)
-            } else if c == "`" {
-                (i, inTemplate) = (i + 1, true)
-            } else if c == "/" && canRegex {
-                var inClass = false
-                i += 1
-                while i < n && s[i] != "\n" && s[i] != "\r" && (inClass || s[i] != "/") {
-                    if s[i] == "\\" {
-                        guard i + 1 < n, s[i + 1] != "\n", s[i + 1] != "\r" else { break }
-                        i += 2
-                        continue
-                    }
-                    if s[i] == "[" { inClass = true } else if s[i] == "]" { inClass = false }
-                    i += 1
-                }
-                guard i < n && s[i] == "/" else { throw AppError.invalidInput("Unterminated regex literal.") }
-                i += 1
-                while i < n && Character(s[i]).isLetter { i += 1 }
-                stripped.append(contentsOf: " 0 ".unicodeScalars)
-                (canRegex, prevWord) = (false, "")
-            } else if isIdent(c) {
-                let (prevDot, start) = (i > 0 && s[i - 1] == ".", i)
-                while i < n && isIdent(s[i]) {
-                    stripped.append(s[i])
-                    i += 1
-                }
-                let word = String(String.UnicodeScalarView(s[start..<i]))
-                (canRegex, prevWord) = (!prevDot && regexPrecedingWords.contains(word), prevDot ? "" : word)
-            } else if (c == "+" || c == "-") && i + 1 < n && s[i + 1] == c {
-                stripped.append(contentsOf: [c, c])
-                (canRegex, prevWord, i) = (false, "", i + 2)
-            } else {
-                if c == "(" || c == "[" || c == "{" {
-                    if c == "(" {
-                        parenStmt.append(["if", "while", "for", "with", "catch"].contains(prevWord))
-                    }
-                    brackets.append(c)
-                    stripped.append(c)
-                    (canRegex, prevWord) = (true, "")
-                } else if c == ")" || c == "]" || c == "}" {
-                    guard brackets.popLast() == (c == ")" ? "(" : (c == "]" ? "[" : "{")) else {
-                        throw AppError.invalidInput("Unmatched '\(c)' in PAC script.")
-                    }
-                    let afterStmt = c == ")" ? (parenStmt.popLast() ?? false) : false
-                    if c == "}", tplDepths.last == brackets.count {
-                        tplDepths.removeLast()
-                        (inTemplate, prevWord) = (true, "")
-                    } else {
-                        stripped.append(c)
-                        (canRegex, prevWord) = (c == "}" || afterStmt, "")
-                    }
-                } else {
-                    stripped.append(c)
-                    if c != " " && c != "\t" && c != "\n" && c != "\r" {
-                        (canRegex, prevWord) = (c != ".", "")
-                    }
-                }
-                i += 1
-            }
-        }
-        guard !inTemplate && brackets.isEmpty && tplDepths.isEmpty else {
-            throw AppError.invalidInput("Unclosed delimiter in PAC script.")
-        }
-        let code = String(stripped)
-        let params = #"\((?:[^()]|\([^()]*\))*\)"#
-        let entry =
-            "\\bfunction\\s+FindProxyForURL\\s*\(params)\\s*\\{|(?:\\bFindProxyForURL|\\.\\s*FindProxyForURL)\\s*=\\s*(?:function(?:\\s+[\\w$]+)?\\s*\(params)\\s*\\{|(?:[\\w$]+|\(params))\\s*=>)"
-        guard code.range(of: entry, options: .regularExpression) != nil else {
-            throw AppError.invalidInput("PAC script must define function FindProxyForURL(url, host).")
-        }
-        let concise =
-            "(?:\\bFindProxyForURL|\\.\\s*FindProxyForURL)\\s*=\\s*(?:[\\w$]+|\(params))\\s*=>\\s*(?![{;])\\S"
-        if code.range(of: concise, options: .regularExpression) == nil,
-            code.range(of: #"(?:^|[^.\w$])return\b\s*[^\s;}]"#, options: .regularExpression) == nil
-        {
-            throw AppError.invalidInput(
-                "PAC FindProxyForURL(url, host) must return a proxy directive string.")
-        }
+        let probe = URL(string: "http://127.0.0.1/")!
+        guard
+            let proxies = CFNetworkCopyProxiesForAutoConfigurationScript(
+                script as CFString, probe as CFURL, nil),
+            CFArrayGetCount(proxies.takeRetainedValue()) > 0
+        else { throw invalidScript }
     }
 }

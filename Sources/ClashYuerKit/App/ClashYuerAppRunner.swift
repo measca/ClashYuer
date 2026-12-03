@@ -7,8 +7,14 @@ public enum ClashYuerAppRunner {
     @MainActor
     public static func main() {
         signal(SIGPIPE, SIG_IGN)
-        NativeTextInputSanitizer.registerProcessDefaults()
         let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--validate-pac"] {
+            // Bound the worker's lifetime even if its supervising app terminates mid-validation.
+            signal(SIGALRM, SIG_DFL)
+            alarm(4)
+            exit(PACServer.evaluateStandardInput() ? 0 : 1)
+        }
+        NativeTextInputSanitizer.registerProcessDefaults()
         if args == ["--version"] {
             print("\(ProductInfo.name) \(ProductInfo.version)")
             return
