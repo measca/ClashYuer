@@ -57,6 +57,7 @@ final class CoreUpgradeController {
         let driver = state.coreManager.driver
 
         var installedRecord: CoreInstallation?
+        var createdNewRecord = false
         var downloadError: String?
         do {
             let id = UUID()
@@ -93,6 +94,7 @@ final class CoreUpgradeController {
                 state.saveData()
                 state.appendLog(.info, "Installed Mihomo \(version).")
                 installedRecord = record
+                createdNewRecord = true
             }
         } catch {
             downloadError = state.reportError(error, showToast: showErrorToast)
@@ -133,7 +135,9 @@ final class CoreUpgradeController {
                 state.saveData()
             }
             if latestRelease?.version == release.version { latestRelease = nil }
-        } else if previousInstallationID != record.id {
+        } else if state.selectedInstallationID == record.id {
+            if latestRelease?.version == release.version { latestRelease = nil }
+        } else if createdNewRecord, let previousInstallationID, previousInstallationID != record.id {
             try? FileManager.default.removeItem(atPath: record.binaryPath)
             state.installations.removeAll { $0.id == record.id }
             state.saveData()

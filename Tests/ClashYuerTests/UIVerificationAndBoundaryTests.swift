@@ -227,14 +227,22 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         let gzData = try TestNet.gzipData(Data(contentsOf: goodBin))
         let gzSHA = CYStorage.sha256Hex(gzData)
+        let badGzData = try TestNet.gzipData(Data(contentsOf: badBin))
+        let badGzSHA = CYStorage.sha256Hex(badGzData)
         let server = try await TestLoopbackHTTPServer.start()
         defer { server.stop() }
         server.setRoute("/mihomo-v1.gz", body: gzData)
+        server.setRoute("/mihomo-v2-bad.gz", body: badGzData)
+
+        let (occupiedFD, occupiedPort) = try TestNet.openStalledLoopbackListener()
+        var listenerClosed = false
+        defer { if !listenerClosed { Darwin.close(occupiedFD) } }
 
         let state = AppState(storage: storage)
-        state.settings.controller.port = try TestNet.freeLoopbackPort()
+        state.settings.controller.port = occupiedPort
         state.settings.controller.secret = "secret-one"
         state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
+        try await state.addLocalSubscription(name: "Main", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
 
         let asset = CoreReleaseAsset(
             id: "v1", name: "mihomo-v1.gz",
@@ -243,22 +251,44 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             expectedSHA256: gzSHA)
         let release = CoreReleaseInfo(
             engineID: "mihomo", version: "v1.19.34-v1", repository: "MetaCubeX/mihomo", assets: [asset])
-        await state.coreUpgrader.installRelease(release, asset: asset)
-        await state.coreUpgrader.installRelease(release, asset: asset)
-        XCTAssertEqual(state.data.installations.count, 1, "Identical binary must deduplicate by SHA-256")
+        let firstInstallStartErr = await state.coreUpgrader.installRelease(
+            release, asset: asset, showErrorToast: false)
+        XCTAssertNotNil(firstInstallStartErr, "Occupied controller port must fail auto-start")
+        XCTAssertEqual(
+            state.data.installations.count, 1,
+            "First-time install must retain verified binary even when initial startCore fails")
         let v1Install = try XCTUnwrap(state.data.installations.first)
+        XCTAssertEqual(state.data.selectedInstallationID, v1Install.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: v1Install.binaryPath))
 
-        // Adding first subscription when core is installed auto-starts core
-        try await state.addLocalSubscription(name: "Main", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
+        Darwin.close(occupiedFD)
+        listenerClosed = true
+        state.settings.controller.port = try TestNet.freeLoopbackPort()
+        await state.coreUpgrader.installRelease(release, asset: asset, showErrorToast: false)
+        XCTAssertEqual(state.data.installations.count, 1, "Identical binary must deduplicate by SHA-256")
         XCTAssertTrue(state.coreState.isRunning)
         let pid1 = try XCTUnwrap(state.coreState.runningInfo?.pid)
 
-        // Broken v2 fails `-t`, keeps v1 running, rolls back selection
-        try await state.installTestCoreBinary(url: badBin)
-        let v2Install = try XCTUnwrap(state.data.installations.first { $0.version == "v1.19.35-bad" })
-        await state.coreUpgrader.selectInstallation(v2Install.id)
+        // Newly downloaded broken v2 fails `-t`, keeps v1 running, rolls back selection, and cleans candidate
+        let badAsset = CoreReleaseAsset(
+            id: "v2-bad", name: "mihomo-v2-bad.gz",
+            downloadURL: server.url(for: "/mihomo-v2-bad.gz"),
+            expectedSize: Int64(badGzData.count),
+            expectedSHA256: badGzSHA)
+        let badRelease = CoreReleaseInfo(
+            engineID: "mihomo", version: "v1.19.35-bad", repository: "MetaCubeX/mihomo", assets: [badAsset])
+        await state.coreUpgrader.installRelease(badRelease, asset: badAsset, showErrorToast: false)
         XCTAssertEqual(state.coreState.runningInfo?.pid, pid1)
         XCTAssertEqual(state.data.selectedInstallationID, v1Install.id)
+        XCTAssertEqual(state.data.installations.map(\.id), [v1Install.id])
+
+        // Pre-existing v2 matched by SHA-256 fails `-t`, rolls back selection to v1, without deleting existing v2
+        try await state.installTestCoreBinary(url: badBin)
+        let v2Install = try XCTUnwrap(state.data.installations.first { $0.version == "v1.19.35-bad" })
+        await state.coreUpgrader.installRelease(badRelease, asset: badAsset, showErrorToast: false)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, pid1)
+        XCTAssertEqual(state.data.selectedInstallationID, v1Install.id)
+        XCTAssertTrue(state.data.installations.contains(where: { $0.id == v2Install.id }))
 
         // Hot-change controller port & secret -> live telemetry reconnects
         let port2 = try TestNet.freeLoopbackPort()
