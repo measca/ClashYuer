@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 
 @MainActor
-final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
+final class StatusBarController: NSObject, NSPopoverDelegate {
     private let state: AppState
     private let windows: WindowManager
     private let auxiliaryWindowsProvider: (@MainActor () -> [NSWindow])?
@@ -21,6 +21,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var openPopoverTask: Task<Void, Never>?
     private var openGeneration: UInt64 = 0
     private var isTrackingContextMenu = false
+    private var pendingMenuWindowAction: (@MainActor (WindowManager) -> Void)?
     private var active = false
     private var chromeObserveGeneration: UInt64 = 0
     private var lastObservedMenuDisplay: MenuDisplayMode?
@@ -50,16 +51,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             systemProxyEnabled: state.settings.systemProxy.enabled,
             tunEnabledFallback: state.settings.tunEnabled,
             traffic: state.telemetry.traffic)
-        contentView.onLeftClick = { [weak self] in self?.togglePopover() }
-        contentView.onRightClick = { [weak self] in self?.showContextMenu() }
         let item = NSStatusBar.system.statusItem(withLength: contentView.intrinsicContentSize.width)
         if let button = item.button {
             contentView.attachToStatusBarButton(button)
-            contentView.frame = button.bounds
-            contentView.autoresizingMask = [.width, .height]
-            button.addSubview(contentView)
-            button.target = nil
-            button.action = nil
+            button.target = self
+            button.action = #selector(handleStatusBarButtonClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
         active = true
@@ -83,11 +80,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     func shutdown() {
         active = false
+        pendingMenuWindowAction = nil
         state.proxySession.releaseWhenHidden = false
         chromeObserveGeneration &+= 1
         state.telemetry.onTrafficChanged = nil
-        contentView.onLeftClick = nil
-        contentView.onRightClick = nil
+        if let button = statusItem?.button {
+            button.target = nil
+            button.action = nil
+        }
         contentView.detachFromStatusBarButton()
         MemoryReclamation.shared.unregister(id: "StatusItemContentView")
         StatusItemContentView.purgeCaches()
@@ -260,7 +260,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let tip = statusBarTooltip(
             language: observed.1, coreState: observed.3, hasCoreInstallation: observed.7,
             mode: observed.5, proxyOn: observed.4, tunEnabledFallback: observed.6)
-        if statusItem?.button?.toolTip != tip { statusItem?.button?.toolTip = tip }
+        if statusItem?.button?.toolTip != tip {
+            statusItem?.button?.toolTip = tip
+            statusItem?.button?.setAccessibilityLabel(tip)
+        }
         if lastObservedMenuDisplay != observed.0 {
             lastObservedMenuDisplay = observed.0
             statusItem?.length = contentView.intrinsicContentSize.width
@@ -274,6 +277,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     var activePopoverWindowFrame: NSRect? { popoverShell.activePopoverWindowFrame }
     var activePopoverWindow: NSWindow? { popoverShell.activePopoverWindow }
     var statusButtonWindowFrame: NSRect? { statusItem?.button?.window?.frame }
+    var statusButtonAccessibilityLabelForTesting: String? { statusItem?.button?.accessibilityLabel() }
     var isPopoverShown: Bool { popoverShell.isShown }
     var sidePanelController: ProxyGroupSidePanelController { sidePanel }
     var activePopoverIdentifierForTesting: ObjectIdentifier? { popoverShell.activePopoverIdentifier }
@@ -304,78 +308,63 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return event
     }
 
+    @objc private func handleStatusBarButtonClick(_ sender: NSStatusBarButton) {
+        guard !isTrackingContextMenu else { return }
+        if let event = NSApp.currentEvent,
+            event.type == .rightMouseDown || event.type == .rightMouseUp
+                || event.modifierFlags.contains(.control)
+        {
+            // Finish tracking the status button before the menu starts its own event loop.
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated { self?.showContextMenu() }
+            }
+        } else {
+            togglePopover()
+        }
+    }
+
     func togglePopover() {
         guard !isTrackingContextMenu else { return }
-        if popoverShell.isShown || openPopoverTask != nil {
+        if popoverShell.isShown {
+            let previousScreen = popoverShell.activePopoverWindow?.screen
+            let currentScreen = statusItem?.button?.window?.screen
             closePopover()
+            if let previousScreen, let currentScreen, previousScreen !== currentScreen {
+                openPopover()
+            }
         } else {
             openPopover()
         }
     }
 
-    private var menuBarAnchorView: NSView? {
-        statusItem?.button?.window?.contentView ?? statusItem?.button
-    }
-
     private func openPopover() {
-        guard let button = statusItem?.button, menuBarAnchorView != nil, !popoverShell.isShown else { return }
-        if !AppState.isRunningUnderXCTest { NSApp.activate(ignoringOtherApps: true) }
-
-        if state.coreState.isRunning && state.proxySession.groups.isEmpty {
-            openGeneration &+= 1
-            let gen = openGeneration
-            button.highlight(true)
-            openPopoverTask = Task { @MainActor [weak self] in
-                guard let self, self.active, self.openGeneration == gen else { return }
-                let refreshTask = Task { @MainActor [weak self] in
-                    await self?.state.proxySession.refresh(keepWhenHidden: true)
-                }
-                let finishedBeforeDeadline = await withTaskGroup(of: Bool.self) { group in
-                    group.addTask {
-                        await refreshTask.value
-                        return true
-                    }
-                    group.addTask {
-                        try? await Task.sleep(for: .milliseconds(75))
-                        return false
-                    }
-                    let first = await group.next() ?? false
-                    group.cancelAll()
-                    return first
-                }
-                guard self.active, self.openGeneration == gen, !Task.isCancelled else {
-                    refreshTask.cancel()
-                    if self.state.proxySession.releaseWhenHidden && !self.state.isPopoverVisible {
-                        self.state.proxySession.releaseTransientData()
-                    }
-                    return
-                }
-                self.openPopoverTask = nil
-                self.presentPopoverWindowNow(
-                    alreadyRefreshedGroups: finishedBeforeDeadline || self.state.proxySession.isRefreshing)
-            }
-            return
-        }
-        presentPopoverWindowNow(alreadyRefreshedGroups: false)
-    }
-
-    private func presentPopoverWindowNow(alreadyRefreshedGroups: Bool) {
-        guard let button = statusItem?.button, let anchor = menuBarAnchorView, !popoverShell.isShown else {
-            return
-        }
-        let visibleHeight = (button.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 860
+        guard let button = statusItem?.button, !popoverShell.isShown else { return }
+        let clickScreen = button.window?.screen ?? FloatingToastController.preferredTargetScreen()
+        let visibleHeight = clickScreen?.visibleFrame.height ?? 860
         let adaptiveGroupsHeight = max(240, visibleHeight - 250)
 
+        openGeneration &+= 1
+        let gen = openGeneration
         popoverOpenedAt = .now
         state.isPopoverVisible = true
+
+        let session = state.proxySession
+        let shouldRefreshGroups =
+            state.coreState.isRunning && !session.isTestingAllGroups && session.testingProxies.isEmpty
+        if shouldRefreshGroups && session.groups.isEmpty {
+            session.markRefreshingForOpen()
+        }
 
         let rootView = NodesPanelView(
             state: state,
             sidePanel: sidePanel,
             maxGroupsHeight: adaptiveGroupsHeight,
             openWindow: { [weak self] kind in
-                self?.closePopover()
-                DispatchQueue.main.async { [weak self] in self?.windows.show(kind) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.active else { return }
+                    self.closePopover()
+                    self.windows.show(kind)
+                }
             })
 
         sidePanel.onDismissOutsidePopover = { [weak self] in
@@ -386,7 +375,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             self.closePopover()
         }
 
-        if !AppState.isRunningUnderXCTest { NSApp.activate(ignoringOtherApps: true) }
+        // Present synchronously inside NSStatusBarButton's click turn BEFORE app activation so
+        // AppKit keeps NSStatusBarWindow pinned to the clicked display's menu bar replica.
         popoverShell.present(
             content: rootView,
             width: 356,
@@ -394,14 +384,24 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             maxMeasureHeight: adaptiveGroupsHeight + 280,
             appearance: state.resolvedAppearance,
             delegate: self,
-            relativeTo: anchor.bounds,
-            of: anchor,
-            preferredEdge: anchor.isFlipped ? .maxY : .minY)
+            relativeTo: button.bounds,
+            of: button,
+            preferredEdge: button.isFlipped ? .maxY : .minY)
+        if !AppState.isRunningUnderXCTest {
+            WindowManager.activateCurrentApplication()
+            popoverShell.activePopoverWindow?.makeKey()
+        }
         button.highlight(true)
         installDismissMonitors()
-        let session = state.proxySession
-        if !alreadyRefreshedGroups && !session.isTestingAllGroups && session.testingProxies.isEmpty {
-            Task { await state.proxySession.refresh() }
+
+        if shouldRefreshGroups {
+            openPopoverTask = Task { @MainActor [weak self] in
+                guard let self, self.active, self.openGeneration == gen else { return }
+                await self.state.proxySession.refresh()
+                guard self.active, self.openGeneration == gen, self.popoverShell.isShown else { return }
+                self.popoverShell.refreshContentSize()
+                self.openPopoverTask = nil
+            }
         }
     }
 
@@ -526,31 +526,36 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return menu
     }
 
-    func menuDidClose(_ menu: NSMenu) {
-        if statusItem?.menu === menu { statusItem?.menu = nil }
-    }
-
     private func showContextMenu() {
         guard !isTrackingContextMenu else { return }
         closePopover()
-        guard let statusItem, let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
 
+        pendingMenuWindowAction = nil
         isTrackingContextMenu = true
         let menu = buildContextMenu()
-        menu.delegate = self
-        statusItem.menu = menu
-        button.performClick(nil)
-        statusItem.menu = nil
+        button.highlight(true)
+        let anchor = NSPoint(
+            x: button.bounds.minX, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY)
+        // NSMenu consumes an outside click, so NSApp.currentEvent can still be the preceding mouse move.
+        let leftClicks = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let selected = menu.popUp(positioning: nil, at: anchor, in: button)
         button.highlight(false)
         isTrackingContextMenu = false
 
-        if let dismissEvent = NSApp.currentEvent,
-            dismissEvent.type == .leftMouseDown,
-            !dismissEvent.modifierFlags.contains(.control),
+        if let pendingAction = pendingMenuWindowAction {
+            pendingMenuWindowAction = nil
+            if active { pendingAction(windows) }
+            return
+        }
+
+        if !selected,
+            CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) != leftClicks,
+            !NSEvent.modifierFlags.contains(.control),
             let btnFrame = button.window?.frame,
             btnFrame.contains(NSEvent.mouseLocation)
         {
-            DispatchQueue.main.async { [weak self] in self?.openPopover() }
+            openPopover()
         }
     }
 
@@ -573,7 +578,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         presentWindowAfterMenuDismiss { $0.showSettings(tab: .general) }
     }
 
-    private func presentWindowAfterMenuDismiss(_ open: @escaping @MainActor (WindowManager) -> Void) {
+    func presentWindowAfterMenuDismiss(_ open: @escaping @MainActor (WindowManager) -> Void) {
+        if isTrackingContextMenu {
+            pendingMenuWindowAction = open
+            return
+        }
         closePopover()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

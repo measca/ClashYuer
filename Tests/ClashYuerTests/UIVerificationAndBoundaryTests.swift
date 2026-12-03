@@ -140,6 +140,9 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         routingCtrl.window?.close()
         XCTAssertNil(wm.takeRequestedFocusWindow())
         XCTAssertEqual(wm.effectiveActivationPolicy, .accessory)
+
+        controller.install()
+        XCTAssertEqual(controller.statusButtonAccessibilityLabelForTesting?.contains("ClashYuer"), true)
     }
 
     // MARK: - 2. Built-In Policies Sorted to Bottom of Proxy Group
@@ -741,10 +744,13 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(40))
         }
         statusBar.togglePopover()
-        for _ in 0..<25 where !statusBar.isPopoverShown {
+        XCTAssertTrue(
+            statusBar.isPopoverShown,
+            "Popover must mount synchronously on the status-button click turn so macOS pins it to the clicked display"
+        )
+        for _ in 0..<25 where state.proxySession.groups.isEmpty {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(statusBar.isPopoverShown)
         XCTAssertFalse(state.proxySession.groups.isEmpty)
         let firstPopoverID = try XCTUnwrap(statusBar.activePopoverIdentifierForTesting)
 
@@ -752,9 +758,19 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertFalse(statusBar.isPopoverContentMountedForTesting)
         XCTAssertTrue(state.proxySession.groups.isEmpty)
 
+        // Rapid open -> immediate synchronous close must reset optimistic `isRefreshing` flag
+        statusBar.togglePopover()
+        XCTAssertTrue(state.proxySession.isRefreshing)
+        statusBar.closePopover()
+        XCTAssertFalse(
+            state.proxySession.isRefreshing,
+            "Closing popover before async refresh starts must reset isRefreshing"
+        )
+
         for _ in 0..<4 {
             statusBar.togglePopover()
-            for _ in 0..<25 where !statusBar.isPopoverShown {
+            XCTAssertTrue(statusBar.isPopoverShown)
+            for _ in 0..<25 where state.proxySession.groups.isEmpty {
                 try await Task.sleep(for: .milliseconds(20))
             }
             XCTAssertEqual(statusBar.activePopoverIdentifierForTesting, firstPopoverID)

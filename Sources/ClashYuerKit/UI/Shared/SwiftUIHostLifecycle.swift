@@ -47,6 +47,9 @@ final class ReusablePopoverHostShell<Content: View> {
     private var hostingController: NSHostingController<AnyView>?
     private lazy var inertPlaceholder = InertPopoverPlaceholderController()
     private weak var popoverWindowRef: NSWindow?
+    private var lastWidth: CGFloat = 0
+    private var lastMinHeight: CGFloat = 0
+    private var lastMaxMeasureHeight: CGFloat = 0
 
     var isShown: Bool { popover?.isShown == true }
     var isContentMounted: Bool { hostingController != nil }
@@ -96,6 +99,10 @@ final class ReusablePopoverHostShell<Content: View> {
         pop.contentViewController = host
         hostingController = host
 
+        lastWidth = width
+        lastMinHeight = minHeight
+        lastMaxMeasureHeight = maxMeasureHeight
+
         let fitted = host.sizeThatFits(in: NSSize(width: width, height: maxMeasureHeight))
         let initialSize = NSSize(width: width, height: max(minHeight, ceil(fitted.height)))
         host.view.frame = NSRect(origin: .zero, size: initialSize)
@@ -108,6 +115,17 @@ final class ReusablePopoverHostShell<Content: View> {
         activePopoverWindow?.appearance = appearance
         if behavior == .applicationDefined {
             activePopoverWindow?.makeKey()
+        }
+    }
+
+    /// Reconciles `popover.contentSize` with the mounted SwiftUI `rootView`'s latest fitted height
+    /// (e.g. after asynchronous proxy-group hydration completes on an already-shown popover).
+    func refreshContentSize() {
+        guard let pop = popover, pop.isShown, let host = hostingController, lastWidth > 0 else { return }
+        let fitted = host.sizeThatFits(in: NSSize(width: lastWidth, height: lastMaxMeasureHeight))
+        let nextSize = NSSize(width: lastWidth, height: max(lastMinHeight, ceil(fitted.height)))
+        if pop.contentSize != nextSize {
+            pop.contentSize = nextSize
         }
     }
 
@@ -139,6 +157,9 @@ final class ReusablePopoverHostShell<Content: View> {
             }
         }
         hostingController = nil
+        lastWidth = 0
+        lastMinHeight = 0
+        lastMaxMeasureHeight = 0
     }
 
     /// Completely tears down and releases the `NSPopover` and `NSHostingController` on app shutdown.

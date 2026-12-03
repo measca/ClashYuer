@@ -442,14 +442,24 @@ private struct NodesGroupsListView: View {
 
                     if groups.isEmpty {
                         if session.isRefreshing && state.coreState.isRunning {
+                            let expectedCount =
+                                state.activeMode == .global
+                                ? (session.cachedHasGlobalGroup ? 1 : 0) : session.cachedRuleGroupCount
+                            let reservedHeight =
+                                expectedCount > 0
+                                ? min(
+                                    maxListHeight,
+                                    groupHeight * CGFloat(expectedCount)
+                                        + CGFloat(max(0, expectedCount - 1)) * rowSpacing)
+                                : nil
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
                                 Text(state.tr("正在读取代理组…", "Loading proxy groups…"))
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: reservedHeight)
+                            .padding(expectedCount > 0 ? 0 : 12)
                         } else {
                             Text(state.t("ui.noProxyGroups", fallback: state.tr("暂无代理组", "No Proxy Groups")))
                                 .font(.callout)

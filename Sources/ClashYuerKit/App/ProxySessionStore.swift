@@ -18,11 +18,17 @@ final class ProxySessionStore {
     @ObservationIgnored private var sessionTimedOutNodes: Set<String> = []
     @ObservationIgnored private var testingProxyCounts: [String: Int] = [:]
     @ObservationIgnored private var activeLatencyTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private(set) var cachedRuleGroupCount = 0
+    @ObservationIgnored private(set) var cachedHasGlobalGroup = false
 
     var hasSessionTimedOutNodesForTesting: Bool { !sessionTimedOutNodes.isEmpty }
 
     func bind(to state: AppState) {
         self.state = state
+    }
+
+    func markRefreshingForOpen() {
+        isRefreshing = true
     }
 
     func markReplaying(subscriptionID: UUID?) {
@@ -37,10 +43,13 @@ final class ProxySessionStore {
 
     func resetSessionTimeouts() {
         sessionTimedOutNodes.removeAll()
+        cachedRuleGroupCount = 0
+        cachedHasGlobalGroup = false
     }
 
     func releaseTransientData() {
         cancelActiveTasks()
+        if isRefreshing { isRefreshing = false }
         if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
         GroupIconCache.shared.purgeMemoryCache()
     }
@@ -114,9 +123,17 @@ final class ProxySessionStore {
         }
     }
 
-    private func publishOrDropGroups(_ nextGroups: [ProxyGroup], keepWhenHidden: Bool = false) {
+    private func publishOrDropGroups(_ nextGroups: [ProxyGroup]) {
+        cachedRuleGroupCount = nextGroups.reduce(into: 0) { count, group in
+            if !group.hidden && group.name.caseInsensitiveCompare("GLOBAL") != .orderedSame {
+                count += 1
+            }
+        }
+        cachedHasGlobalGroup = nextGroups.contains {
+            $0.name.caseInsensitiveCompare("GLOBAL") == .orderedSame
+        }
         let isPopoverVisible = state?.isPopoverVisible ?? false
-        if releaseWhenHidden && !isPopoverVisible && !keepWhenHidden {
+        if releaseWhenHidden && !isPopoverVisible {
             if !groups.isEmpty { groups.removeAll(keepingCapacity: false) }
         } else {
             groups = nextGroups
@@ -172,8 +189,9 @@ final class ProxySessionStore {
         }
     }
 
-    func refresh(syncSelectionRecord: Bool = true, keepWhenHidden: Bool = false) async {
+    func refresh(syncSelectionRecord: Bool = true) async {
         guard let state, let session = await state.coreManager.session() else {
+            isRefreshing = false
             groups = []
             return
         }
@@ -187,7 +205,7 @@ final class ProxySessionStore {
             {
                 syncLiveSelectedNodes(from: merged, subscriptionID: runningSubID)
             }
-            publishOrDropGroups(merged, keepWhenHidden: keepWhenHidden)
+            publishOrDropGroups(merged)
         } catch {
             state.appendLog(.warning, "Failed to load proxy groups: \(error.localizedDescription)")
         }

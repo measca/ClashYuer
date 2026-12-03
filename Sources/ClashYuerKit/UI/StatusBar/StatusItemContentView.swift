@@ -2,34 +2,12 @@ import AppKit
 import ImageIO
 
 @MainActor
-final class StatusItemContentView: NSView {
+final class StatusItemContentView {
     private var style: MenuDisplayMode = .iconAndSpeed
     private var coreState: CoreRunState = .stopped
     private var systemProxyEnabled = false
     private var tunEnabledFallback = false
     private var traffic: TrafficSample = .zero
-
-    var onLeftClick: (@MainActor () -> Void)?
-    var onRightClick: (@MainActor () -> Void)?
-
-    override var isFlipped: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func isAccessibilityElement() -> Bool { true }
-    override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityLabel() -> String? { toolTip ?? "ClashYuer" }
-
-    override func accessibilityPerformPress() -> Bool {
-        onLeftClick?()
-        return true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) { onRightClick?() } else { onLeftClick?() }
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        onRightClick?()
-    }
 
     private var lastRenderedIconName: String?
     private var lastRenderedIconAlpha: CGFloat = -1
@@ -83,7 +61,7 @@ final class StatusItemContentView: NSView {
             )
         }()
 
-    override var intrinsicContentSize: NSSize {
+    var intrinsicContentSize: NSSize {
         switch style {
         case .speedOnly: NSSize(width: 52, height: NSStatusBar.system.thickness)
         case .iconAndSpeed: NSSize(width: 72, height: NSStatusBar.system.thickness)
@@ -140,7 +118,6 @@ final class StatusItemContentView: NSView {
         lastRenderedIconAlpha = spec.alpha
         lastRenderedUpText = upText
         lastRenderedDownText = downText
-        if sizeChanged { invalidateIntrinsicContentSize() }
         syncHostButtonImage()
     }
 
