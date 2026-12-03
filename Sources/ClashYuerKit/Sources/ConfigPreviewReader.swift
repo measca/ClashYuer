@@ -223,13 +223,6 @@ enum ConfigPreviewReader {
                 return (rawFallback, en ? "# Subscription not found.\n" : "# 未找到该订阅。\n")
             }
 
-            var overridesSnap: [String] = orderedIDs.map { oid in
-                preloadedLibrary?[oid] ?? storageRef.readOverrideBody(id: oid)
-            }
-            if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                overridesSnap.append(sub.inlineOverrideYAML)
-            }
-
             let fullRaw: String
             let rawPreview: String
             if let replacementPayload = directPayload {
@@ -263,6 +256,14 @@ enum ConfigPreviewReader {
             }
 
             do {
+                try storageRef.requireReadableInlineOverride(for: id)
+                var overridesSnap = try orderedIDs.map { oid in
+                    if let draft = preloadedLibrary?[oid] { return draft }
+                    return try storageRef.readRequiredOverrideBody(id: oid)
+                }
+                if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    overridesSnap.append(sub.inlineOverrideYAML)
+                }
                 let (compiledSlice, wasTruncated) = try driverRef.compilePreview(
                     CoreCompileInput(
                         subscriptionYAML: fullRaw, overrideYAMLs: overridesSnap, settings: settingsSnap),

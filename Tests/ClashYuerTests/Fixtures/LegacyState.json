@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "deprecatedTopLevelField": "ignore-me",
+  "settings": {
+    "general": {
+      "appearance": "future-neon-mode",
+      "language": "en",
+      "launchCoreOnAppOpen": false
+    },
+    "tun": {
+      "stack": "mips"
+    },
+    "proxy": {
+      "listeners": {
+        "mixed": {
+          "number": 7897,
+          "enabled": true
+        }
+      }
+    }
+  },
+  "subscriptions": [
+    null,
+    12345,
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "name": "Old Sub",
+      "kind": "remote",
+      "url": "https://example.com/sub.yaml",
+      "fixedIntervalEnabled": true,
+      "autoUpdateIntervalMinutes": 120
+    },
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "kind": "remote",
+      "name": "Duplicate"
+    },
+    {
+      "broken": true
+    }
+  ],
+  "overrides": [
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "name": "First"
+    },
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "name": "Duplicate"
+    }
+  ],
+  "installations": [
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "binaryPath": "/first"
+    },
+    {
+      "id": "16644159-E223-4148-BABC-E807A20605DF",
+      "binaryPath": "/second"
+    }
+  ],
+  "selectedSubscriptionID": "16644159-E223-4148-BABC-E807A20605DF"
+}

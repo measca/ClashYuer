@@ -28,6 +28,7 @@ final class AppStorage: @unchecked Sendable {
     let rootURL: URL
     private let dirInitMutex = Mutex(false)
     private let pendingSaveMutex = Mutex(PendingSaveState())
+    var confirmedSaveGenerationForTesting: UInt64 { pendingSaveMutex.withLock { $0.generation } }
     private let suppressStateWrites = Mutex(false)
     private let saveQueue: DispatchQueue
     private enum InlineFileState: Equatable {
@@ -155,115 +156,110 @@ final class AppStorage: @unchecked Sendable {
             try? ensureDirectories()
             suppressStateWrites.withLock { $0 = false }
             inlineFileStates.withLock { $0.removeAll() }
-            let fm = FileManager.default
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
 
-            func loaded(_ data: PersistedData, notice: String?) -> LoadedState {
-                let unreadable = inlineFileStates.withLock { files in
-                    data.subscriptions.filter { files[$0.id] == .unreadable }
-                }
-                let details =
-                    unreadable.isEmpty
-                    ? nil
-                    : "Could not read inline overrides for: " + unreadable.map(\.name).joined(separator: ", ")
-                        + ". Repair the files and reopen the app."
-                let notices = [notice, details].compactMap { $0 }
-                return LoadedState(
-                    data: data, recoveryNotice: notices.isEmpty ? nil : notices.joined(separator: "\n"))
-            }
-
-            func finalizeLoaded(_ rawDecoded: PersistedData, baseNotice: String?) -> LoadedState {
-                var working = rawDecoded
-                let dropped = working.droppedEntriesDuringDecode
-                working.droppedEntriesDuringDecode = 0
-                let migratedInline = hydrateInlineOverrides(&working)
-                let (normalized, generatedSecret) = ensureControllerSecret(working)
-                if generatedSecret || migratedInline {
-                    try? writeStateSynchronously(normalized)
-                }
-                if dropped > 0 {
-                    appendLogLine(
-                        "[WARN] Ignored \(dropped) incompatible item(s) while decoding state.json.")
-                }
-                return loaded(normalized, notice: baseNotice)
-            }
-
-            if fm.fileExists(atPath: stateFileURL.path) {
-                let primaryData: Data
-                do {
-                    primaryData = try Data(contentsOf: stateFileURL)
-                } catch {
-                    // Transient POSIX/Cocoa I/O error (`EMFILE`, `EIO`, etc.) — NEVER delete or overwrite `state.json` (`[1.8]`)!
-                    if let bakData = try? Data(contentsOf: backupFileURL),
-                        let recovered = try? decoder.decode(PersistedData.self, from: bakData)
-                    {
-                        var working = recovered
-                        working.droppedEntriesDuringDecode = 0
-                        _ = hydrateInlineOverrides(&working)
-                        let (normalized, _) = ensureControllerSecret(working)
+            var notices: [String] = []
+            func decodeState(_ bytes: Data) -> PersistedData? {
+                struct Header: Decodable { let schemaVersion: Int }
+                if let version = try? decoder.decode(Header.self, from: bytes).schemaVersion,
+                    version > PersistedData.currentSchemaVersion
+                {
+                    let archive = rootURL.appendingPathComponent(
+                        "state.schema-v\(version)-\(Self.sha256Hex(bytes)).json")
+                    do { try Self.writePrivateAtomically(bytes, to: archive) } catch {
                         suppressStateWrites.withLock { $0 = true }
-                        return loaded(
-                            normalized,
-                            notice:
-                                "state.json could not be read (\(error.localizedDescription)); loaded in-memory state from state.json.bak without overwriting state.json."
+                        notices.append(
+                            "Could not archive the newer state. Writes are disabled: \(error.localizedDescription)"
                         )
                     }
-                    let (fallback, _) = ensureControllerSecret(PersistedData())
-                    suppressStateWrites.withLock { $0 = true }
-                    return LoadedState(
-                        data: fallback,
-                        recoveryNotice:
-                            "state.json could not be read (\(error.localizedDescription)); running with temporary defaults without overwriting state.json."
+                }
+                return try? decoder.decode(PersistedData.self, from: bytes)
+            }
+
+            func finalizeLoaded(_ raw: PersistedData, rewrite: Bool = false) -> LoadedState {
+                let readOnly = suppressStateWrites.withLock { $0 }
+                if !readOnly && !rewrite { retrySubscriptionDeletions(in: raw) }
+                var working = raw
+                if raw.duplicateIDsDuringDecode > 0 {
+                    notices.append(
+                        "Ignored \(raw.duplicateIDsDuringDecode) duplicate record ID(s). Kept the first record for each ID."
                     )
                 }
-
-                if let decoded = try? decoder.decode(PersistedData.self, from: primaryData) {
-                    if decoded.schemaVersion > PersistedData.currentSchemaVersion {
-                        let stamp = Int(Date().timeIntervalSince1970)
-                        let futureBackup = rootURL.appendingPathComponent(
-                            "state.schema-v\(decoded.schemaVersion)-\(stamp).json")
-                        try? Self.writePrivateAtomically(primaryData, to: futureBackup)
-                    }
-                    return finalizeLoaded(decoded, baseNotice: nil)
+                if raw.droppedEntriesDuringDecode > 0 {
+                    appendLogLine(
+                        "[WARN] Ignored \(raw.droppedEntriesDuringDecode) incompatible item(s) while decoding state.json."
+                    )
                 }
-
-                // Confirmed `DecodingError` / corrupt JSON payload: quarantine and recover from `.bak`.
-                let corruptName = preserveCorruptStateFile(rawBytes: primaryData)
-                if let bakData = try? Data(contentsOf: backupFileURL),
-                    let recovered = try? decoder.decode(PersistedData.self, from: bakData)
-                {
-                    let (normalized, _) = ensureControllerSecret(recovered)
-                    var hydrated = normalized
-                    let dropped = hydrated.droppedEntriesDuringDecode
-                    hydrated.droppedEntriesDuringDecode = 0
-                    _ = hydrateInlineOverrides(&hydrated)
-                    try? writeStateSynchronously(hydrated)
-                    var notice =
-                        "state.json was corrupted (backed up to \(corruptName)) and restored from state.json.bak."
-                    if dropped > 0 {
-                        notice += " Ignored \(dropped) incompatible item(s)."
+                working.duplicateIDsDuringDecode = 0
+                working.droppedEntriesDuringDecode = 0
+                let migrated = hydrateInlineOverrides(&working)
+                let (normalized, generatedSecret) = ensureControllerSecret(working)
+                if !readOnly && (rewrite || generatedSecret || migrated) {
+                    do {
+                        try writeStateSynchronously(normalized)
+                        if rewrite { retrySubscriptionDeletions(in: normalized) }
+                    } catch {
+                        notices.append("Could not save recovered state: \(error.localizedDescription)")
                     }
-                    return loaded(hydrated, notice: notice)
                 }
-                let (fresh, _) = ensureControllerSecret(PersistedData())
-                try? writeStateSynchronously(fresh)
-                let notice =
-                    "state.json was corrupted (backed up to \(corruptName)). Loaded default settings."
-                return LoadedState(data: fresh, recoveryNotice: notice)
+                let unreadable = inlineFileStates.withLock { files in
+                    working.subscriptions.filter { files[$0.id] == .unreadable }.map(\.name)
+                }
+                if !unreadable.isEmpty {
+                    notices.append(
+                        "Could not read inline overrides for: " + unreadable.joined(separator: ", ")
+                            + ". Repair the files and reopen the app.")
+                }
+                return LoadedState(
+                    data: normalized, recoveryNotice: notices.isEmpty ? nil : notices.joined(separator: "\n"))
             }
 
-            if let bakData = try? Data(contentsOf: backupFileURL),
-                let recovered = try? decoder.decode(PersistedData.self, from: bakData)
-            {
-                let loaded = finalizeLoaded(recovered, baseNotice: nil)
-                try? writeStateSynchronously(loaded.data)
-                return loaded
+            func recoverFromBackup(_ problem: String? = nil, protectPrimary: Bool = false) -> LoadedState {
+                if let problem { notices.append(problem) }
+                var recovered = PersistedData()
+                var protect = protectPrimary
+                do {
+                    let bytes = try Data(contentsOf: backupFileURL)
+                    if let decoded = decodeState(bytes) {
+                        recovered = decoded
+                        notices.append("Loaded state.json.bak.")
+                    } else {
+                        notices.append("Could not decode state.json.bak. Loaded default settings.")
+                    }
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    if problem != nil { notices.append("No backup found. Loaded default settings.") }
+                } catch {
+                    protect = true
+                    notices.append(
+                        "Could not read state.json.bak: \(error.localizedDescription). Using temporary defaults."
+                    )
+                }
+                if protect {
+                    suppressStateWrites.withLock { $0 = true }
+                    notices.append("State files are protected from writes. Repair access and reopen the app.")
+                }
+                return finalizeLoaded(recovered, rewrite: !protect)
             }
 
-            let (fresh, _) = ensureControllerSecret(PersistedData())
-            try? writeStateSynchronously(fresh)
-            return LoadedState(data: fresh, recoveryNotice: nil)
+            let primaryData: Data
+            do { primaryData = try Data(contentsOf: stateFileURL) } catch let error as CocoaError
+                where error.code == .fileReadNoSuchFile
+            { return recoverFromBackup() } catch {
+                return recoverFromBackup(
+                    "Could not read state.json: \(error.localizedDescription)", protectPrimary: true)
+            }
+            if let decoded = decodeState(primaryData) { return finalizeLoaded(decoded) }
+            if suppressStateWrites.withLock({ $0 }) {
+                return recoverFromBackup(protectPrimary: true)
+            }
+            do {
+                let name = try preserveCorruptStateFile()
+                return recoverFromBackup("Corrupt state.json moved to \(name).")
+            } catch {
+                return recoverFromBackup(
+                    "Could not move corrupt state.json: \(error.localizedDescription)", protectPrimary: true)
+            }
         }
     }
 
@@ -274,18 +270,27 @@ final class AppStorage: @unchecked Sendable {
         try outcome.withLock { try $0.get() }
     }
 
-    func saveStateConfirmed(_ state: PersistedData, isolation: isolated (any Actor)? = #isolation)
-        async throws
-    {
+    func saveStateConfirmed(
+        _ state: PersistedData, deletingSubscription id: UUID? = nil,
+        isolation: isolated (any Actor)? = #isolation
+    ) async throws {
         try await withCheckedThrowingContinuation { continuation in
-            _ = enqueueConfirmedSave(state) { continuation.resume(with: $0) }
+            _ = enqueueConfirmedSave(state, deletingSubscription: id) { continuation.resume(with: $0) }
         }
     }
 
     private func enqueueConfirmedSave(
-        _ state: PersistedData, completion: @escaping @Sendable (Result<Void, Error>) -> Void
+        _ state: PersistedData, deletingSubscription id: UUID? = nil,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) -> DispatchWorkItem {
-        let item = DispatchWorkItem { completion(Result { try self.writeStateSynchronously(state) }) }
+        let item = DispatchWorkItem { [self] in
+            completion(
+                Result {
+                    if let id { try Self.writePrivateAtomically(Data(), to: deletionMarker(id)) }
+                    try writeStateSynchronously(state)
+                    if let id { finishSubscriptionDeletion(id, stillListed: false) }
+                })
+        }
         pendingSaveMutex.withLock { s in
             // A drain already writing an older snapshot must leave later edits behind this commit.
             s.generation &+= 1
@@ -372,7 +377,7 @@ final class AppStorage: @unchecked Sendable {
     private func writeStateSynchronously(_ state: PersistedData) throws {
         guard !suppressStateWrites.withLock({ $0 }) else {
             throw AppError.storage(
-                "Cannot save while state.json is unreadable. Repair the file and reopen the app.")
+                "Cannot save while the state files are protected. Repair access and reopen the app.")
         }
         try ensureDirectories()
         var toSave = state
@@ -401,15 +406,6 @@ final class AppStorage: @unchecked Sendable {
                 toSave.subscriptions[idx].inlineOverrideYAML = ""
             }
         }
-        let staleIDs: [UUID] = inlineFileStates.withLock { map in
-            let stale = map.keys.filter { !activeSubIDs.contains($0) }
-            for id in stale { map.removeValue(forKey: id) }
-            return stale
-        }
-        for staleID in staleIDs {
-            _ = Darwin.unlink(inlineOverrideFileURL(subscriptionID: staleID).path)
-        }
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -432,6 +428,14 @@ final class AppStorage: @unchecked Sendable {
             }
         }
         try Self.writePrivateAtomically(data, to: stateFileURL, durable: true)
+        let staleIDs: [UUID] = inlineFileStates.withLock { map in
+            let stale = map.keys.filter { !activeSubIDs.contains($0) }
+            for id in stale { map.removeValue(forKey: id) }
+            return stale
+        }
+        for staleID in staleIDs {
+            _ = Darwin.unlink(inlineOverrideFileURL(subscriptionID: staleID).path)
+        }
     }
 
     /// Writes private `0o600` UTF-8 text atomically without allocating an intermediate `Data` copy.
@@ -504,15 +508,13 @@ final class AppStorage: @unchecked Sendable {
         renamed = true
     }
 
-    private func preserveCorruptStateFile(rawBytes: Data? = nil) -> String {
+    private func preserveCorruptStateFile() throws -> String {
         let stamp = Int(Date().timeIntervalSince1970)
-        let suffix = UUID().uuidString.prefix(8)
-        let name = "state.corrupt-\(stamp)-\(suffix).json"
+        let name = "state.corrupt-\(stamp)-\(UUID().uuidString).json"
         let dest = rootURL.appendingPathComponent(name)
-        if let raw = rawBytes ?? (try? Data(contentsOf: stateFileURL)) {
-            try? Self.writePrivateAtomically(raw, to: dest)
+        guard Darwin.renamex_np(stateFileURL.path, dest.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try? FileManager.default.removeItem(at: stateFileURL)
         pruneCorruptSnapshots()
         return name
     }
@@ -585,6 +587,35 @@ final class AppStorage: @unchecked Sendable {
         try await Task.detached(priority: .userInitiated) { [self] in
             try self.writeSubscriptionBody(body, id: id)
         }.value
+    }
+
+    private static let deletionPrefix = ".delete-subscription-"
+    private func deletionMarker(_ id: UUID) -> URL {
+        rootURL.appendingPathComponent(Self.deletionPrefix + id.uuidString)
+    }
+
+    private func retrySubscriptionDeletions(in state: PersistedData) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: rootURL.path) else { return }
+        let retained = Set(state.subscriptions.map(\.id))
+        for name in names where name.hasPrefix(Self.deletionPrefix) {
+            if let id = UUID(uuidString: String(name.dropFirst(Self.deletionPrefix.count))) {
+                finishSubscriptionDeletion(id, stillListed: retained.contains(id))
+            }
+        }
+    }
+
+    /// The committed manifest decides whether an interrupted deletion may remove these files.
+    private func finishSubscriptionDeletion(_ id: UUID, stillListed: Bool) {
+        do {
+            if !stillListed {
+                try removeFileIfPresent(subscriptionFileURL(id: id))
+                try removeFileIfPresent(inlineOverrideFileURL(subscriptionID: id))
+            }
+            try removeFileIfPresent(deletionMarker(id))
+        } catch {
+            appendLogLine(
+                "[WARN] Subscription cleanup will retry on next launch: \(error.localizedDescription)")
+        }
     }
 
     func deleteSubscriptionBody(id: UUID) {

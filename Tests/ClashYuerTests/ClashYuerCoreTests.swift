@@ -14,16 +14,15 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(state.settings.controller.secret.isEmpty)
 
         state.settings.proxy.listeners.mixed.number = 7899
-        var sub = Subscription(name: "Test Sub", kind: .local)
-        sub.selectedNodes = ["Proxy": "HK-01"]
-        sub.inlineOverrideYAML = "mode: direct\n"
+        let sub = Subscription(
+            name: "Test Sub", kind: .local, inlineOverrideYAML: "mode: direct\n",
+            selectedNodes: ["Proxy": "HK-01"])
         state.subscriptions = [sub]
         state.selectedSubscriptionID = sub.id
         try storage.saveState(state)
 
-        var stateV2 = state
-        stateV2.settings.proxy.allowLAN = true
-        try storage.saveState(stateV2)
+        state.settings.proxy.allowLAN = true
+        try storage.saveState(state)
 
         try storage.writeSubscriptionBody("mode: rule\n", id: sub.id)
         let oid = UUID()
@@ -53,20 +52,51 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: inlineURL.path))
 
         // Transient POSIX read error latches suppressStateWrites to protect state.json
+        for (version, records) in [(998, "[]"), (999, "{}")] {
+            let future = Data(
+                #"{"schemaVersion":\#(version),"subscriptions":\#(records),"futureOnly":"keep"}"#.utf8)
+            try future.write(to: storage.backupFileURL)
+            try FileManager.default.removeItem(at: storage.stateFileURL)
+            try storage.saveState(storage.loadStateWithNotice().data)
+            let archive = "state.schema-v\(version)-\(AppStorage.sha256Hex(future)).json"
+            XCTAssertEqual(try Data(contentsOf: storage.rootURL.appendingPathComponent(archive)), future)
+        }
+
         if geteuid() != 0 {
-            let protectedStorage = makeTempStorage()
-            try protectedStorage.ensureDirectories()
-            var seeded = PersistedData()
-            seeded.subscriptions = [Subscription(name: "ProtectedSub", kind: .local)]
-            try protectedStorage.saveState(seeded)
-            try protectedStorage.saveState(seeded)
-            let files = [protectedStorage.stateFileURL, protectedStorage.backupFileURL]
+            let storage = makeTempStorage()
+            try storage.saveState(state)
+            try storage.saveState(state)
+            let files = [storage.stateFileURL, storage.backupFileURL]
             for url in files { XCTAssertEqual(chmod(url.path, 0o000), 0) }
-            _ = protectedStorage.loadStateWithNotice()
+            _ = storage.loadStateWithNotice()
             for url in files { XCTAssertEqual(chmod(url.path, 0o600), 0) }
-            XCTAssertThrowsError(try protectedStorage.saveState(PersistedData()))
-            let reloaded = AppStorage(rootURL: protectedStorage.rootURL).loadStateWithNotice().data
-            XCTAssertEqual(reloaded.subscriptions.map(\.name), ["ProtectedSub"])
+            XCTAssertThrowsError(try storage.saveState(PersistedData()))
+            let reloaded = AppStorage(rootURL: storage.rootURL).loadStateWithNotice().data
+            XCTAssertEqual(reloaded.subscriptions.map(\.name), [sub.name])
+            let broken = Data("{unfinished".utf8)
+            try broken.write(to: storage.stateFileURL)
+            let originalBackup = try Data(contentsOf: storage.backupFileURL)
+            XCTAssertEqual(chmod(storage.rootURL.path, 0o500), 0)
+            defer { _ = chmod(storage.rootURL.path, 0o700) }
+            let protected = storage.loadStateWithNotice()
+            XCTAssertTrue(protected.recoveryNotice?.contains("Could not move corrupt state.json") == true)
+            XCTAssertEqual(protected.data.subscriptions.map(\.name), [sub.name])
+            XCTAssertThrowsError(try storage.saveState(PersistedData()))
+            XCTAssertEqual(try Data(contentsOf: storage.stateFileURL), broken)
+            XCTAssertEqual(try Data(contentsOf: storage.backupFileURL), originalBackup)
+            XCTAssertEqual(chmod(storage.rootURL.path, 0o700), 0)
+            XCTAssertEqual(chmod(storage.backupFileURL.path, 0o000), 0)
+            // The first launch quarantines the primary. On the next launch only the backup remains.
+            for _ in 0..<2 {
+                XCTAssertTrue(
+                    storage.loadStateWithNotice().recoveryNotice?.contains("Could not read state.json.bak")
+                        == true)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: storage.stateFileURL.path))
+            }
+            XCTAssertEqual(chmod(storage.backupFileURL.path, 0o600), 0)
+            XCTAssertThrowsError(try storage.saveState(PersistedData()))
+            XCTAssertEqual(try Data(contentsOf: storage.backupFileURL), originalBackup)
+            XCTAssertEqual(storage.loadStateWithNotice().data.subscriptions.map(\.name), [sub.name])
         }
     }
 
@@ -300,33 +330,18 @@ final class ClashYuerCoreTests: XCTestCase {
     func testLegacyJSONUpgradeAndLossyDecode() throws {
         let storage = makeTempStorage()
         try storage.ensureDirectories()
-        let subID = UUID()
-        let legacyJSON = """
-            {
-              "schemaVersion": 1,
-              "deprecatedTopLevelField": "ignore-me",
-              "settings": {
-                "general": { "appearance": "future-neon-mode", "language": "en", "launchCoreOnAppOpen": false },
-                "tun": { "stack": "mips" },
-                "proxy": { "listeners": { "mixed": { "number": 7897, "enabled": true } } }
-              },
-              "subscriptions": [
-                null,
-                12345,
-                { "id": "\(subID.uuidString)", "name": "Old Sub", "kind": "remote", "url": "https://example.com/sub.yaml", "fixedIntervalEnabled": true, "autoUpdateIntervalMinutes": 120 },
-                { "broken": true }
-              ],
-              "selectedSubscriptionID": "\(subID.uuidString)"
-            }
-            """
-        try Data(legacyJSON.utf8).write(to: storage.stateFileURL)
+        let fixture = try XCTUnwrap(
+            Bundle.module.url(forResource: "Fixtures/LegacyState", withExtension: "json"))
+        try FileManager.default.copyItem(at: fixture, to: storage.stateFileURL)
         let loaded = storage.loadStateWithNotice()
-        XCTAssertNil(loaded.recoveryNotice)
+        XCTAssertTrue(loaded.recoveryNotice?.contains("3 duplicate record ID(s)") == true)
+        XCTAssertEqual(loaded.data.installations.map(\.binaryPath), ["/first"])
+        XCTAssertEqual(loaded.data.overrides.map(\.name), ["First"])
         XCTAssertEqual(loaded.data.settings.general.appearance, .system)
         XCTAssertEqual(loaded.data.settings.general.language, .english)
         XCTAssertEqual(loaded.data.settings.tun.stack, .mixed)
         XCTAssertEqual(loaded.data.settings.proxy.listeners.mixed.number, 7897)
-        XCTAssertEqual(loaded.data.subscriptions.count, 1)
+        XCTAssertEqual(loaded.data.subscriptions.map(\.name), ["Old Sub"])
         XCTAssertEqual(loaded.data.subscriptions.first?.effectiveAutoUpdateIntervalMinutes, 120)
 
         let cmd = HelperCommand.setSystemProxy(

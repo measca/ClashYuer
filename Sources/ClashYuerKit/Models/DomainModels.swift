@@ -255,6 +255,7 @@ struct PersistedData: Codable, Equatable, Sendable {
     var installations: [CoreInstallation] = []
     var selectedInstallationID: UUID?
     var droppedEntriesDuringDecode: Int = 0
+    var duplicateIDsDuringDecode = 0
 
     static func resolveGlobalOverrideIDs(overrides: [OverrideItem], explicit: [UUID]?) -> [UUID] {
         let validIDs = Set(overrides.map(\.id))
@@ -299,13 +300,20 @@ struct PersistedData: Codable, Equatable, Sendable {
         } else {
             settings = .init()
         }
-        let subRes: (items: [Subscription], droppedCount: Int) = try c.decodeLossyArrayWithCount(
-            .subscriptions, strictContainer: true)
-        subscriptions = subRes.items
+        var malformed = 0
+        var duplicates = 0
+        func records<T: Decodable & Identifiable>(_ key: CodingKeys) throws -> [T] {
+            let batch: (items: [T], droppedCount: Int) = try c.decodeLossyArrayWithCount(
+                key, strictContainer: true)
+            malformed += batch.droppedCount
+            var seen: Set<T.ID> = []
+            let kept = batch.items.filter { seen.insert($0.id).inserted }
+            duplicates += batch.items.count - kept.count
+            return kept
+        }
+        subscriptions = try records(.subscriptions)
         selectedSubscriptionID = c.decodeOrDefault(.selectedSubscriptionID, default: nil)
-        let ovrRes: (items: [OverrideItem], droppedCount: Int) = try c.decodeLossyArrayWithCount(
-            .overrides, strictContainer: true)
-        var loadedOverrides = ovrRes.items
+        var loadedOverrides: [OverrideItem] = try records(.overrides)
         let explicitGlobals: [UUID]? = c.decodeOrDefault(.globalOverrideIDs, default: nil)
         let resolvedGlobals = Self.resolveGlobalOverrideIDs(
             overrides: loadedOverrides, explicit: explicitGlobals)
@@ -315,11 +323,10 @@ struct PersistedData: Codable, Equatable, Sendable {
         }
         overrides = loadedOverrides
         globalOverrideIDs = resolvedGlobals
-        let instRes: (items: [CoreInstallation], droppedCount: Int) = try c.decodeLossyArrayWithCount(
-            .installations, strictContainer: true)
-        installations = instRes.items
+        installations = try records(.installations)
         selectedInstallationID = c.decodeOrDefault(.selectedInstallationID, default: nil)
-        droppedEntriesDuringDecode = subRes.droppedCount + ovrRes.droppedCount + instRes.droppedCount
+        duplicateIDsDuringDecode = duplicates
+        droppedEntriesDuringDecode = malformed
     }
 
     func encode(to encoder: any Encoder) throws {
