@@ -1,0 +1,10 @@
+rules!: ["DOMAIN,core-base.example.com,DIRECT"]
++rules: ["DOMAIN,top.example.com,DIRECT"]
+rules+: ["DOMAIN,bot.example.com,REJECT"]
+dns!:
+  enable: true
+  +nameserver: [223.5.5.5]
+  nameserver+: [119.29.29.29]
+  nameserver-policy: {+<+.cn>: [223.5.5.5], <+.cn>+: [119.29.29.29]}
++hosts: {b.local: 2.2.2.2}
+hosts+: {"regexp:^ad[0-9]+": 0.0.0.0}

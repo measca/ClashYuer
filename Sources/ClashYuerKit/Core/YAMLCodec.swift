@@ -70,12 +70,12 @@ enum YAMLCodec {
 
     private struct AnchorRecord {
         enum Kind {
-            case scalar(YAMLScalar)
+            case scalar(YAMLScalar, isMergeKey: Bool = false)
             case sequence(allMappings: Bool)
             case mapping
 
             var isNull: Bool {
-                if case .scalar(.null) = self { true } else { false }
+                if case .scalar(.null, _) = self { true } else { false }
             }
         }
         let kind: Kind
@@ -226,7 +226,9 @@ enum YAMLCodec {
             return record
         }
 
-        func parseNode(firstEvent: yaml_event_t, depth: Int) throws -> ParsedNodeOutcome {
+        func parseNode(firstEvent: yaml_event_t, depth: Int, mappingKey: Bool = false) throws
+            -> ParsedNodeOutcome
+        {
             nodeCount += 1
             guard nodeCount <= maxNodes, depth <= maxDepth else {
                 var ev = firstEvent
@@ -250,7 +252,8 @@ enum YAMLCodec {
 
             case YAML_SCALAR_EVENT:
                 let anchorName = current.data.scalar.anchor.map { String(cString: $0) }
-                if !buildAST, anchorName == nil || anchorName?.isEmpty == true, current.data.scalar.tag == nil
+                if !buildAST, !mappingKey, anchorName == nil || anchorName?.isEmpty == true,
+                    current.data.scalar.tag == nil
                 {
                     let len = Int(current.data.scalar.length)
                     yaml_event_delete(&current)
@@ -273,9 +276,13 @@ enum YAMLCodec {
                     yaml_event_delete(&current)
                     throw error
                 }
+                let isMergeKey =
+                    if let tag = current.data.scalar.tag {
+                        String(cString: tag) == "tag:yaml.org,2002:merge"
+                    } else { current.data.scalar.style == YAML_PLAIN_SCALAR_STYLE && decoded.rawText == "<<" }
                 yaml_event_delete(&current)
                 let val: YAMLValue? = buildAST ? .scalar(decoded.scalar) : nil
-                let kind: AnchorRecord.Kind = .scalar(decoded.scalar)
+                let kind: AnchorRecord.Kind = .scalar(decoded.scalar, isMergeKey: isMergeKey)
                 if let anchorName, !anchorName.isEmpty {
                     anchors[anchorName] = AnchorRecord(
                         kind: kind,
@@ -340,6 +347,8 @@ enum YAMLCodec {
                 yaml_event_delete(&current)
                 var dict: YAMLMapping = [:]
                 var deferredMerges: [YAMLMapping] = []
+                var explicitKeyLines: [String: Int] = [:]
+                var mergeKeyLine: Int?
                 var totalNodes = 1
                 var totalBytes = 0
                 var maxChildDepth = 0
@@ -350,99 +359,26 @@ enum YAMLCodec {
                         yaml_event_delete(&keyEvent)
                         break
                     }
-                    let keyString: String
-                    let isMergeKey: Bool
-                    let keyCostNodes: Int
-                    let keyCostBytes: Int
-
-                    if keyEvent.type == YAML_ALIAS_EVENT {
-                        let line = Int(keyEvent.start_mark.line + 1)
-                        let aliasName = keyEvent.data.alias.anchor.map { String(cString: $0) } ?? ""
-                        yaml_event_delete(&keyEvent)
-                        nodeCount += 1
-                        guard nodeCount <= maxNodes else {
-                            throw AppError.invalidInput("YAML exceeds maximum node count.")
-                        }
-                        let resolved = try resolveAlias(name: aliasName, line: line, depth: depth + 1)
-                        guard case .scalar(let s) = resolved.kind else {
-                            throw AppError.invalidInput("YAML mapping keys must be scalars (line \(line)).")
-                        }
-                        keyString = buildAST ? scalarKeyText(s) : ""
-                        isMergeKey = false
-                        keyCostNodes = resolved.nodes
-                        keyCostBytes = resolved.scalarBytes
-                    } else if keyEvent.type == YAML_SCALAR_EVENT {
-                        let style = keyEvent.data.scalar.style
-                        let hasAnchor =
-                            keyEvent.data.scalar.anchor != nil
-                            && keyEvent.data.scalar.anchor?.pointee != 0
-                        if !buildAST, !hasAnchor, keyEvent.data.scalar.tag == nil {
-                            let len = Int(keyEvent.data.scalar.length)
-                            let mergeMatch =
-                                style == YAML_PLAIN_SCALAR_STYLE && len == 2
-                                && keyEvent.data.scalar.value != nil
-                                && keyEvent.data.scalar.value![0] == UInt8(ascii: "<")
-                                && keyEvent.data.scalar.value![1] == UInt8(ascii: "<")
-                            yaml_event_delete(&keyEvent)
-                            expandedScalarBytes += len
-                            guard expandedScalarBytes <= maxExpandedScalarBytes else {
-                                throw AppError.invalidInput("YAML exceeds expanded scalar size limit.")
-                            }
-                            nodeCount += 1
-                            guard nodeCount <= maxNodes else {
-                                throw AppError.invalidInput("YAML exceeds maximum node count.")
-                            }
-                            keyString = ""
-                            isMergeKey = mergeMatch
-                            keyCostNodes = 1
-                            keyCostBytes = max(len, 4)
-                        } else {
-                            let keyAnchor = keyEvent.data.scalar.anchor.map { String(cString: $0) }
-                            let decodedKey: (scalar: YAMLScalar, rawText: String, byteLen: Int)
-                            do {
-                                decodedKey = try decodeScalar(from: keyEvent)
-                            } catch {
-                                yaml_event_delete(&keyEvent)
-                                throw error
-                            }
-                            yaml_event_delete(&keyEvent)
-                            nodeCount += 1
-                            guard nodeCount <= maxNodes else {
-                                throw AppError.invalidInput("YAML exceeds maximum node count.")
-                            }
-                            if style == YAML_PLAIN_SCALAR_STYLE, decodedKey.rawText == "<<" {
-                                keyString = "<<"
-                                isMergeKey = true
-                            } else if style == YAML_PLAIN_SCALAR_STYLE {
-                                keyString =
-                                    decodedKey.rawText.isEmpty ? "" : scalarKeyText(decodedKey.scalar)
-                                isMergeKey = false
-                            } else {
-                                keyString = decodedKey.rawText
-                                isMergeKey = false
-                            }
-                            let costB = max(decodedKey.byteLen, 4)
-                            if let keyAnchor, !keyAnchor.isEmpty {
-                                anchors[keyAnchor] = AnchorRecord(
-                                    kind: .scalar(decodedKey.scalar),
-                                    nodes: 1,
-                                    scalarBytes: costB,
-                                    maxSubDepth: 0,
-                                    astValue: buildAST ? .scalar(decodedKey.scalar) : nil)
-                            }
-                            keyCostNodes = 1
-                            keyCostBytes = costB
-                        }
-                    } else {
-                        let line = keyEvent.start_mark.line + 1
+                    let line = keyEvent.start_mark.line + 1
+                    guard keyEvent.type == YAML_SCALAR_EVENT || keyEvent.type == YAML_ALIAS_EVENT else {
                         yaml_event_delete(&keyEvent)
                         throw AppError.invalidInput("YAML mapping keys must be scalars (line \(line)).")
                     }
-
+                    let key = try parseNode(firstEvent: keyEvent, depth: depth + 1, mappingKey: true)
+                    guard case .scalar(let scalar, let isMergeKey) = key.kind else {
+                        throw AppError.invalidInput("YAML mapping keys must be scalars (line \(line)).")
+                    }
+                    let keyString = scalarKeyText(scalar)
+                    let firstLine = isMergeKey ? mergeKeyLine : explicitKeyLines[keyString]
+                    if let firstLine {
+                        throw AppError.invalidInput(
+                            "Duplicate YAML key at line \(line) (first defined at line \(firstLine)).")
+                    }
+                    if isMergeKey { mergeKeyLine = line } else { explicitKeyLines[keyString] = line }
                     let valueEvent = try nextEvent()
                     let parsedChild = try parseNode(firstEvent: valueEvent, depth: depth + 1)
-                    totalNodes += keyCostNodes + parsedChild.costNodes
-                    totalBytes += keyCostBytes + parsedChild.costScalarBytes
+                    totalNodes += key.costNodes + parsedChild.costNodes
+                    totalBytes += key.costScalarBytes + parsedChild.costScalarBytes
                     maxChildDepth = max(maxChildDepth, 1 + parsedChild.maxSubDepth)
 
                     if isMergeKey {

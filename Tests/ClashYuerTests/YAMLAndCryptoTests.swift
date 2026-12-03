@@ -14,20 +14,13 @@ final class YAMLAndCryptoTests: XCTestCase {
     }
 
     func testYAMLCodecParsingAliasSafetyAndScalarFidelity() throws {
-        let base = try YAMLCodec.parseMapping(
-            """
-            mode: rule
-            dns:
-              enable: false
-              enhanced-mode: fake-ip
-            """)
-        let overlay = try YAMLCodec.parseMapping(
-            """
-            dns:
-              enable: true
-              enhanced-mode: null
-            ipv6: true
-            """)
+    private func fixtureText(_ name: String) throws -> String {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/" + name, withExtension: nil))
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+        let base = try YAMLCodec.parseMapping("mode: rule\ndns: {enable: false, enhanced-mode: fake-ip}")
+        let overlay = try YAMLCodec.parseMapping("ipv6: true\ndns: {enable: true, enhanced-mode: null}")
         let merged = YAMLCodec.merge(base, overlay: overlay)
         XCTAssertEqual(merged["ipv6"], .scalar(.boolean(true)))
         let dns = try requireMapping("dns", in: merged)
@@ -38,59 +31,48 @@ final class YAMLAndCryptoTests: XCTestCase {
         let aliased = try YAMLCodec.parseMapping(
             """
             &k shared_key: 1
-            base: &base
-              before: 99
-              after: 99
-              inherited: 42
-            target:
-              *k: 2
-              before: 1
-              <<: *base
-              after: 2
+            marker: &merge !!merge '<<'
+            base: &base {before: 99, after: 99, inherited: 42}
+            target: {*k: 2, before: 1, *merge: *base, after: 2}
             """)
         XCTAssertEqual(aliased["shared_key"], .scalar(.integer(1)))
-        let tgt = try requireMapping("target", in: aliased)
-        XCTAssertEqual(tgt["shared_key"], .scalar(.integer(2)))
-        XCTAssertEqual(tgt["before"], .scalar(.integer(1)))
-        XCTAssertEqual(tgt["after"], .scalar(.integer(2)))
-        XCTAssertEqual(tgt["inherited"], .scalar(.integer(42)))
-        XCTAssertNoThrow(
-            try YAMLCodec.validateMapping("base: &b\n  port: 7890\nseq: &s [*b]\nout:\n  <<: *s\n"))
+        let expected: [String: Int64] = ["shared_key": 2, "before": 1, "after": 2, "inherited": 42]
+        XCTAssertEqual(
+            try requireMapping("target", in: aliased), expected.mapValues { .scalar(.integer($0)) })
+        try YAMLCodec.validateMapping("base: &b {port: 7890}\nseq: &s [*b]\nout: {<<: *s}")
 
         // Reject billion-laughs node bomb, >16MB scalar alias bomb, multi-doc, invalid merge/alias keys, !!int bad
-        XCTAssertThrowsError(
-            try YAMLCodec.parseMapping(
-                """
-                a: &a ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
-                b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
-                c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
-                d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
-                e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
-                f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
-                """))
+        let aliasChain = zip("abcdef", ["x", "*a", "*b", "*c", "*d", "*e"]).map { name, value in
+            "\(name): &\(name) [" + Array(repeating: value, count: 10).joined(separator: ", ") + "]"
+        }.joined(separator: "\n")
         let chunk256KB = String(repeating: "A", count: 256 * 1024)
         let scalarBomb =
             (["base: &big \"\(chunk256KB)\"", "copies:"] + Array(repeating: "  - *big", count: 70))
             .joined(separator: "\n")
-        XCTAssertThrowsError(try YAMLCodec.parseMapping(scalarBomb))
-        XCTAssertThrowsError(try YAMLCodec.validateMapping(scalarBomb))
-        XCTAssertThrowsError(try YAMLCodec.parseMapping("mode: rule\n---\nmode: global\n"))
-        XCTAssertThrowsError(try YAMLCodec.validateMapping("seq: &s [1, 2]\nout:\n  *s: 3\n"))
-        XCTAssertThrowsError(try YAMLCodec.validateMapping("out:\n  <<: [1, \"bad\"]\n"))
-        XCTAssertThrowsError(try YAMLCodec.parseMapping("port: !!int \"bad\"\n"))
-        XCTAssertThrowsError(try YAMLCodec.validateMapping("port: !!int \"bad\"\n"))
+        for invalid in [
+            aliasChain, scalarBomb, "mode: rule\n---\nmode: global", "seq: &s [1, 2]\nout:\n  *s: 3",
+            "out: {<<: [1, bad]}", "port: !!int bad",
+        ] {
+            XCTAssertThrowsError(try YAMLCodec.validateMapping(invalid))
+            XCTAssertThrowsError(try YAMLCodec.parseMapping(invalid))
+        }
+        for duplicate in [
+            "rules: []\nrules: []", "&k rules: []\n*k: []", "!!int '0x10': x\n16: y",
+            "!!bool 'TRUE': x\ntrue: y", "&m <<: {x: 1}\n*m: {x: 2}",
+        ] {
+            let check: (Error) -> Void = {
+                XCTAssertEqual(
+                    $0.localizedDescription, "Duplicate YAML key at line 2 (first defined at line 1).")
+            }
+            XCTAssertThrowsError(try YAMLCodec.validateMapping(duplicate), "", check)
+            XCTAssertThrowsError(try YAMLCodec.parseMapping(duplicate), "", check)
+        }
         XCTAssertEqual(try YAMLCodec.parseOptionalMapping("# comment only\n   \n"), [:])
 
         // Scalar fidelity: leading-zero passwords, hex short-ids ("12e4"), underscore ints, special floats, emoji
-        let scalarYAML = """
-            short-id: 12e4
-            password: 01234567
-            mtu: 1_500
-            hexNum: 0x10
-            sciFloat: 1.5e-3
-            quotedBool: "true"
-            """
-        let parsedScalars = try YAMLCodec.parseMapping(scalarYAML)
+        let parsedScalars = try YAMLCodec.parseMapping(
+            "{short-id: 12e4, password: 01234567, mtu: 1_500, hexNum: 0x10, sciFloat: 1.5e-3, quotedBool: 'true'}"
+        )
         XCTAssertEqual(parsedScalars["short-id"], .scalar(.string("12e4")))
         XCTAssertEqual(parsedScalars["password"], .scalar(.string("01234567")))
         XCTAssertEqual(parsedScalars["mtu"], .scalar(.integer(1500)))
@@ -112,21 +94,17 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertEqual(reparsed["numStr"], .scalar(.string("1_000")))
         XCTAssertEqual(reparsed["dateStr"], .scalar(.string("2026-11-28")))
         XCTAssertEqual(reparsed["posInf"], .scalar(.decimal(.infinity)))
-        if case .scalar(.decimal(let nanVal)) = reparsed["nanVal"] {
-            XCTAssertTrue(nanVal.isNaN)
-        } else {
-            XCTFail("Expected .nan decimal")
-        }
+        guard case .scalar(.decimal(let nanVal)) = reparsed["nanVal"] else { return XCTFail("Expected NaN") }
+        XCTAssertTrue(nanVal.isNaN)
 
         // Single-pass serializeDocument hotPatchBaseSHA256 & bounded serializePreview
-        let docA = try YAMLCodec.serializeDocument([
-            "mode": .scalar(.string("rule")), "log-level": .scalar(.string("info")), "proxies": .sequence([]),
-        ])
-        let docB = try YAMLCodec.serializeDocument([
-            "mode": .scalar(.string("global")), "log-level": .scalar(.string("debug")),
-            "proxies": .sequence([]),
-        ])
-        XCTAssertEqual(docA.hotPatchBaseSHA256, docB.hotPatchBaseSHA256)
+        func patchDigest(_ mode: String, _ level: String) throws -> String {
+            try YAMLCodec.serializeDocument([
+                "mode": .scalar(.string(mode)), "log-level": .scalar(.string(level)),
+                "proxies": .sequence([]),
+            ]).hotPatchBaseSHA256
+        }
+        XCTAssertEqual(try patchDigest("rule", "info"), try patchDigest("global", "debug"))
 
         let bigMap: YAMLMapping = [
             "rules": .sequence((0..<200).map { .scalar(.string("DOMAIN,host-\($0).example.com,DIRECT")) })
@@ -139,51 +117,22 @@ final class YAMLAndCryptoTests: XCTestCase {
     func testYAMLCodecFourPhaseOverrideModifiers() throws {
         let base = try YAMLCodec.parseMapping(
             """
-            rules:
-              - DOMAIN,mid.example.com,PROXY
-              - MATCH,PROXY
-            dns:
-              enable: true
-              ipv6: true
-              nameserver: [1.1.1.1]
-              nameserver-policy:
-                "+.cn": [114.114.114.114]
-            hosts:
-              a.local: 1.1.1.1
+            rules: ["DOMAIN,mid.example.com,PROXY", "MATCH,PROXY"]
+            dns: {enable: true, ipv6: true, nameserver: [1.1.1.1], nameserver-policy: {"+.cn": [114.114.114.114]}}
+            hosts: {a.local: 1.1.1.1}
             """)
 
         let earlyPlain = try YAMLCodec.parseMapping(
             "rules:\n  - DOMAIN,ignored-early,PROXY\ndns:\n  ipv6: false\n")
-        let forceAndPatch = try YAMLCodec.parseMapping(
-            """
-            rules!:
-              - DOMAIN,core-base.example.com,DIRECT
-            +rules:
-              - DOMAIN,top.example.com,DIRECT
-            rules+:
-              - DOMAIN,bot.example.com,REJECT
-            dns!:
-              enable: true
-              +nameserver: [223.5.5.5]
-              nameserver+: [119.29.29.29]
-              nameserver-policy:
-                +<+.cn>: [223.5.5.5]
-                <+.cn>+: [119.29.29.29]
-            +hosts:
-              b.local: 2.2.2.2
-            hosts+:
-              "regexp:^ad[0-9]+": 0.0.0.0
-            """)
+        let forceAndPatch = try YAMLCodec.parseMapping(fixtureText("OverrideModifiers.yaml"))
         let latePlain = try YAMLCodec.parseMapping("rules:\n  - DOMAIN,ignored-late,PROXY\n")
 
         let merged = YAMLCodec.merge(base, overlays: [earlyPlain, forceAndPatch, latePlain])
-        XCTAssertEqual(
-            merged["rules"],
-            .sequence([
-                .scalar(.string("DOMAIN,top.example.com,DIRECT")),
-                .scalar(.string("DOMAIN,core-base.example.com,DIRECT")),
-                .scalar(.string("DOMAIN,bot.example.com,REJECT")),
-            ]))
+        let rules = [
+            "DOMAIN,top.example.com,DIRECT", "DOMAIN,core-base.example.com,DIRECT",
+            "DOMAIN,bot.example.com,REJECT",
+        ]
+        XCTAssertEqual(merged["rules"], .sequence(rules.map { .scalar(.string($0)) }))
         let dns = try requireMapping("dns", in: merged)
         XCTAssertNil(dns["ipv6"])
         let servers = YAMLValue.sequence([.scalar(.string("223.5.5.5")), .scalar(.string("119.29.29.29"))])
