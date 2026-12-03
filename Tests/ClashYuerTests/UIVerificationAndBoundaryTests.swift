@@ -143,6 +143,58 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         controller.install()
         XCTAssertEqual(controller.statusButtonAccessibilityLabelForTesting?.contains("ClashYuer"), true)
+        for idx in 1...8 {
+            try await state.addLocalSubscription(
+                name: "Sub-\(idx)", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
+        }
+        for _ in 0..<20 {
+            if let f = controller.statusButtonWindowFrame, f.minY > 100 { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        controller.togglePopover()
+        XCTAssertTrue(controller.isPopoverShown)
+        controller.presentWindowAfterMenuDismiss { $0.show(.subscriptions) }
+        XCTAssertFalse(controller.isPopoverShown)
+        XCTAssertFalse(controller.isPopoverContentMountedForTesting)
+        try await Task.sleep(for: .milliseconds(40))
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView { return sv }
+            for sub in view.subviews {
+                if let found = findScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+        if let subsWin = wm.activeController(for: .subscriptions)?.window,
+            let content = subsWin.contentView
+        {
+            content.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(40))
+            content.layoutSubtreeIfNeeded()
+            let sv = try XCTUnwrap(findScrollView(in: content))
+            let svInWindow = sv.convert(sv.bounds, to: nil)
+            XCTAssertLessThanOrEqual(
+                svInWindow.maxY,
+                subsWin.contentLayoutRect.height > 0
+                    ? subsWin.frame.height - WindowTitleMetrics.height + 0.5
+                    : 488.5,
+                "Subscriptions ScrollView must stay strictly below the 52pt FeatureHeader to prevent top overflow"
+            )
+            XCTAssertGreaterThan(sv.documentView?.frame.height ?? 0, sv.contentSize.height)
+        }
+        var checkWeakSubsCtrl: (() -> FeatureWindowController?)?
+        autoreleasepool {
+            MainActor.assumeIsolated {
+                weak let ctrl = wm.activeController(for: .subscriptions)
+                XCTAssertEqual(ctrl?.window?.isVisible, true)
+                checkWeakSubsCtrl = { ctrl }
+                ctrl?.window?.close()
+            }
+        }
+        for _ in 0..<15 {
+            autoreleasepool { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        }
+        XCTAssertNil(checkWeakSubsCtrl?(), "Closing FeatureWindow must deallocate FeatureWindowController")
+        XCTAssertEqual(wm.effectiveActivationPolicy, .accessory)
     }
 
     // MARK: - 2. Built-In Policies Sorted to Bottom of Proxy Group

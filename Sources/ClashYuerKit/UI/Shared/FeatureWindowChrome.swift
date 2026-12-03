@@ -32,7 +32,7 @@ struct NativeWindowSpecification: Sendable {
     static let logs = NativeWindowSpecification(
         kind: .logs, width: 780, height: 550, minimumWidth: 620, minimumHeight: 380, resizable: true)
     static let subscriptions = NativeWindowSpecification(
-        kind: .subscriptions, width: 440, height: 500, minimumWidth: 440, minimumHeight: 500, resizable: false
+        kind: .subscriptions, width: 496, height: 540, minimumWidth: 496, minimumHeight: 540, resizable: false
     )
     static let core = NativeWindowSpecification(
         kind: .core, width: 470, height: 550, minimumWidth: 470, minimumHeight: 550, resizable: false)
@@ -161,6 +161,10 @@ extension EnvironmentValues {
     }
 }
 
+private final class FeatureWindowHostingView: NSHostingView<AnyView> {
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets() }
+}
+
 @MainActor
 final class FeatureWindowController: NSWindowController, NSWindowDelegate {
     let kind: FeatureWindowKind
@@ -193,7 +197,7 @@ final class FeatureWindowController: NSWindowController, NSWindowDelegate {
         if !specification.resizable {
             window.standardWindowButton(.zoomButton)?.isEnabled = false
         }
-        let host = NSHostingView(
+        let host = FeatureWindowHostingView(
             rootView: AnyView(
                 rootView
                     .suppressSystemTextAssistants()

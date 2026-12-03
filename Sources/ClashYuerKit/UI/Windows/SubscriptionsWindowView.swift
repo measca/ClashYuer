@@ -8,19 +8,41 @@ enum SourceCreateMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - Calm Layered Palette & Formatting Helpers
+// MARK: - Airy Minimalist Palette, Metrics & Formatting Helpers
 
 private enum SubscriptionsSurface {
+    static let horizontalInset: CGFloat = 20
+    static let standbyCardHeight: CGFloat = 56
+    static let tagHeight: CGFloat = 18
+    static let tagPadX: CGFloat = 5.5
+    static let tagRadius: CGFloat = 4.5
+    static let tagFont: CGFloat = 10.5
+
     static func canvas(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(nsColor: .textBackgroundColor) : Color(red: 0.965, green: 0.969, blue: 0.976)
+    }
+
+    static func standbyFill(for scheme: ColorScheme, hovered: Bool) -> Color {
         scheme == .dark
-            ? Color(nsColor: .textBackgroundColor)
-            : Color(red: 0.961, green: 0.965, blue: 0.974)
+            ? Color.white.opacity(hovered ? 0.062 : 0.038) : Color.white.opacity(hovered ? 1.0 : 0.94)
+    }
+
+    static func standbyBorder(for scheme: ColorScheme, hovered: Bool) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(hovered ? 0.16 : 0.072) : Color.black.opacity(hovered ? 0.13 : 0.062)
     }
 
     static func emerald(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.22, green: 0.84, blue: 0.58)
-            : Color(red: 0.08, green: 0.62, blue: 0.31)
+            ? Color(red: 0.20, green: 0.83, blue: 0.46) : Color(red: 0.08, green: 0.53, blue: 0.24)
+    }
+
+    static func amberText(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 1.0, green: 0.70, blue: 0.25) : Color(red: 0.76, green: 0.42, blue: 0.02)
+    }
+
+    static func remainingTone(remPct: Int, normal: Color) -> Color {
+        remPct <= 5 ? .red : (remPct <= 20 ? .orange : normal)
     }
 
     static func cleanBytes(_ bytes: Int64) -> String {
@@ -35,6 +57,15 @@ private enum SubscriptionsSurface {
         return num + unit
     }
 
+    static func availableBytesText(for usage: SubscriptionUsage) -> String {
+        cleanBytes(max(0, usage.totalBytes - SubscriptionDisplay.clampedUsedBytes(for: usage)))
+    }
+
+    private static func ymd(_ date: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 2026, c.month ?? 1, c.day ?? 1)
+    }
+
     static func formattedTimestamp(_ date: Date, language: AppLanguage, verb: (zh: String, en: String))
         -> String
     {
@@ -46,34 +77,139 @@ private enum SubscriptionsSurface {
         if cal.isDateInYesterday(date) {
             return L10n.tr(language, "昨天 \(hm) \(verb.zh)", "\(verb.en) yesterday \(hm)")
         }
-        let comps = cal.dateComponents([.year, .month, .day], from: date)
-        let ymd = String(
-            format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
-        return L10n.tr(language, "\(ymd) \(hm) \(verb.zh)", "\(verb.en) \(ymd) \(hm)")
+        return L10n.tr(language, "\(ymd(date)) \(hm) \(verb.zh)", "\(verb.en) \(ymd(date)) \(hm)")
     }
 
     static func formattedExpiry(
         _ expireAt: Date?, language: AppLanguage, now: Date = Date()
     ) -> (text: String, color: Color, emphasized: Bool) {
         guard let expireAt else {
-            return (L10n.tr(language, "长期有效", "No Expiry"), .secondary.opacity(0.75), false)
+            return (L10n.tr(language, "长期有效", "No Expiry"), .secondary.opacity(0.84), false)
         }
-        let seconds = expireAt.timeIntervalSince(now)
-        if seconds <= 0 {
-            return (L10n.tr(language, "已过期", "Expired"), .red, true)
+        let secs = expireAt.timeIntervalSince(now)
+        if secs <= 0 { return (L10n.tr(language, "已过期", "Expired"), .red, true) }
+        let days = Int(ceil(secs / 86_400))
+        if days <= 7 { return (L10n.tr(language, "剩 \(days) 天", "\(days)d left"), .orange, true) }
+        return (
+            L10n.tr(language, "\(ymd(expireAt)) 到期", "Exp \(ymd(expireAt))"), .secondary.opacity(0.84), false
+        )
+    }
+
+    @MainActor
+    static func activeGlobalOverrideCount(in state: AppState) -> Int {
+        let valid = Set(state.overrides.map(\.id))
+        return state.resolvedGlobalOverrideIDs.filter { valid.contains($0) }.count
+    }
+
+    @MainActor
+    static func customOverrideNames(for sub: Subscription, state: AppState) -> [String] {
+        let nameByID = Dictionary(uniqueKeysWithValues: state.overrides.map { ($0.id, $0.name) })
+        var seen = Set(state.resolvedGlobalOverrideIDs)
+        var names = sub.enabledOverrideIDs.compactMap { seen.insert($0).inserted ? nameByID[$0] : nil }
+        if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            names.append(state.tr("行内覆写", "Inline YAML"))
         }
-        let days = Int(ceil(seconds / 86_400))
-        if days <= 7 {
-            return (L10n.tr(language, "剩 \(days) 天", "\(days)d left"), .orange, true)
+        return names
+    }
+
+    static func trimmedError(for sub: Subscription) -> String? {
+        let err = sub.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return err.isEmpty ? nil : err
+    }
+
+    static func validWebsiteURL(for sub: Subscription) -> URL? {
+        guard let w = sub.websiteURL, let s = w.scheme?.lowercased(), s == "http" || s == "https",
+            w.host?.isEmpty == false
+        else { return nil }
+        return w
+    }
+
+    static func metadataTooltip(for sub: Subscription, language: AppLanguage) -> String {
+        if sub.kind == .local {
+            let saved = formattedTimestamp(sub.updatedAt, language: language, verb: (zh: "保存", en: "Saved"))
+            return "\(L10n.tr(language, "本地 YAML 配置", "Local YAML profile")) · \(saved)"
         }
-        let comps = Calendar.current.dateComponents([.year, .month, .day], from: expireAt)
-        let ymd = String(
-            format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
-        return (L10n.tr(language, "\(ymd) 到期", "Exp \(ymd)"), .secondary.opacity(0.82), false)
+        var parts: [String] = []
+        if let host = sub.url?.host, !host.isEmpty { parts.append(host) }
+        if let usage = sub.usage {
+            let used = cleanBytes(SubscriptionDisplay.clampedUsedBytes(for: usage))
+            if usage.totalBytes > 0 {
+                parts.append("\(used) / \(cleanBytes(usage.totalBytes))")
+            } else {
+                parts.append(L10n.tr(language, "已用 \(used)", "Used \(used)"))
+            }
+            parts.append(formattedExpiry(usage.expireAt, language: language).text)
+        }
+        parts.append(formattedTimestamp(sub.updatedAt, language: language, verb: (zh: "更新", en: "Updated")))
+        if sub.proxyRoute == .currentCore {
+            parts.append(L10n.tr(language, "代理优先", "Prefer Proxy"))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
-// MARK: - Standalone Subscriptions Window
+@MainActor
+private struct SubscriptionRowActions {
+    let onActivate: @MainActor () -> Void
+    let onRefresh: @MainActor () -> Void
+    let onPreview: @MainActor () -> Void
+    let onEdit: @MainActor () -> Void
+    let onDelete: @MainActor () -> Void
+
+    func menuEntries(
+        state: AppState, sub: Subscription, selected: Bool, runningOnSub: Bool,
+        includeInlineActions: Bool, refreshing: Bool
+    ) -> [NativeMenuEntry] {
+        var entries: [NativeMenuEntry] = []
+        if !selected {
+            entries.append(
+                .action(
+                    state.tr("设为当前订阅", "Set as Current Subscription"),
+                    symbol: "checkmark.circle", enabled: !state.isCoreLifecycleBusy, action: onActivate))
+            entries.append(.separator)
+        }
+        if includeInlineActions {
+            if sub.kind == .remote {
+                entries.append(
+                    .action(
+                        state.tr("刷新订阅", "Refresh Subscription"), symbol: "arrow.clockwise",
+                        enabled: !(refreshing || state.isCoreLifecycleBusy), action: onRefresh))
+            }
+            entries.append(
+                .action(state.tr("编辑详情…", "Edit Details…"), symbol: "slider.horizontal.3", action: onEdit))
+            entries.append(
+                .action(
+                    state.tr("预览配置…", "Preview Config…"), symbol: "doc.text.magnifyingglass",
+                    action: onPreview))
+        }
+        if let website = SubscriptionsSurface.validWebsiteURL(for: sub) {
+            entries.append(
+                .action(state.tr("打开订阅官网", "Open Website"), symbol: "globe") {
+                    NSWorkspace.shared.open(website)
+                })
+        }
+        if sub.kind == .remote, let remoteURL = sub.url {
+            entries.append(
+                .action(state.tr("复制订阅链接", "Copy Subscription URL"), symbol: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(remoteURL.absoluteString, forType: .string)
+                })
+        }
+        if let last = entries.last {
+            if case .separator = last {} else { entries.append(.separator) }
+        }
+        let deleteTitle =
+            includeInlineActions
+            ? state.tr("删除订阅", "Delete Subscription") : state.tr("删除订阅…", "Delete Subscription…")
+        entries.append(
+            .action(
+                deleteTitle, symbol: "trash",
+                enabled: !(state.isCoreLifecycleBusy && runningOnSub), action: onDelete))
+        return entries
+    }
+}
+
+// MARK: - Standalone Subscriptions Window (496x540 Airy Minimalist Deck)
 
 @MainActor
 struct SubscriptionsWindowView: View {
@@ -94,23 +230,11 @@ struct SubscriptionsWindowView: View {
         let isRefreshingAny = !state.refreshingSubscriptionIDs.isEmpty
         let canvasColor = SubscriptionsSurface.canvas(for: colorScheme)
 
-        ZStack(alignment: .top) {
-            Group {
-                if state.subscriptions.isEmpty {
-                    emptyStateView
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            Color.clear.frame(height: WindowTitleMetrics.height)
-                        }
-                } else {
-                    cardStreamScrollView
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
+        VStack(spacing: 0) {
             FeatureHeader(
                 title: state.t("window.subscriptions", fallback: state.tr("订阅管理", "Subscriptions")),
                 language: state.language,
-                spacing: 8,
+                spacing: 4,
                 showsPinButton: false
             ) {
                 if !state.subscriptions.isEmpty {
@@ -130,25 +254,26 @@ struct SubscriptionsWindowView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 5) {
-                            if isRefreshingAny {
-                                ProgressView().controlSize(.mini).scaleEffect(0.82)
-                            } else {
-                                Image(systemName: refreshedAll ? "checkmark" : "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .contentTransition(.symbolEffect(.replace))
-                            }
-                            Text(
-                                isRefreshingAny
-                                    ? state.tr("刷新中…", "Refreshing…")
-                                    : (refreshedAll
-                                        ? state.tr("已刷新", "Refreshed")
-                                        : state.tr("全部刷新", "Refresh All")))
+                        if isRefreshingAny {
+                            ProgressView().controlSize(.mini).scaleEffect(0.82)
+                        } else {
+                            Image(systemName: refreshedAll ? "checkmark" : "arrow.clockwise")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .contentTransition(.symbolEffect(.replace))
                         }
                     }
-                    .buttonStyle(SubscriptionsToolbarButtonStyle(prominent: false, confirmed: refreshedAll))
+                    .buttonStyle(
+                        WindowActionStyle(
+                            confirmed: refreshedAll && !isRefreshingAny,
+                            minWidth: 28, height: 28, inset: 0, fontSize: 12.5)
+                    )
                     .disabled(isRefreshingAny || !hasRemote)
-                    .help(state.tr("刷新所有远程订阅", "Refresh all remote subscriptions"))
+                    .help(
+                        refreshedAll
+                            ? state.tr("已刷新", "Refreshed")
+                            : state.tr("刷新所有远程订阅", "Refresh all remote subscriptions")
+                    )
+                    .accessibilityLabel(state.tr("全部刷新", "Refresh All"))
                 }
 
                 AnchoredMenu {
@@ -159,28 +284,33 @@ struct SubscriptionsWindowView: View {
                         },
                     ]
                 } label: {
-                    HStack(spacing: 4.5) {
-                        Image(systemName: "plus").font(.system(size: 10.5, weight: .bold))
-                        Text(state.tr("添加", "Add"))
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus").font(.system(size: 12.5, weight: .medium))
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .opacity(0.82)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .opacity(0.75)
                     }
                 }
-                .buttonStyle(SubscriptionsToolbarButtonStyle(prominent: true))
+                .buttonStyle(WindowActionStyle(minWidth: 32, height: 28, inset: 7, fontSize: 12.5))
                 .fixedSize()
                 .help(state.tr("远程导入或创建 YAML", "Remote import or create YAML"))
+                .accessibilityLabel(state.tr("添加订阅", "Add Subscription"))
             }
-            .background(alignment: .top) {
-                SubscriptionsHeaderBackdrop(canvasColor: canvasColor)
-                    .frame(height: WindowTitleMetrics.height + 14)
-                    .allowsHitTesting(false)
+
+            Group {
+                if state.subscriptions.isEmpty {
+                    emptyStateView
+                } else {
+                    minimalistDeckScrollView
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(canvasColor)
         .onDisappear {
             refreshedAllFeedback.cancel()
             refreshedSubs.cancelAll()
+            AuxiliaryPopoverController.shared.close()
         }
         .sheet(item: $createMode) { SourceCreationSheet(state: state, mode: $0) }
         .sheet(item: $editingSub) { SourceEditorSheet(state: state, subscription: $0) }
@@ -204,142 +334,181 @@ struct SubscriptionsWindowView: View {
             Button(state.tr("取消", "Cancel"), role: .cancel) { pendingDeleteSub = nil }
         } message: {
             if let sub = pendingDeleteSub {
-                if state.coreState.runningInfo?.subscriptionID == sub.id {
-                    if let nextSub = state.subscriptions.first(where: { $0.id != sub.id }) {
-                        Text(
-                            state.tr(
-                                "确定要删除当前正在使用的订阅“\(sub.name)”吗？删除后将自动切换至“\(nextSub.name)”。",
-                                "Delete active subscription \"\(sub.name)\"? Core will automatically switch to \"\(nextSub.name)\"."
-                            ))
-                    } else {
-                        Text(
-                            state.tr(
-                                "确定要删除最后一条订阅“\(sub.name)”吗？删除后将自动停止内核。",
-                                "Delete the last subscription \"\(sub.name)\"? Core will stop automatically.")
-                        )
-                    }
-                } else {
-                    Text(
-                        state.tr(
-                            "确定要删除订阅“\(sub.name)”吗？这将移除已保存的配置。",
-                            "Delete \"\(sub.name)\"? This removes the saved configuration."))
-                }
+                Text(deleteDialogMessage(for: sub))
             }
         }
         .localErrorAlert(state: state, presentedError: $presentedError)
     }
 
-    // MARK: - Single-Column Card Stream
+    private func deleteDialogMessage(for sub: Subscription) -> String {
+        guard state.coreState.runningInfo?.subscriptionID == sub.id else {
+            return state.tr(
+                "确定要删除订阅“\(sub.name)”吗？这将移除已保存的配置。",
+                "Delete \"\(sub.name)\"? This removes the saved configuration.")
+        }
+        if let nextSub = state.subscriptions.first(where: { $0.id != sub.id }) {
+            return state.tr(
+                "确定要删除当前正在使用的订阅“\(sub.name)”吗？删除后将自动切换至“\(nextSub.name)”。",
+                "Delete active subscription \"\(sub.name)\"? Core will automatically switch to \"\(nextSub.name)\"."
+            )
+        }
+        return state.tr(
+            "确定要删除最后一条订阅“\(sub.name)”吗？删除后将自动停止内核。",
+            "Delete the last subscription \"\(sub.name)\"? Core will stop automatically.")
+    }
 
-    private var cardStreamScrollView: some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                ForEach(state.subscriptions) { sub in
-                    let isSelected = state.selectedSubscriptionID == sub.id
-                    SubscriptionCardView(
-                        state: state,
-                        sub: sub,
-                        selected: isSelected,
-                        runningOnSub: state.coreState.runningInfo?.subscriptionID == sub.id,
-                        refreshed: refreshedSubs.isActive(sub.id),
-                        onActivate: {
-                            guard !isSelected, !state.isCoreLifecycleBusy else { return }
-                            Task {
-                                if let err = await state.selectSubscription(sub.id, showErrorToast: false),
-                                    !err.isEmpty
-                                {
-                                    presentLocalError(err)
-                                }
+    // MARK: - Airy Minimalist Deck & Quiet Footer
+
+    private var minimalistDeckScrollView: some View {
+        let selectedSub = state.selectedSubscription
+        let standbySubs = state.subscriptions.filter { $0.id != selectedSub?.id }
+        let globalCount = SubscriptionsSurface.activeGlobalOverrideCount(in: state)
+        let canvasColor = SubscriptionsSurface.canvas(for: colorScheme)
+        let showsFooter = globalCount > 0 || !standbySubs.isEmpty
+        let footerHeight: CGFloat = showsFooter ? 32 : 0
+
+        return ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let selectedSub {
+                        ActiveHeroSubscriptionCardView(
+                            state: state,
+                            sub: selectedSub,
+                            runningOnSub: state.coreState.runningInfo?.subscriptionID == selectedSub.id,
+                            refreshed: refreshedSubs.isActive(selectedSub.id),
+                            actions: makeActions(for: selectedSub.id))
+                    }
+
+                    if !standbySubs.isEmpty {
+                        VStack(spacing: 8) {
+                            ForEach(standbySubs) { sub in
+                                StandbyMinimalCardView(
+                                    state: state,
+                                    sub: sub,
+                                    refreshed: refreshedSubs.isActive(sub.id),
+                                    actions: makeActions(for: sub.id))
                             }
-                        },
-                        onEdit: { editingSub = sub },
-                        onRefresh: {
-                            Task {
-                                let beforeStamp = state.subscriptions.first { $0.id == sub.id }?.updatedAt
-                                if let err = await state.refreshSubscription(
-                                    sub.id, notifyError: true, showErrorToast: false, showSuccessToast: false),
-                                    !err.isEmpty
-                                {
-                                    presentLocalError(err)
-                                } else if state.subscriptions.first(where: { $0.id == sub.id })?.updatedAt
-                                    != beforeStamp
-                                {
-                                    refreshedSubs.trigger(sub.id)
-                                }
-                            }
-                        },
-                        onPreview: { previewingSub = sub },
-                        onDelete: { pendingDeleteSub = sub }
-                    )
+                        }
+                    }
                 }
+                .padding(.horizontal, SubscriptionsSurface.horizontalInset)
+                .padding(.top, 14)
+                .padding(.bottom, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, WindowListLayout.edge)
-            .padding(.top, 12)
-            .padding(.bottom, 18)
-            .frame(maxWidth: .infinity)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: footerHeight)
+            }
+            .overlay(alignment: .top) {
+                LinearGradient(
+                    stops: [
+                        .init(color: canvasColor, location: 0),
+                        .init(color: canvasColor.opacity(0.58), location: 0.55),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: 14)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: canvasColor.opacity(0.58), location: showsFooter ? 0.15 : 0.55),
+                        .init(color: canvasColor, location: showsFooter ? 0.30 : 1),
+                        .init(color: canvasColor, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: footerHeight + 14)
+                .allowsHitTesting(false)
+            }
+
+            if showsFooter {
+                HStack(spacing: 8) {
+                    if globalCount > 0 {
+                        Text(
+                            state.tr(
+                                "已应用 \(globalCount) 项全局覆写",
+                                "\(globalCount) global overrides active")
+                        )
+                        .monospacedDigit()
+                    }
+                    Spacer(minLength: 8)
+                    if !standbySubs.isEmpty {
+                        Text(state.tr("单击任意订阅即可切换", "Click any profile to switch"))
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary.opacity(0.72))
+                .padding(.horizontal, SubscriptionsSurface.horizontalInset + 4)
+                .frame(height: footerHeight)
+                .allowsHitTesting(false)
+            }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            Color.clear.frame(height: WindowTitleMetrics.height)
-        }
+    }
+
+    private func makeActions(for id: UUID) -> SubscriptionRowActions {
+        SubscriptionRowActions(
+            onActivate: {
+                guard state.selectedSubscriptionID != id, !state.isCoreLifecycleBusy else { return }
+                Task {
+                    if let err = await state.selectSubscription(id, showErrorToast: false), !err.isEmpty {
+                        presentLocalError(err)
+                    }
+                }
+            },
+            onRefresh: {
+                Task {
+                    let beforeStamp = state.subscriptions.first { $0.id == id }?.updatedAt
+                    if let err = await state.refreshSubscription(
+                        id, notifyError: true, showErrorToast: false, showSuccessToast: false), !err.isEmpty
+                    {
+                        presentLocalError(err)
+                    } else if state.subscriptions.first(where: { $0.id == id })?.updatedAt != beforeStamp {
+                        refreshedSubs.trigger(id)
+                    }
+                }
+            },
+            onPreview: { previewingSub = state.subscriptions.first { $0.id == id } },
+            onEdit: { editingSub = state.subscriptions.first { $0.id == id } },
+            onDelete: { pendingDeleteSub = state.subscriptions.first { $0.id == id } }
+        )
     }
 
     // MARK: - Empty State
 
     private var emptyStateView: some View {
         let dark = colorScheme == .dark
+        let iconBox = RoundedRectangle(cornerRadius: 11, style: .continuous)
         return VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(dark ? Color.white.opacity(0.05) : Color.white)
-                    .frame(width: 44, height: 44)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07), lineWidth: 1)
-                    }
-                    .shadow(color: .black.opacity(dark ? 0.16 : 0.03), radius: 3, y: 1)
-
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
+            Image(systemName: "doc.on.doc")
+                .font(.system(size: 18, weight: .medium)).foregroundStyle(.secondary)
+                .frame(width: 46, height: 46)
+                .background(dark ? Color.white.opacity(0.05) : .white, in: iconBox)
+                .overlay {
+                    iconBox.strokeBorder(dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
+                }
 
             VStack(spacing: 5) {
                 Text(state.tr("尚未添加订阅", "No Subscriptions Yet"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 14.5, weight: .semibold)).foregroundStyle(.primary)
                 Text(
                     state.tr(
                         "从远程订阅链接导入，或直接创建 YAML 配置。",
                         "Import from a remote subscription URL, or write YAML directly.")
                 )
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
 
             HStack(spacing: 8) {
-                Button {
+                emptyActionButton(state.tr("远程导入", "Remote Import"), symbol: "link", prominent: true) {
                     createMode = .remote
-                } label: {
-                    HStack(spacing: 5.5) {
-                        Image(systemName: "link").font(.system(size: 11.5, weight: .semibold))
-                        Text(state.tr("远程导入", "Remote Import"))
-                    }
                 }
-                .buttonStyle(
-                    SubscriptionsToolbarButtonStyle(prominent: true, height: 29, horizontalPadding: 12.5))
-
-                Button {
-                    createMode = .yaml
-                } label: {
-                    HStack(spacing: 5.5) {
-                        Image(systemName: "doc.badge.plus").font(.system(size: 11.5, weight: .medium))
-                        Text(state.tr("创建 YAML", "Create YAML"))
-                    }
-                }
-                .buttonStyle(
-                    SubscriptionsToolbarButtonStyle(prominent: false, height: 29, horizontalPadding: 12.5))
+                emptyActionButton(
+                    state.tr("创建 YAML", "Create YAML"), symbol: "doc.badge.plus", prominent: false
+                ) { createMode = .yaml }
             }
             .padding(.top, 2)
         }
@@ -347,532 +516,473 @@ struct SubscriptionsWindowView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func emptyActionButton(
+        _ title: String, symbol: String, prominent: Bool, action: @escaping () -> Void
+    ) -> some View {
+        let dark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 5.5) {
+                Image(systemName: symbol)
+                Text(title)
+            }
+            .font(.system(size: 12, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(prominent ? Color.white : Color.primary.opacity(0.88))
+            .padding(.horizontal, 13).frame(height: 30)
+            .background(
+                prominent
+                    ? AppTheme.accentFill(for: colorScheme) : (dark ? Color.white.opacity(0.068) : .white),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(
+                    prominent ? Color.white.opacity(0.14) : Color.primary.opacity(0.085),
+                    lineWidth: prominent ? 0.5 : 1)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain).focusEffectDisabled()
+    }
+
     private func presentLocalError(_ message: String) {
         if !message.isEmpty { presentedError = message }
     }
 }
 
-// MARK: - Subscription Card View
+// MARK: - Subtle Aurora Active Hero Card
 
 @MainActor
-private struct SubscriptionCardView: View {
+private struct ActiveHeroSubscriptionCardView: View {
+    let state: AppState
+    let sub: Subscription
+    let runningOnSub: Bool
+    let refreshed: Bool
+    let actions: SubscriptionRowActions
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let refreshing = state.refreshingSubscriptionIDs.contains(sub.id)
+        let emerald = SubscriptionsSurface.emerald(for: colorScheme)
+        let accent = AppTheme.accent(for: colorScheme)
+        let statusColor = runningOnSub ? emerald : accent
+        let secondaryGlow = runningOnSub ? accent : emerald
+        let cardShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let remPct =
+            (sub.kind == .remote) ? sub.usage.flatMap(SubscriptionDisplay.remainingPercent(for:)) : nil
+        let barTone =
+            remPct.map { SubscriptionsSurface.remainingTone(remPct: $0, normal: statusColor) } ?? statusColor
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(statusColor.opacity(dark ? 0.22 : 0.14)).frame(width: 13, height: 13)
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                }
+
+                HStack(spacing: 6) {
+                    Text(sub.name)
+                        .font(.system(size: 15, weight: .semibold)).tracking(-0.15).foregroundStyle(.primary)
+                        .lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                    SubscriptionTagsCluster(state: state, sub: sub)
+                }
+
+                Spacer(minLength: 8)
+
+                SubscriptionInlineActions(
+                    state: state, sub: sub, selected: true, runningOnSub: runningOnSub,
+                    refreshing: refreshing, refreshed: refreshed, buttonSize: 26, actions: actions)
+            }
+            .frame(height: 26)
+
+            heroMetricsBody(statusColor: statusColor, barTone: barTone, remPct: remPct)
+                .padding(.top, 14)
+
+            if let remPct {
+                GeometryReader { geo in
+                    let clamped = min(1.0, max(0.0, Double(remPct) / 100.0))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(dark ? 0.095 : 0.068))
+                        if clamped > 0 {
+                            Capsule().fill(barTone)
+                                .frame(width: min(geo.size.width, max(6, geo.size.width * clamped)))
+                        }
+                    }
+                }
+                .frame(height: 5).padding(.top, 14)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            ZStack {
+                cardShape.fill(dark ? Color(white: 0.145) : Color.white)
+                cardShape.fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: statusColor.opacity(dark ? 0.14 : 0.085), location: 0.0),
+                            .init(color: secondaryGlow.opacity(dark ? 0.05 : 0.03), location: 0.48),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        center: UnitPoint(x: 0.04, y: 0.0),
+                        startRadius: 4,
+                        endRadius: 340))
+            }
+            .shadow(color: statusColor.opacity(dark ? 0 : 0.055), radius: 10, x: 0, y: 3)
+            .shadow(color: .black.opacity(dark ? 0.22 : 0.025), radius: 3, x: 0, y: 1)
+        }
+        .overlay {
+            cardShape.strokeBorder(statusColor.opacity(dark ? 0.38 : 0.28), lineWidth: 1)
+        }
+        .contentShape(cardShape)
+        .help(SubscriptionsSurface.metadataTooltip(for: sub, language: state.language))
+        .nativeContextMenu {
+            actions.menuEntries(
+                state: state, sub: sub, selected: true, runningOnSub: runningOnSub,
+                includeInlineActions: true, refreshing: refreshing)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(state.tr("当前订阅：\(sub.name)", "Current Subscription: \(sub.name)"))
+    }
+
+    private func heroSplitRow(
+        headline: String,
+        headlineSize: CGFloat = 20,
+        headlineColor: Color = .primary,
+        subline: String,
+        trailingTop: String? = nil,
+        trailingTopColor: Color = .secondary,
+        trailingBottom: String? = nil,
+        trailingBottomColor: Color = .secondary,
+        trailingBottomBold: Bool = false
+    ) -> some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(headline)
+                    .font(.system(size: headlineSize, weight: .semibold))
+                    .monospacedDigit()
+                    .tracking(headlineSize >= 24 ? -0.5 : -0.2)
+                    .foregroundStyle(headlineColor)
+                    .lineLimit(1)
+                Text(subline)
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 5) {
+                if let trailingTop {
+                    Text(trailingTop)
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(trailingTopColor)
+                        .lineLimit(1)
+                }
+                if let trailingBottom {
+                    Text(trailingBottom)
+                        .font(.system(size: 11.5, weight: trailingBottomBold ? .medium : .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(trailingBottomColor)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func heroMetricsBody(statusColor: Color, barTone: Color, remPct: Int?) -> some View {
+        if sub.kind == .local {
+            let saved = SubscriptionsSurface.formattedTimestamp(
+                sub.updatedAt, language: state.language, verb: (zh: "保存", en: "Saved"))
+            heroSplitRow(
+                headline: state.tr("本地配置", "Local Profile"),
+                subline: state.tr("直接加载本地 YAML 规则与节点", "Loaded directly from local YAML"),
+                trailingBottom: saved)
+        } else if let usage = sub.usage {
+            let expiry = SubscriptionsSurface.formattedExpiry(usage.expireAt, language: state.language)
+            if usage.totalBytes > 0, let remPct {
+                let availText = SubscriptionsSurface.availableBytesText(for: usage)
+                let totalText = SubscriptionsSurface.cleanBytes(usage.totalBytes)
+                let headlineColor: Color = remPct <= 5 ? .red : (remPct <= 20 ? .orange : .primary)
+                let statusWord =
+                    remPct <= 5
+                    ? state.tr("\(remPct)% 告急", "\(remPct)% critical")
+                    : (remPct <= 20
+                        ? state.tr("\(remPct)% 偏低", "\(remPct)% low")
+                        : state.tr("\(remPct)% 充裕", "\(remPct)% left"))
+                heroSplitRow(
+                    headline: availText, headlineSize: 26, headlineColor: headlineColor,
+                    subline: state.tr("剩余可用 · 共 \(totalText)", "Available · \(totalText) total"),
+                    trailingTop: statusWord, trailingTopColor: barTone,
+                    trailingBottom: expiry.text, trailingBottomColor: expiry.color,
+                    trailingBottomBold: expiry.emphasized)
+            } else {
+                let usedText = SubscriptionsSurface.cleanBytes(
+                    SubscriptionDisplay.clampedUsedBytes(for: usage))
+                heroSplitRow(
+                    headline: usedText, headlineSize: 24,
+                    subline: state.tr("累计已用 · 未限制总额", "Total used · Unlimited"),
+                    trailingBottom: expiry.text, trailingBottomColor: expiry.color,
+                    trailingBottomBold: expiry.emphasized)
+            }
+        } else {
+            let updated = SubscriptionsSurface.formattedTimestamp(
+                sub.updatedAt, language: state.language, verb: (zh: "更新", en: "Updated"))
+            heroSplitRow(
+                headline: sub.url?.host ?? state.tr("远程订阅", "Remote Subscription"),
+                headlineSize: 18, subline: updated,
+                trailingBottom: sub.proxyRoute == .currentCore ? state.tr("代理优先", "Prefer Proxy") : nil)
+        }
+    }
+}
+
+// MARK: - Fixed-Height Minimalist Standby Card (56pt, Two-Element Clean Layout)
+
+@MainActor
+private struct StandbyMinimalCardView: View {
+    let state: AppState
+    let sub: Subscription
+    let refreshed: Bool
+    let actions: SubscriptionRowActions
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered = false
+
+    var body: some View {
+        let refreshing = state.refreshingSubscriptionIDs.contains(sub.id)
+        let showActions = hovered || refreshing || refreshed
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text(sub.name)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(hovered ? 1.0 : 0.90))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+
+                SubscriptionTagsCluster(state: state, sub: sub)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ZStack(alignment: .trailing) {
+                standbyTrailingQuota
+                    .opacity(showActions ? 0 : 1)
+                    .allowsHitTesting(false)
+
+                SubscriptionInlineActions(
+                    state: state, sub: sub, selected: false, runningOnSub: false,
+                    refreshing: refreshing, refreshed: refreshed, buttonSize: 26, actions: actions
+                )
+                .opacity(showActions ? 1 : 0)
+                .allowsHitTesting(showActions)
+            }
+            .frame(width: 132, height: 26, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
+        .frame(height: SubscriptionsSurface.standbyCardHeight)
+        .background(SubscriptionsSurface.standbyFill(for: colorScheme, hovered: hovered), in: shape)
+        .overlay {
+            shape.strokeBorder(
+                SubscriptionsSurface.standbyBorder(for: colorScheme, hovered: hovered), lineWidth: 1)
+        }
+        .shadow(
+            color: .black.opacity(colorScheme == .dark ? 0 : (hovered ? 0.032 : 0.015)),
+            radius: hovered ? 4 : 2, x: 0, y: 1
+        )
+        .contentShape(shape)
+        .help(SubscriptionsSurface.metadataTooltip(for: sub, language: state.language))
+        .onTapGesture {
+            if !state.isCoreLifecycleBusy { actions.onActivate() }
+        }
+        .nativeContextMenu {
+            actions.menuEntries(
+                state: state, sub: sub, selected: false, runningOnSub: false,
+                includeInlineActions: true, refreshing: refreshing)
+        }
+        .onHover { isHovering in
+            withAnimation(.easeOut(duration: 0.13)) { hovered = isHovering }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(sub.name)
+    }
+
+    @ViewBuilder
+    private var standbyTrailingQuota: some View {
+        if sub.kind == .local {
+            Text(state.tr("本地配置", "Local"))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        } else if let usage = sub.usage {
+            if usage.totalBytes > 0, let remPct = SubscriptionDisplay.remainingPercent(for: usage) {
+                let availText = SubscriptionsSurface.availableBytesText(for: usage)
+                let ringTint = SubscriptionsSurface.remainingTone(
+                    remPct: remPct, normal: AppTheme.accent(for: colorScheme))
+                let textTint = SubscriptionsSurface.remainingTone(remPct: remPct, normal: .secondary)
+
+                let fraction = min(1.0, max(0.0, Double(remPct) / 100.0))
+                HStack(spacing: 9) {
+                    Text(availText)
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit().foregroundStyle(textTint).lineLimit(1).fixedSize()
+                    ZStack {
+                        Circle()
+                            .stroke(
+                                Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.075), lineWidth: 2.4)
+                        if fraction > 0 {
+                            Circle()
+                                .trim(from: 0, to: fraction)
+                                .stroke(ringTint, style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                    }
+                    .frame(width: 18, height: 18)
+                }
+            } else {
+                let usedText = SubscriptionsSurface.cleanBytes(
+                    SubscriptionDisplay.clampedUsedBytes(for: usage))
+                Text(state.tr("已用 \(usedText)", "Used \(usedText)"))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+        } else {
+            Text(sub.url?.host ?? state.tr("远程订阅", "Remote"))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+// MARK: - Unified 18pt Custom/Issue Tags & Inline Actions
+
+@MainActor
+private struct SubscriptionTagsCluster: View {
+    let state: AppState
+    let sub: Subscription
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var errorHovered = false
+
+    var body: some View {
+        let customNames = SubscriptionsSurface.customOverrideNames(for: sub, state: state)
+        let errorText = SubscriptionsSurface.trimmedError(for: sub)
+
+        HStack(spacing: 5) {
+            if !customNames.isEmpty {
+                neutralTag(state.tr("+\(customNames.count) 覆写", "+\(customNames.count) Custom"))
+                    .help(state.tr("专属覆写：", "Custom overrides: ") + customNames.joined(separator: " → "))
+            }
+            if let errorText { errorTag(errorText) }
+        }
+    }
+
+    private func neutralTag(_ title: String) -> some View {
+        let dark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: SubscriptionsSurface.tagRadius, style: .continuous)
+        return Text(title)
+            .font(.system(size: SubscriptionsSurface.tagFont, weight: .medium))
+            .monospacedDigit().foregroundStyle(.secondary)
+            .padding(.horizontal, SubscriptionsSurface.tagPadX)
+            .frame(height: SubscriptionsSurface.tagHeight)
+            .background(Color.primary.opacity(dark ? 0.068 : 0.042), in: shape)
+            .overlay { shape.strokeBorder(Color.primary.opacity(dark ? 0.088 : 0.068), lineWidth: 0.5) }
+            .fixedSize()
+    }
+
+    private func errorTag(_ errorMessage: String) -> some View {
+        let dark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: SubscriptionsSurface.tagRadius, style: .continuous)
+        return AnchoredPopoverButton(
+            width: 268, preferredEdge: .bottom, helpText: errorMessage,
+            accessibilityLabelText: state.tr("查看订阅异常详情", "View subscription issue details")
+        ) { isShown in
+            let active = isShown || errorHovered
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 8.5, weight: .semibold))
+                Text(state.tr("异常", "Issue")).font(
+                    .system(size: SubscriptionsSurface.tagFont, weight: .medium))
+            }
+            .foregroundStyle(SubscriptionsSurface.amberText(for: colorScheme))
+            .padding(.horizontal, SubscriptionsSurface.tagPadX)
+            .frame(height: SubscriptionsSurface.tagHeight)
+            .background(Color.orange.opacity(active ? (dark ? 0.21 : 0.15) : (dark ? 0.13 : 0.09)), in: shape)
+            .overlay { shape.strokeBorder(Color.orange.opacity(dark ? 0.28 : 0.24), lineWidth: 0.5) }
+            .fixedSize()
+            .onHover { errorHovered = $0 }
+        } content: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(state.tr("上次拉取异常", "Last Refresh Failed"))
+                        .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.primary)
+                    Text(errorMessage)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+        }
+    }
+}
+
+@MainActor
+private struct SubscriptionInlineActions: View {
     let state: AppState
     let sub: Subscription
     let selected: Bool
     let runningOnSub: Bool
+    let refreshing: Bool
     let refreshed: Bool
-    let onActivate: () -> Void
-    let onEdit: () -> Void
-    let onRefresh: () -> Void
-    let onPreview: () -> Void
-    let onDelete: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var cardHovered = false
-
-    private var validWebsiteURL: URL? {
-        guard let website = sub.websiteURL,
-            let scheme = website.scheme?.lowercased(), scheme == "http" || scheme == "https",
-            website.host?.isEmpty == false
-        else { return nil }
-        return website
-    }
-
-    private var trimmedError: String? {
-        let err = sub.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return err.isEmpty ? nil : err
-    }
-
-    private var effectiveOverrideNames: [String] {
-        let nameByID = Dictionary(uniqueKeysWithValues: state.overrides.map { ($0.id, $0.name) })
-        var names = state.orderedEnabledOverrideIDs(for: sub).compactMap { nameByID[$0] }
-        if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            names.append(state.tr("行内覆写", "Inline YAML"))
-        }
-        return names
-    }
-
-    private var cardSurfaceFill: Color {
-        if colorScheme == .dark {
-            return Color.white.opacity(
-                selected ? (cardHovered ? 0.088 : 0.076) : (cardHovered ? 0.062 : 0.038))
-        }
-        return selected ? Color.white : Color.white.opacity(cardHovered ? 1.0 : 0.78)
-    }
-
-    private var cardBorderColor: Color {
-        let dark = colorScheme == .dark
-        if selected {
-            return AppTheme.accent(for: colorScheme).opacity(dark ? 0.52 : 0.45)
-        }
-        if cardHovered {
-            return dark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)
-        }
-        return dark ? Color.white.opacity(0.075) : Color.black.opacity(0.058)
-    }
-
-    private var cardShadowColor: Color {
-        let dark = colorScheme == .dark
-        if selected { return Color.black.opacity(dark ? 0.24 : 0.055) }
-        return Color.black.opacity(dark ? (cardHovered ? 0.18 : 0.10) : (cardHovered ? 0.042 : 0.014))
-    }
+    var buttonSize: CGFloat = 26
+    let actions: SubscriptionRowActions
 
     var body: some View {
-        let refreshing = state.refreshingSubscriptionIDs.contains(sub.id)
-        let showActions = cardHovered || refreshing || refreshed
-        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-
-        VStack(alignment: .leading, spacing: 10) {
-            headerRow(refreshing: refreshing, showActions: showActions)
-            if sub.kind == .remote, let usage = sub.usage {
-                quotaSection(usage: usage)
-            }
-            if let error = trimmedError {
-                errorStrip(error)
-            }
-            footerMetadataRow
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            ZStack {
-                cardShape.fill(cardSurfaceFill)
-                if selected {
-                    cardShape.fill(
-                        AppTheme.accent(for: colorScheme).opacity(colorScheme == .dark ? 0.036 : 0.018))
-                }
-            }
-            .shadow(color: cardShadowColor, radius: selected ? 7 : 2.5, x: 0, y: selected ? 2.5 : 1)
-        }
-        .overlay {
-            cardShape.strokeBorder(cardBorderColor, lineWidth: selected ? 1.2 : 1)
-        }
-        .contentShape(cardShape)
-        .onTapGesture {
-            if !selected && !state.isCoreLifecycleBusy { onActivate() }
-        }
-        .nativeContextMenu { menuEntries(includeInlineActions: true, refreshing: refreshing) }
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) { cardHovered = hovering }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(
-            selected ? state.tr("当前订阅：\(sub.name)", "Current Subscription: \(sub.name)") : sub.name)
-    }
-
-    private func headerRow(refreshing: Bool, showActions: Bool) -> some View {
-        let overrideNames = effectiveOverrideNames
-        return HStack(spacing: 7) {
-            Text(sub.name)
-                .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                .foregroundStyle(Color.primary.opacity(selected ? 1.0 : 0.92))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(1)
-
-            if sub.kind == .local { microBadge("YAML") }
-            if !overrideNames.isEmpty {
-                microBadge(state.tr("覆写 · \(overrideNames.count)", "\(overrideNames.count) Overrides"))
-                    .help(
-                        state.tr("生效覆写：", "Active overrides: ") + overrideNames.joined(separator: " → "))
-            }
-
-            Spacer(minLength: 8)
-
-            ZStack(alignment: .trailing) {
-                if selected {
-                    activeStatusPill
-                        .opacity(showActions ? 0 : 1)
-                        .allowsHitTesting(false)
-                }
-                hoverActionCluster(refreshing: refreshing)
-                    .opacity(showActions ? 1 : 0)
-                    .allowsHitTesting(showActions)
-            }
-            .frame(height: 24)
-        }
-        .frame(height: 24)
-    }
-
-    private var activeStatusPill: some View {
-        let dotColor =
-            runningOnSub
-            ? SubscriptionsSurface.emerald(for: colorScheme) : AppTheme.accent(for: colorScheme)
-        let label = runningOnSub ? state.tr("运行中", "Active") : state.tr("当前选用", "Selected")
-        let dark = colorScheme == .dark
-
-        return HStack(spacing: 5.5) {
-            Circle().fill(dotColor).frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.primary.opacity(0.84))
-        }
-        .padding(.horizontal, 8.5)
-        .padding(.vertical, 3)
-        .background(Color.primary.opacity(dark ? 0.075 : 0.042), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(Color.primary.opacity(dark ? 0.09 : 0.065), lineWidth: 0.5)
-        }
-        .fixedSize()
-    }
-
-    private func microBadge(_ title: String) -> some View {
-        let dark = colorScheme == .dark
-        return Text(title)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(
-                Color.primary.opacity(dark ? 0.075 : 0.045),
-                in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(dark ? 0.08 : 0.06), lineWidth: 0.5)
-            }
-            .fixedSize()
-    }
-
-    private func hoverActionCluster(refreshing: Bool) -> some View {
         HStack(spacing: 2) {
-            Button(action: onRefresh) {
-                if refreshing {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: refreshed ? "checkmark" : "arrow.clockwise")
-                        .contentTransition(.symbolEffect(.replace))
-                }
-            }
-            .buttonStyle(
-                WindowActionStyle(
-                    confirmed: refreshed && !refreshing, minWidth: 24, height: 24, inset: 0, fontSize: 11.5)
-            )
-            .disabled(refreshing || state.isCoreLifecycleBusy)
-            .help(
-                refreshed
-                    ? (sub.kind == .remote ? state.tr("已刷新", "Refreshed") : state.tr("已重新加载", "Reloaded"))
-                    : (sub.kind == .remote
-                        ? state.tr("刷新 \(sub.name)", "Refresh \(sub.name)")
-                        : state.tr("重新加载 \(sub.name)", "Reload \(sub.name)")))
-
-            WindowIconButton(
-                symbol: "doc.text.magnifyingglass",
-                title: state.tr("预览配置", "Preview Config"),
-                size: 24,
-                action: onPreview)
-
-            WindowIconButton(
-                symbol: "slider.horizontal.3",
-                title: state.tr("编辑详情", "Edit Details"),
-                size: 24,
-                action: onEdit)
-
-            AnchoredMenu {
-                menuEntries(includeInlineActions: false, refreshing: refreshing)
-            } label: {
-                Image(systemName: "ellipsis").font(.system(size: 11.5, weight: .semibold))
-            }
-            .buttonStyle(WindowActionStyle(minWidth: 24, height: 24, inset: 0, fontSize: 11.5))
-            .help(state.tr("更多操作", "More Actions"))
-        }
-    }
-
-    private func menuEntries(includeInlineActions: Bool, refreshing: Bool) -> [NativeMenuEntry] {
-        var entries: [NativeMenuEntry] = []
-        if !selected {
-            entries.append(
-                .action(
-                    state.tr("设为当前订阅", "Set as Current Subscription"),
-                    symbol: "checkmark.circle",
-                    enabled: !state.isCoreLifecycleBusy
-                ) { onActivate() })
-            entries.append(.separator)
-        }
-
-        if includeInlineActions {
-            entries.append(
-                .action(
-                    sub.kind == .remote
-                        ? state.tr("刷新订阅", "Refresh Subscription")
-                        : state.tr("重新加载配置", "Reload Profile"),
-                    symbol: "arrow.clockwise",
-                    enabled: !(refreshing || state.isCoreLifecycleBusy)
-                ) { onRefresh() })
-            entries.append(
-                .action(state.tr("编辑详情…", "Edit Details…"), symbol: "slider.horizontal.3") { onEdit() })
-            entries.append(
-                .action(
-                    state.tr("预览配置…", "Preview Config…"),
-                    symbol: "doc.text.magnifyingglass"
-                ) { onPreview() })
-        }
-
-        if let website = validWebsiteURL {
-            entries.append(
-                .action(state.tr("打开订阅官网", "Open Website"), symbol: "globe") {
-                    NSWorkspace.shared.open(website)
-                })
-        }
-        if sub.kind == .remote, let remoteURL = sub.url {
-            entries.append(
-                .action(state.tr("复制订阅链接", "Copy Subscription URL"), symbol: "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(remoteURL.absoluteString, forType: .string)
-                })
-        }
-
-        if let last = entries.last {
-            if case .separator = last {} else { entries.append(.separator) }
-        }
-        entries.append(
-            .action(
-                includeInlineActions
-                    ? state.tr("删除订阅", "Delete Subscription")
-                    : state.tr("删除订阅…", "Delete Subscription…"),
-                symbol: "trash",
-                enabled: !(state.isCoreLifecycleBusy && runningOnSub)
-            ) { onDelete() })
-        return entries
-    }
-
-    private func quotaSection(usage: SubscriptionUsage) -> some View {
-        let remPct = SubscriptionDisplay.remainingPercent(for: usage)
-        let fraction = SubscriptionDisplay.usageFraction(for: usage)
-        let usedText = SubscriptionsSurface.cleanBytes(SubscriptionDisplay.clampedUsedBytes(for: usage))
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                if usage.totalBytes > 0 {
-                    Text(usedText)
-                        .font(.system(size: 13, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.primary.opacity(selected ? 1.0 : 0.88))
-                    Text("/ \(SubscriptionsSurface.cleanBytes(usage.totalBytes))")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(state.tr("已用 \(usedText)", "Used \(usedText)"))
-                        .font(.system(size: 12.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary.opacity(0.85))
-                }
-
-                Spacer(minLength: 8)
-
-                if let remPct {
-                    Text(state.tr("剩余 \(remPct)%", "\(remPct)% left"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            remPct <= 5
-                                ? Color.red
-                                : (remPct <= 20 ? Color.orange : Color.secondary.opacity(0.85)))
-                } else if usage.totalBytes <= 0 {
-                    Text(state.tr("未提供总额", "Unlimited / Unknown"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .lineLimit(1)
-
-            if let fraction {
-                let barColor = progressFillColor(for: fraction)
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.095 : 0.06))
-                        if fraction > 0 {
-                            Capsule()
-                                .fill(barColor)
-                                .frame(width: min(geo.size.width, max(6, geo.size.width * fraction)))
-                        }
+            if sub.kind == .remote {
+                Button(action: actions.onRefresh) {
+                    if refreshing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: refreshed ? "checkmark" : "arrow.clockwise")
+                            .contentTransition(.symbolEffect(.replace))
                     }
                 }
-                .frame(height: 5)
+                .buttonStyle(
+                    WindowActionStyle(
+                        confirmed: refreshed && !refreshing, minWidth: buttonSize, height: buttonSize,
+                        inset: 0, fontSize: 12)
+                )
+                .disabled(refreshing || state.isCoreLifecycleBusy)
+                .help(
+                    refreshed
+                        ? state.tr("已刷新", "Refreshed") : state.tr("刷新 \(sub.name)", "Refresh \(sub.name)"))
             }
-        }
-    }
 
-    private func progressFillColor(for fraction: Double) -> Color {
-        if fraction >= 0.95 { return .red }
-        if fraction >= 0.80 { return .orange }
-        let accent = AppTheme.accent(for: colorScheme)
-        if selected { return accent }
-        if cardHovered { return accent.opacity(0.68) }
-        return Color.primary.opacity(colorScheme == .dark ? 0.28 : 0.22)
-    }
+            WindowIconButton(
+                symbol: "doc.text.magnifyingglass", title: state.tr("预览配置", "Preview Config"),
+                size: buttonSize, action: actions.onPreview)
+            WindowIconButton(
+                symbol: "slider.horizontal.3", title: state.tr("编辑详情", "Edit Details"),
+                size: buttonSize, action: actions.onEdit)
 
-    private func errorStrip(_ message: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.orange)
-            Text(message)
-                .font(.system(size: 11))
-                .foregroundStyle(.orange)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
-        .background(
-            Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-        .help(message)
-    }
-
-    private var footerMetadataRow: some View {
-        HStack(spacing: 5) {
-            if sub.kind == .remote {
-                if let host = sub.url?.host, !host.isEmpty {
-                    Text(host).lineLimit(1).truncationMode(.middle)
-                    Text("·").foregroundStyle(Color.secondary.opacity(0.55))
-                }
-                Text(
-                    SubscriptionsSurface.formattedTimestamp(
-                        sub.updatedAt, language: state.language, verb: (zh: "更新", en: "Updated"))
-                )
-                .monospacedDigit()
-                .lineLimit(1)
-
-                if let schedule = autoUpdateBadgeText {
-                    Text("·").foregroundStyle(Color.secondary.opacity(0.55))
-                    Text(schedule).lineLimit(1)
-                }
-                if sub.proxyRoute == .currentCore {
-                    Text("·").foregroundStyle(Color.secondary.opacity(0.55))
-                    Text(state.tr("代理优先", "Prefer Proxy")).lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                if let usage = sub.usage {
-                    let expiry = SubscriptionsSurface.formattedExpiry(
-                        usage.expireAt, language: state.language)
-                    Text(expiry.text)
-                        .font(.system(size: 11, weight: expiry.emphasized ? .medium : .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(expiry.color)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            } else {
-                Text(state.tr("本地 YAML 配置", "Local YAML profile")).lineLimit(1)
-                Text("·").foregroundStyle(Color.secondary.opacity(0.55))
-                Text(
-                    SubscriptionsSurface.formattedTimestamp(
-                        sub.updatedAt, language: state.language, verb: (zh: "保存", en: "Saved"))
-                )
-                .monospacedDigit()
-                .lineLimit(1)
-                Spacer(minLength: 8)
+            AnchoredMenu {
+                actions.menuEntries(
+                    state: state, sub: sub, selected: selected, runningOnSub: runningOnSub,
+                    includeInlineActions: false, refreshing: refreshing)
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold))
             }
-        }
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary.opacity(0.82))
-    }
-
-    private var autoUpdateBadgeText: String? {
-        guard let mins = sub.effectiveAutoUpdateIntervalMinutes else { return nil }
-        if mins >= 60 && mins.isMultiple(of: 60) {
-            return state.tr("每 \(mins / 60) 小时自动", "Every \(mins / 60)h")
-        }
-        return state.tr("每 \(mins) 分钟自动", "Every \(mins)m")
-    }
-}
-
-// MARK: - Seamless Canvas Header Backdrop & Crisp Toolbar Button Style
-
-@MainActor
-private struct SubscriptionsHeaderBackdrop: View {
-    let canvasColor: Color
-
-    var body: some View {
-        canvasColor
-            .mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.78),
-                        .init(color: .black.opacity(0.60), location: 0.90),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom)
-            )
-            .allowsHitTesting(false)
-    }
-}
-
-@MainActor
-private struct SubscriptionsToolbarButtonStyle: ButtonStyle {
-    var prominent: Bool
-    var confirmed: Bool = false
-    var height: CGFloat = 27
-    var horizontalPadding: CGFloat = 10.5
-
-    func makeBody(configuration: Configuration) -> some View {
-        Face(configuration: configuration, style: self)
-    }
-
-    private struct Face: View {
-        let configuration: Configuration
-        let style: SubscriptionsToolbarButtonStyle
-        @Environment(\.colorScheme) private var colorScheme
-        @Environment(\.isEnabled) private var enabled
-        @State private var hovered = false
-
-        var body: some View {
-            let dark = colorScheme == .dark
-            let pressed = enabled && configuration.isPressed
-            let hot = enabled && hovered
-            let emerald = SubscriptionsSurface.emerald(for: colorScheme)
-            let isConfirmed = enabled && style.confirmed
-
-            let fgColor: Color =
-                !enabled
-                ? .secondary
-                : (style.prominent
-                    ? .white : (isConfirmed ? emerald : Color.primary.opacity(hot ? 1.0 : 0.85)))
-
-            let bgFill: Color =
-                style.prominent
-                ? AppTheme.accentFill(for: colorScheme).opacity(pressed ? 0.84 : hot ? 0.93 : 1.0)
-                : (isConfirmed
-                    ? emerald.opacity(dark ? (pressed ? 0.22 : 0.15) : (pressed ? 0.15 : 0.10))
-                    : (dark
-                        ? Color.white.opacity(pressed ? 0.13 : hot ? 0.095 : 0.068)
-                        : Color.white.opacity(pressed ? 0.86 : 1.0)))
-
-            let borderColor: Color =
-                style.prominent
-                ? Color.white.opacity(dark ? 0.14 : 0.12)
-                : (isConfirmed
-                    ? emerald.opacity(0.28)
-                    : (dark
-                        ? Color.white.opacity(hot ? 0.14 : 0.085)
-                        : Color.black.opacity(hot ? 0.13 : 0.08)))
-
-            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-
-            configuration.label
-                .font(.system(size: 12, weight: style.prominent ? .semibold : .medium))
-                .foregroundStyle(fgColor)
-                .padding(.horizontal, style.horizontalPadding)
-                .frame(height: style.height)
-                .background(bgFill, in: shape)
-                .overlay { shape.strokeBorder(borderColor, lineWidth: style.prominent ? 0.5 : 1) }
-                .shadow(
-                    color: .black.opacity(!dark && !style.prominent ? 0.025 : 0),
-                    radius: 1.5, x: 0, y: 0.5
-                )
-                .contentShape(shape)
-                .focusEffectDisabled()
-                .opacity(enabled ? 1 : 0.45)
-                .onHover { hovered = $0 }
+            .buttonStyle(WindowActionStyle(minWidth: buttonSize, height: buttonSize, inset: 0, fontSize: 12))
+            .help(state.tr("更多操作", "More Actions"))
         }
     }
 }
