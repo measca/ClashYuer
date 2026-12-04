@@ -567,7 +567,7 @@ private struct AuroraSpectrumCanvas: View {
 
             func drawSeries(
                 extract: (TrafficSample) -> Int64, color: Color, lineWidth: CGFloat,
-                fillTopOpacity: Double, drawTip: Bool
+                fillTopOpacity: Double
             ) {
                 let first = samplePoint(slot: 0, extract: extract)
                 var prev = first
@@ -602,24 +602,14 @@ private struct AuroraSpectrumCanvas: View {
                         ]),
                         startPoint: .zero, endPoint: CGPoint(x: w, y: 0)),
                     style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
-
-                if drawTip {
-                    let tipX = max(4, last.x - 4)
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: tipX - 4.5, y: last.y - 4.5, width: 9, height: 9)),
-                        with: .color(color.opacity(0.20)))
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: tipX - 2.0, y: last.y - 2.0, width: 4.0, height: 4.0)),
-                        with: .color(color.opacity(0.90)))
-                }
             }
 
             drawSeries(
                 extract: { $0.uploadBytesPerSec }, color: accent, lineWidth: 1.15,
-                fillTopOpacity: colorScheme == .dark ? 0.11 : 0.08, drawTip: false)
+                fillTopOpacity: colorScheme == .dark ? 0.11 : 0.08)
             drawSeries(
                 extract: { $0.downloadBytesPerSec }, color: emerald, lineWidth: 1.5,
-                fillTopOpacity: colorScheme == .dark ? 0.18 : 0.14, drawTip: true)
+                fillTopOpacity: colorScheme == .dark ? 0.18 : 0.14)
         }
     }
 }
