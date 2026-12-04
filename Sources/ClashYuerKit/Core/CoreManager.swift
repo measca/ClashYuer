@@ -23,6 +23,18 @@ enum CoreRunState: Equatable, Sendable {
     case running(RunningCoreInfo)
     case stopping
     case failed(String)
+    case stopUnconfirmed(String)
+
+    var failureMessage: String? {
+        switch self {
+        case .failed(let message), .stopUnconfirmed(let message): message
+        default: nil
+        }
+    }
+
+    var isStopUnconfirmed: Bool {
+        if case .stopUnconfirmed = self { true } else { false }
+    }
 
     var isRunning: Bool {
         if case .running = self { true } else { false }
@@ -98,6 +110,8 @@ actor CoreManager {
     private let onStateChangeSequenced: (@Sendable (UInt64, CoreRunState) -> Void)?
 
     private var currentProcess: pid_t?
+    private var currentProcessIsOrphan = false
+    private var terminationUnconfirmed = false
     private var outputCapture: CoreOutputRingCapture?
     private var exitSource: DispatchSourceProcess?
     private var startupSession: MihomoSession?
@@ -110,6 +124,7 @@ actor CoreManager {
     private var lifecycleGeneration: UInt64 = 0
     private var isShuttingDown = false
     private var stateSequence: UInt64 = 0
+    private var unexpectedExitSequence: UInt64?
     private var stateStorage: CoreRunState = .stopped
     private var state: CoreRunState {
         get { stateStorage }
@@ -134,6 +149,13 @@ actor CoreManager {
 
     func currentState() -> CoreRunState { stateStorage }
     func currentStateSequence() -> UInt64 { stateSequence }
+
+    func currentUnexpectedExit() -> (sequence: UInt64, message: String)? {
+        guard unexpectedExitSequence == stateSequence, case .failed(let message) = stateStorage else {
+            return nil
+        }
+        return (stateSequence, message)
+    }
     func session() -> MihomoSession? { activeSession }
 
     private static func isProcessAlive(_ pid: pid_t) -> Bool {
@@ -199,24 +221,22 @@ actor CoreManager {
     }
 
     func cleanupOrphanCoreProcess() async {
-        guard
-            let raw = try? String(contentsOf: storage.corePIDURL, encoding: .utf8).trimmingCharacters(
-                in: .whitespacesAndNewlines),
-            let pid = pid_t(raw), pid > 1
-        else {
-            try? FileManager.default.removeItem(at: storage.corePIDURL)
-            return
+        await lifecycleGate.withLockUncancellable {
+            guard self.currentProcess == nil else { return }
+            guard
+                let raw = try? String(contentsOf: self.storage.corePIDURL, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                let pid = pid_t(raw), Self.isProcessInsidePrefix(pid, prefix: self.resolvedCoresPrefix)
+            else {
+                try? FileManager.default.removeItem(at: self.storage.corePIDURL)
+                return
+            }
+            self.currentProcess = pid
+            self.currentProcessIsOrphan = true
+            if !(await self.terminateCurrentProcess()), let reason = self.unconfirmedTerminationDetail {
+                self.state = .stopUnconfirmed(reason)
+            }
         }
-        defer { try? FileManager.default.removeItem(at: storage.corePIDURL) }
-
-        let coresPrefix = resolvedCoresPrefix
-        guard Self.isProcessInsidePrefix(pid, prefix: coresPrefix) else { return }
-
-        await POSIXSpawn.terminateEventDriven(
-            pid: pid,
-            termTimeoutSeconds: 1.5,
-            killTimeoutSeconds: 0.8,
-            reverifyBeforeKill: { Self.isProcessInsidePrefix(pid, prefix: coresPrefix) })
     }
 
     nonisolated func validateCandidate(
@@ -316,7 +336,7 @@ actor CoreManager {
         preferHotReload: Bool = false,
         releaseOldTun: @Sendable () async -> Void = {},
         prepareNewTun: @Sendable (HelperTunNetworkPlan) async throws -> PreparedTunHandoff? = { _ in nil },
-        onProcessSpawned: (@Sendable (pid_t) async -> Void)? = nil,
+        onProcessSpawned: (@Sendable (pid_t) async throws -> Void)? = nil,
         activateNewTun: @Sendable (UUID) async throws -> Void = { _ in },
         cleanupFailedTunSession: (@Sendable (UUID) async -> Void)? = nil
     ) async throws -> CoreStartOutcome {
@@ -414,7 +434,6 @@ actor CoreManager {
                         && self.activeTunSection == compiled.tunSection)
             {
                 let configURL = self.storage.runtimeConfigURL
-                let previousYAML = try String(contentsOf: configURL, encoding: .utf8)
                 let launchSpec = try engineDriver.launchSpec(
                     binaryURL: binaryURL, configURL: configURL, workDir: self.storage.runtimeDir,
                     compiled: compiled, inheritedTunFD: compiled.tunEnabled ? Self.inheritedTunFD : nil,
@@ -422,10 +441,8 @@ actor CoreManager {
                 try AppStorage.writePrivateStringAtomically(
                     launchSpec.configOverrideYAML ?? compiled.yaml, to: configURL, durable: false)
                 let reloadGeneration = self.lifecycleGeneration
-                var accepted = false
                 do {
                     try await session.reloadConfig(path: configURL.path)
-                    accepted = true
                     let observed = try await self.waitForReady(
                         session, listeners: compiled.listeners, pid: pid, generation: reloadGeneration)
                     let info = self.makeRunningInfo(
@@ -435,55 +452,43 @@ actor CoreManager {
                     return CoreStartOutcome(
                         info: info, reusedRunning: false, hotReloaded: true, sequence: self.stateSequence)
                 } catch {
-                    let failure = error
-                    let mayHaveApplied = accepted || (failure as? AppError)?.httpStatusCode == nil
-                    // A rejected PUT supports the cold-restart fallback. An accepted or indeterminate
-                    // PUT may already have removed live listeners, so restore and verify the prior service.
-                    do {
-                        try AppStorage.writePrivateStringAtomically(
-                            previousYAML, to: configURL, durable: false)
-                        if mayHaveApplied {
-                            try await Task {
-                                try await session.reloadConfig(path: configURL.path)
-                                let restored = try await self.waitForReady(
-                                    session, listeners: running.listeners, pid: pid, generation: nil)
-                                if restored.mode != running.observedConfig.mode {
-                                    try await session.setMode(running.observedConfig.mode)
-                                }
-                                if restored.logLevel != running.observedConfig.logLevel {
-                                    try await session.setLogLevel(running.observedConfig.logLevel)
-                                }
-                            }.value
+                    // A concurrent Stop can interrupt verification after Mihomo accepted the new settings.
+                    if self.preemptEpoch != entryPreemptEpoch || Task.isCancelled,
+                        self.currentProcess == pid, (error as? AppError)?.httpStatusCode == nil
+                    {
+                        self.state = .stopping
+                        if await self.terminateCurrentProcess() {
+                            self.state = .stopped
+                        } else if let reason = self.unconfirmedTerminationDetail {
+                            self.state = .stopUnconfirmed(reason)
                         }
-                    } catch {
-                        let message =
-                            "\(failure.localizedDescription)\nFailed to restore core configuration: \(error.localizedDescription)"
-                        self.state = .failed(message)
-                        throw AppError.coreProcessFailed(message)
+                        throw AppError.cancelled
                     }
-                    let interrupted = self.isShuttingDown || self.preemptEpoch != entryPreemptEpoch
-                    if mayHaveApplied {
-                        throw RestoredReload(
-                            subscriptionID: running.subscriptionID,
-                            cause: interrupted ? AppError.cancelled : failure)
-                    }
-                    if interrupted { throw AppError.cancelled }
+                    throw error
                 }
             }
 
             self.lifecycleGeneration &+= 1
             let gen = self.lifecycleGeneration
 
-            if self.currentProcess != nil || self.state.runningInfo != nil {
-                await self.terminateCurrentProcess()
+            if let pid = self.currentProcess, self.terminationUnconfirmed {
+                guard POSIXSpawn.hasExited(pid: pid, trackedChild: !self.currentProcessIsOrphan) else {
+                    throw AppError.coreProcessFailed(
+                        self.unconfirmedTerminationDetail ?? "The previous core process has not exited.")
+                }
+                self.clearCurrentProcessRecord()
+            }
+            if self.currentProcess != nil, !(await self.terminateCurrentProcess()),
+                let reason = self.unconfirmedTerminationDetail
+            {
+                self.state = .stopUnconfirmed(reason)
+                throw AppError.coreProcessFailed(reason)
             }
             await releaseOldTun()
             guard !self.isShuttingDown, self.lifecycleGeneration == gen else { throw AppError.cancelled }
 
             self.state = .starting
             var preparedTun: PreparedTunHandoff?
-            var spawnedPID: pid_t?
-            var spawnedPIDReaped = false
             var capture: CoreOutputRingCapture?
 
             do {
@@ -514,13 +519,12 @@ actor CoreManager {
                     pid = spawned.pid
                     capture = spawned.capture
                 }
-                spawnedPID = pid
                 self.currentProcess = pid
                 self.outputCapture = capture
                 try? AppStorage.writePrivateStringAtomically(
                     "\(pid)\n", to: self.storage.corePIDURL, durable: false)
                 if compiled.tunEnabled {
-                    await onProcessSpawned?(pid)
+                    try await onProcessSpawned?(pid)
                 }
 
                 let session = engineDriver.makeSession(endpoint: compiled.controllerEndpoint)
@@ -531,7 +535,7 @@ actor CoreManager {
                         session, listeners: compiled.listeners, pid: pid, generation: gen
                     ) {
                         await self.reapDeadStartupProcess(
-                            pid: pid, capture: capture, reapedFlag: &spawnedPIDReaped,
+                            pid: pid, capture: capture,
                             defaultMessage: "Core process exited unexpectedly during startup.",
                             prefixWithStartup: true)
                     }
@@ -564,7 +568,7 @@ actor CoreManager {
 
                 self.installExitMonitor(pid: pid)
                 if let startupCrash = await self.reapDeadStartupProcess(
-                    pid: pid, capture: capture, reapedFlag: &spawnedPIDReaped,
+                    pid: pid, capture: capture,
                     defaultMessage: "Core exited immediately after startup.", prefixWithStartup: false)
                 {
                     session.close()
@@ -583,35 +587,24 @@ actor CoreManager {
                 return CoreStartOutcome(info: info, reusedRunning: false, sequence: self.stateSequence)
             } catch {
                 try? preparedTun?.fileHandle.close()
-                capture?.close()
-                if self.outputCapture === capture { self.outputCapture = nil }
-                if self.lifecycleGeneration == gen {
-                    if spawnedPIDReaped, let pid = spawnedPID, self.currentProcess == pid {
-                        self.clearCurrentProcessRecord()
-                    } else {
-                        await self.terminateCurrentProcess()
-                    }
-                } else if !spawnedPIDReaped, let pid = spawnedPID {
-                    if self.currentProcess == pid {
-                        await self.terminateCurrentProcess()
-                    } else {
-                        await POSIXSpawn.terminateEventDriven(pid: pid)
-                    }
-                }
-                if let tun = preparedTun {
+                let exited = await self.terminateCurrentProcess()
+                if exited, let tun = preparedTun {
                     if let cleanupFailedTunSession {
                         await cleanupFailedTunSession(tun.sessionID)
                     } else {
                         await releaseOldTun()
                     }
                 }
+                let primary = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                if !exited, let detail = self.unconfirmedTerminationDetail {
+                    let message = primary + "\n" + detail
+                    self.state = .stopUnconfirmed(message)
+                    throw AppError.coreProcessFailed(message)
+                }
                 if self.lifecycleGeneration == gen {
-                    if error is CancellationError || (error as? AppError) == .cancelled {
-                        self.state = .stopped
-                    } else {
-                        self.state = .failed(
-                            (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-                    }
+                    self.state =
+                        error is CancellationError || (error as? AppError) == .cancelled
+                        ? .stopped : .failed(primary)
                 } else if case .starting = self.stateStorage {
                     self.state = .stopped
                 }
@@ -639,12 +632,6 @@ actor CoreManager {
             listeners: compiled.listeners, tunEnabled: compiled.tunEnabled, tunDeviceName: tunDeviceName,
             autoDNSAllowed: compiled.autoDNSAllowed, tunDNSServers: compiled.tunDNSServers,
             providerPaths: compiled.providerPaths, observedConfig: observed)
-    }
-
-    struct RestoredReload: LocalizedError {
-        let subscriptionID: UUID
-        let cause: any Error
-        var errorDescription: String? { cause.localizedDescription }
     }
 
     enum LivePatch: Sendable {
@@ -766,34 +753,48 @@ actor CoreManager {
         return activeSession
     }
 
-    func stop() async {
+    @discardableResult
+    func stop() async -> String? {
         requestPreemptiveStop()
-        await lifecycleGate.withLockUncancellable {
-            guard self.currentProcess != nil || self.state.runningInfo != nil else {
+        return await lifecycleGate.withLockUncancellable {
+            if self.currentProcess != nil { self.state = .stopping }
+            if await self.terminateCurrentProcess() {
                 self.state = .stopped
-                return
+                return nil
             }
-            self.state = .stopping
-            await self.terminateCurrentProcess()
-            self.state = .stopped
+            let reason = self.unconfirmedTerminationDetail ?? "Core process exit could not be confirmed."
+            self.state = .stopUnconfirmed(reason)
+            return reason
         }
     }
 
-    func stopAndMarkFailed(_ reason: String) async {
+    func stopAndMarkFailed(_ reason: String) async -> (
+        sequence: UInt64, message: String, stopUnconfirmed: Bool
+    ) {
         requestPreemptiveStop()
-        await lifecycleGate.withLockUncancellable {
-            if self.currentProcess != nil || self.state.runningInfo != nil {
+        return await lifecycleGate.withLockUncancellable {
+            if self.currentProcess != nil, !self.terminationUnconfirmed {
                 self.state = .stopping
-                await self.terminateCurrentProcess()
+                _ = await self.terminateCurrentProcess()
             }
-            self.state = .failed(reason)
+            let detail = self.unconfirmedTerminationDetail
+            let message = if let detail, !reason.hasSuffix(detail) { reason + "\n" + detail } else { reason }
+            self.state = detail == nil ? .failed(message) : .stopUnconfirmed(message)
+            return (self.stateSequence, message, detail != nil)
         }
+    }
+
+    private var unconfirmedTerminationDetail: String? {
+        guard terminationUnconfirmed, let pid = currentProcess else { return nil }
+        return "Core process exit is unconfirmed (PID \(pid)). Stop the core before starting it again."
     }
 
     private func clearCurrentProcessRecord() {
         exitSource?.cancel()
         exitSource = nil
         currentProcess = nil
+        currentProcessIsOrphan = false
+        terminationUnconfirmed = false
         try? FileManager.default.removeItem(at: storage.corePIDURL)
     }
 
@@ -806,7 +807,6 @@ actor CoreManager {
     private func reapDeadStartupProcess(
         pid: pid_t,
         capture: CoreOutputRingCapture?,
-        reapedFlag: inout Bool,
         defaultMessage: String,
         prefixWithStartup: Bool
     ) async -> AppError? {
@@ -815,7 +815,6 @@ actor CoreManager {
         guard reaped == pid || (reaped < 0 && errno == ECHILD) || (kill(pid, 0) != 0 && errno == ESRCH) else {
             return nil
         }
-        reapedFlag = true
         if currentProcess == pid { clearCurrentProcessRecord() }
         await capture?.drainAndClose()
         let detail = collectAndPersistCrashTail(from: capture)
@@ -826,12 +825,12 @@ actor CoreManager {
     // MARK: - Process Management
 
     private func waitForReady(
-        _ session: MihomoSession, listeners: ListenerSettings, pid: pid_t, generation: UInt64?,
+        _ session: MihomoSession, listeners: ListenerSettings, pid: pid_t, generation: UInt64,
         startupExit: (() async -> AppError?)? = nil
     ) async throws -> CoreObservedConfig {
         let deadline = ContinuousClock.now + .seconds(startupExit == nil ? 3 : 8)
         var sleepMs = 15
-        func current() -> Bool { !isShuttingDown && (generation == nil || lifecycleGeneration == generation) }
+        func current() -> Bool { !isShuttingDown && lifecycleGeneration == generation }
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             guard current() else { throw AppError.cancelled }
@@ -888,8 +887,11 @@ actor CoreManager {
                     if reaped != 0 { break }
                 }
             }
+            guard reaped == pid || POSIXSpawn.hasExited(pid: pid, trackedChild: true) else { return }
             let decodedStatus = reaped == pid ? POSIXSpawn.decodeWaitStatus(rawStatus) : -1
+            let wasStopping = self.terminationUnconfirmed
             self.clearCurrentProcessRecord()
+            if wasStopping { return }
             self.activeSession?.close()
             self.activeSession = nil
             self.activeTunPlan = nil
@@ -898,20 +900,17 @@ actor CoreManager {
             self.outputCapture = nil
             await cap?.drainAndClose()
             let stderrTail = self.collectAndPersistCrashTail(from: cap)
-            if decodedStatus != 0 {
-                let reason =
-                    stderrTail.isEmpty
-                    ? "Core exited unexpectedly (code \(decodedStatus))."
-                    : "Core exited (code \(decodedStatus)): \(stderrTail)"
-                self.state = .failed(reason)
-            } else {
-                self.state = .stopped
-            }
+            let reason =
+                stderrTail.isEmpty
+                ? "Core exited unexpectedly (code \(decodedStatus))."
+                : "Core exited (code \(decodedStatus)): \(stderrTail)"
+            self.state = .failed(reason)
+            self.unexpectedExitSequence = self.stateSequence
             self.onUnexpectedExit(self.stateSequence, decodedStatus, stderrTail)
         }
     }
 
-    private func terminateCurrentProcess() async {
+    private func terminateCurrentProcess() async -> Bool {
         exitSource?.cancel()
         exitSource = nil
         startupSession?.close()
@@ -920,20 +919,25 @@ actor CoreManager {
         activeSession = nil
         activeTunPlan = nil
         activeTunSection = nil
-        let cap = outputCapture
+        outputCapture?.close()
         outputCapture = nil
-        try? FileManager.default.removeItem(at: storage.corePIDURL)
 
-        guard let pid = currentProcess else {
-            cap?.close()
-            return
-        }
-        currentProcess = nil
-        await POSIXSpawn.terminateEventDriven(
+        guard let pid = currentProcess else { return true }
+        let prefix = resolvedCoresPrefix
+        let verifyOwnership: (@Sendable () -> Bool)? =
+            currentProcessIsOrphan ? { @Sendable in Self.isProcessInsidePrefix(pid, prefix: prefix) } : nil
+        let exited = await POSIXSpawn.terminateEventDriven(
             pid: pid,
-            termTimeoutSeconds: isShuttingDown ? 1.5 : 3.0,
-            killTimeoutSeconds: isShuttingDown ? 0.5 : 1.0)
-        cap?.close()
+            termTimeoutSeconds: isShuttingDown || currentProcessIsOrphan ? 1.5 : 3.0,
+            killTimeoutSeconds: isShuttingDown ? 0.5 : currentProcessIsOrphan ? 0.8 : 1.0,
+            verifyOwnership: verifyOwnership)
+        if exited {
+            clearCurrentProcessRecord()
+        } else {
+            terminationUnconfirmed = true
+            if !currentProcessIsOrphan { installExitMonitor(pid: pid) }
+        }
+        return exited
     }
 
     private static func spawnProcess(
@@ -969,8 +973,8 @@ actor CoreManager {
 
         var pipeTransferred = false
         defer {
-            if outPipe[1] >= 0 { Darwin.close(outPipe[1]) }
-            if !pipeTransferred && outPipe[0] >= 0 { Darwin.close(outPipe[0]) }
+            Darwin.close(outPipe[1])
+            if !pipeTransferred { Darwin.close(outPipe[0]) }
         }
 
         let env = [
@@ -990,8 +994,6 @@ actor CoreManager {
             stderrFD: outPipe[1],
             extraDup2: dupTun.map { [(sourceFD: $0, targetFD: inheritedTunFD)] } ?? [])
 
-        Darwin.close(outPipe[1])
-        outPipe[1] = -1
         pipeTransferred = true
         return (pid, CoreOutputRingCapture(readFD: outPipe[0]))
     }

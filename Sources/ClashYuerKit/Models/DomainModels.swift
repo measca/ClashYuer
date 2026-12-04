@@ -183,13 +183,12 @@ struct Subscription: Identifiable, Codable, Equatable, Sendable {
 struct OverrideItem: Identifiable, Equatable, Sendable {
     var id: UUID = UUID()
     var name: String
-    var enabledGlobally: Bool = false
     var updatedAt: Date = Date()
 }
 
 extension OverrideItem: Codable {
     private enum CodingKeys: String, CodingKey {
-        case id, name, enabledGlobally, updatedAt
+        case id, name, updatedAt
     }
 
     init(from decoder: any Decoder) throws {
@@ -197,16 +196,9 @@ extension OverrideItem: Codable {
         self.init(
             id: try c.decode(UUID.self, forKey: .id),
             name: c.decodeOrDefault(.name, default: "Override"),
-            enabledGlobally: c.decodeOrDefault(.enabledGlobally, default: false),
             updatedAt: c.decodeOrDefault(.updatedAt, default: Date()))
     }
 
-    func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id)
-        try c.encode(name, forKey: .name)
-        try c.encode(updatedAt, forKey: .updatedAt)
-    }
 }
 
 struct OverrideDraftItem: Identifiable, Equatable, Sendable {
@@ -251,23 +243,16 @@ struct PersistedData: Codable, Equatable, Sendable {
     var subscriptions: [Subscription] = []
     var selectedSubscriptionID: UUID?
     var overrides: [OverrideItem] = []
-    var globalOverrideIDs: [UUID]?
+    var globalOverrideIDs: [UUID] = []
     var installations: [CoreInstallation] = []
     var selectedInstallationID: UUID?
     var droppedEntriesDuringDecode: Int = 0
     var duplicateIDsDuringDecode = 0
 
-    static func resolveGlobalOverrideIDs(overrides: [OverrideItem], explicit: [UUID]?) -> [UUID] {
+    static func resolveGlobalOverrideIDs(overrides: [OverrideItem], explicit: [UUID]) -> [UUID] {
         let validIDs = Set(overrides.map(\.id))
-        if let explicit {
-            var seen: Set<UUID> = []
-            return explicit.filter { validIDs.contains($0) && seen.insert($0).inserted }
-        }
-        return overrides.filter(\.enabledGlobally).map(\.id)
-    }
-
-    var resolvedGlobalOverrideIDs: [UUID] {
-        Self.resolveGlobalOverrideIDs(overrides: overrides, explicit: globalOverrideIDs)
+        var seen: Set<UUID> = []
+        return explicit.filter { validIDs.contains($0) && seen.insert($0).inserted }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -313,16 +298,9 @@ struct PersistedData: Codable, Equatable, Sendable {
         }
         subscriptions = try records(.subscriptions)
         selectedSubscriptionID = c.decodeOrDefault(.selectedSubscriptionID, default: nil)
-        var loadedOverrides: [OverrideItem] = try records(.overrides)
-        let explicitGlobals: [UUID]? = c.decodeOrDefault(.globalOverrideIDs, default: nil)
-        let resolvedGlobals = Self.resolveGlobalOverrideIDs(
-            overrides: loadedOverrides, explicit: explicitGlobals)
-        let globalSet = Set(resolvedGlobals)
-        for idx in loadedOverrides.indices {
-            loadedOverrides[idx].enabledGlobally = globalSet.contains(loadedOverrides[idx].id)
-        }
-        overrides = loadedOverrides
-        globalOverrideIDs = resolvedGlobals
+        overrides = try records(.overrides)
+        globalOverrideIDs = Self.resolveGlobalOverrideIDs(
+            overrides: overrides, explicit: c.decodeOrDefault(.globalOverrideIDs, default: []))
         installations = try records(.installations)
         selectedInstallationID = c.decodeOrDefault(.selectedInstallationID, default: nil)
         duplicateIDsDuringDecode = duplicates
@@ -336,7 +314,7 @@ struct PersistedData: Codable, Equatable, Sendable {
         try c.encode(subscriptions, forKey: .subscriptions)
         try c.encodeIfPresent(selectedSubscriptionID, forKey: .selectedSubscriptionID)
         try c.encode(overrides, forKey: .overrides)
-        try c.encode(resolvedGlobalOverrideIDs, forKey: .globalOverrideIDs)
+        try c.encode(globalOverrideIDs, forKey: .globalOverrideIDs)
         try c.encode(installations, forKey: .installations)
         try c.encodeIfPresent(selectedInstallationID, forKey: .selectedInstallationID)
     }

@@ -4,7 +4,9 @@ public enum HelperProductIdentity {
     public static let name = "ClashYuerHelper"
     public static let serviceIdentifier = "com.clashyuer.helper"
     public static let clientIdentifier = "com.clashyuer"
-    public static let protocolVersion = 13
+    public static let protocolVersion = 14
+    public static let networkBaselinePath =
+        "/Library/Application Support/ClashYuerHelper/network-baseline.json"
 }
 
 // MARK: - Faults
@@ -54,23 +56,17 @@ public struct HelperProxyFields: Codable, Equatable, Sendable {
     public var http: HelperProxyEndpoint
     public var https: HelperProxyEndpoint
     public var socks: HelperProxyEndpoint
-    public var pacEnabled: Bool
-    public var pacURL: URL?
     public var bypass: [String]
 
     public init(
         http: HelperProxyEndpoint = .init(),
         https: HelperProxyEndpoint = .init(),
         socks: HelperProxyEndpoint = .init(),
-        pacEnabled: Bool = false,
-        pacURL: URL? = nil,
         bypass: [String] = []
     ) {
         self.http = http
         self.https = https
         self.socks = socks
-        self.pacEnabled = pacEnabled
-        self.pacURL = pacURL
         self.bypass = bypass
     }
 }
@@ -167,15 +163,14 @@ public struct HelperStatus: Codable, Equatable, Sendable {
 public enum HelperCommand: Codable, Sendable {
     case ping
     case setSystemProxy(HelperProxyFields)
-    case clearSystemProxy(force: Bool = false)
+    case clearSystemProxy
     case setDNS([String])
-    case clearDNS(force: Bool = false)
+    case clearDNS
     case registerCoreProcess(pid: Int32, binaryPath: String)
     case unregisterCoreProcess(pid: Int32)
     case activateTun(sessionID: UUID)
     case closeTun(sessionID: UUID)
     case cleanupShutdown(corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool)
-    case recoverNetwork(id: UUID, proxyOnly: Bool, sweepProxy: Bool, sweepDNS: Bool)
 }
 
 public enum HelperReply: Codable, Sendable {
@@ -206,6 +201,26 @@ public enum HelperXPC {
         }
         return interface
     }()
+
+    private struct Request<Payload: Codable>: Codable {
+        let version: Int
+        let payload: Payload
+    }
+
+    public static func encodeRequest<T: Codable>(_ payload: T) throws -> Data {
+        try encode(Request(version: HelperProductIdentity.protocolVersion, payload: payload))
+    }
+
+    public static func decodeRequest<T: Codable>(_ type: T.Type, from data: Data) throws -> T {
+        let request = try decode(Request<T>.self, from: data)
+        guard request.version == HelperProductIdentity.protocolVersion else {
+            throw HelperFault(
+                code: .invalidInput,
+                stage: "xpc.version",
+                message: "Incompatible Helper protocol. Re-authorize the Privileged Helper.")
+        }
+        return request.payload
+    }
 
     public static func encode<T: Encodable>(_ value: T) throws -> Data {
         try JSONEncoder().encode(value)

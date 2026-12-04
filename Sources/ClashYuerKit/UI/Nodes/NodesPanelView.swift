@@ -25,7 +25,7 @@ struct NodesPanelView: View {
     }
 
     private var hasHeroError: Bool {
-        if case .failed(let msg) = state.coreState,
+        if let msg = state.coreState.failureMessage,
             !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             return true

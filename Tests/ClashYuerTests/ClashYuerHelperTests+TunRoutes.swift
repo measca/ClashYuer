@@ -219,11 +219,5 @@ extension ClashYuerHelperTests {
         }
         state.clientDisconnected(connectionID: connA)
 
-        let pacFields = HelperProxyFields(
-            pacEnabled: true, pacURL: URL(string: "http://127.0.0.1:18888/proxy.pac"))
-        let encodedPAC = SystemConfigurationNetworkAdapter.encodeProxy(
-            pacFields, rawPACURLOverride: pacFields.pacURL?.absoluteString, autoDiscoveryOverride: false,
-            preserving: ["ExceptionsList": ["10.0.0.0/8", "192.168.0.0/16", "*.local"]])
-        XCTAssertNil(encodedPAC["ExceptionsList"])
     }
 }

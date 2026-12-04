@@ -7,7 +7,7 @@ import Synchronization
 
 protocol SystemProxyPreferences: Sendable {
     func setSystemProxy(_ fields: HelperProxyFields) async throws
-    func clearSystemProxy(force: Bool, timeoutSeconds: Double) async throws
+    func clearSystemProxy(timeoutSeconds: Double) async throws
     func cleanupShutdown(
         corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool, timeoutSeconds: Double)
         async throws
@@ -15,116 +15,83 @@ protocol SystemProxyPreferences: Sendable {
 
 extension HelperClient: SystemProxyPreferences {}
 
-/// Coordinates macOS system proxy (Manual or local PAC server), automatic DNS, TUN FD handoff,
+/// Coordinates macOS system proxy, automatic DNS, TUN file descriptors,
 /// and core crash-cleanup registration via `HelperClient`.
 ///
-/// Crucially keeps a lightweight XPC lease open whenever System Proxy (Manual or in-process PAC),
+/// Keeps an XPC lease open whenever System Proxy,
 /// Auto-DNS, TUN, or a registered TUN core is active so `ClashYuerHelper` immediately restores
 /// `SCPreferences` if `ClashYuer.app` crashes or is force-killed (`[1.1]`).
 actor SystemNetworkManager {
+    private struct BindingRefresh: Equatable {
+        let pid: Int32
+        let subscriptionID: UUID
+        let tunSessionID: UUID?
+        let listeners: ListenerSettings
+        let proxy: SystemProxySettings
+        let dnsServers: [String]?
+        let pathRevision: UInt64
+        var leaseEpoch: UInt64
+    }
+
     nonisolated let reachability = NetworkReachabilityMonitor()
     private let gate = AsyncSerialGate()
     private let helper: HelperClient
     private let proxyPreferences: any SystemProxyPreferences
-    private let pacServer: PACServer
-    private let storage: AppStorage
     private let onHelperLog: (@Sendable (LogLevel, String) -> Void)?
 
     private var activeTunSessionID: UUID?
     private var registeredCorePID: Int32?
     private var mayHaveProxyOverride = false
-    private var appliedProxyMode: ProxyMode?
     private var mayHaveDNSOverride = false
-    private var confirmedDNS: [String]?
     private var lastLeaseEpoch: UInt64 = 0
     private var cleanupUnconfirmed = false
-    private var manualRecovery: (id: UUID, sweepProxy: Bool, sweepDNS: Bool)?
+    private var lastBindingRefresh: (request: BindingRefresh, completedAt: ContinuousClock.Instant)?
 
     init(
         helper: HelperClient = HelperClient(),
         proxyPreferences: (any SystemProxyPreferences)? = nil,
-        pacServer: PACServer = PACServer(),
-        storage: AppStorage,
         onHelperLog: (@Sendable (LogLevel, String) -> Void)? = nil
     ) {
         self.helper = helper
         self.proxyPreferences = proxyPreferences ?? helper
-        self.pacServer = pacServer
-        self.storage = storage
         self.onHelperLog = onHelperLog
     }
 
-    func applySystemProxy(
-        settings: SystemProxySettings, listeners: ListenerSettings, restoringAfterFailedWrite: Bool = false
-    ) async throws {
+    func applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
         try await gate.withLock {
-            if settings.enabled {
-                try await self._applySystemProxy(settings: settings, listeners: listeners)
-            } else {
-                try await self.clearAppliedSystemProxy(checkHelper: restoringAfterFailedWrite)
-            }
+            self.lastBindingRefresh = nil
+            try await self.updateSystemProxy(settings: settings, listeners: listeners)
         }
     }
 
-    private func _applySystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
+    private func updateSystemProxy(settings: SystemProxySettings, listeners: ListenerSettings) async throws {
+        guard settings.enabled else {
+            try await clearAppliedSystemProxy()
+            return
+        }
         guard listeners.hasProxyListener else {
             throw AppError.notConfigured(
                 "Enable at least one HTTP, SOCKS, or Mixed port before enabling System Proxy.")
         }
-        manualRecovery?.sweepProxy = false
-        let fields: HelperProxyFields
-        switch settings.mode {
-        case .manual:
-            let httpPort = listeners.effectiveHTTPPort ?? 0
-            let socksPort = listeners.effectiveSOCKSPort ?? 0
-            fields = HelperProxyFields(
-                http: HelperProxyEndpoint(
-                    enabled: httpPort > 0, host: httpPort > 0 ? "127.0.0.1" : "", port: httpPort),
-                https: HelperProxyEndpoint(
-                    enabled: httpPort > 0, host: httpPort > 0 ? "127.0.0.1" : "", port: httpPort),
-                socks: HelperProxyEndpoint(
-                    enabled: socksPort > 0, host: socksPort > 0 ? "127.0.0.1" : "", port: socksPort),
-                pacEnabled: false,
-                pacURL: nil,
-                bypass: settings.bypass)
-
-        case .pac:
-            let template = try storage.readPACScript()
-            let pacURL = try await pacServer.start(template: template, listeners: listeners)
-            fields = HelperProxyFields(
-                pacEnabled: true,
-                pacURL: pacURL,
-                bypass: [])
-        }
-        do {
-            try await proxyPreferences.setSystemProxy(fields)
-            lastLeaseEpoch = await helper.activeConnectionEpoch()
-            // Stop PACServer AFTER switching SCPreferences to manual so a failed Helper write never leaves
-            // macOS pointing at a dead local PAC port (`[5.3]`).
-            if settings.mode == .manual {
-                await pacServer.stop()
-            }
-            mayHaveProxyOverride = true
-            appliedProxyMode = settings.mode
-        } catch {
-            // A failed acknowledgement can follow a committed write. Keep the PAC URL usable
-            // until a confirmed clear or replacement establishes what macOS is using.
-            mayHaveProxyOverride = true
-            onHelperLog?(.error, "Failed to apply system proxy: \(error.localizedDescription)")
-            throw error
-        }
+        let http =
+            listeners.effectiveHTTPPort.map {
+                HelperProxyEndpoint(enabled: true, host: "127.0.0.1", port: $0)
+            } ?? .init()
+        let socks =
+            listeners.effectiveSOCKSPort.map {
+                HelperProxyEndpoint(enabled: true, host: "127.0.0.1", port: $0)
+            } ?? .init()
+        let fields = HelperProxyFields(http: http, https: http, socks: socks, bypass: settings.bypass)
+        // A missing acknowledgement can follow a committed change.
+        mayHaveProxyOverride = true
+        try await proxyPreferences.setSystemProxy(fields)
+        lastLeaseEpoch = await helper.activeConnectionEpoch()
     }
 
-    func clearSystemProxyBeforeStoppingCore(forNetworkRecovery: Bool = false) async throws {
+    func clearSystemProxyBeforeStoppingCore() async throws {
         try await gate.withLock {
-            if forNetworkRecovery {
-                try await self.recoverNetwork(proxyOnly: true, timeoutSeconds: 10)
-                await self.pacServer.stop()
-                self.mayHaveProxyOverride = false
-                self.appliedProxyMode = nil
-            } else {
-                try await self.clearAppliedSystemProxy()
-            }
+            self.lastBindingRefresh = nil
+            try await self.clearAppliedSystemProxy()
         }
     }
 
@@ -140,159 +107,51 @@ actor SystemNetworkManager {
         lastLeaseEpoch = 0
     }
 
-    private func clearAppliedSystemProxy(checkHelper: Bool = false, force: Bool = false) async throws {
-        let isServingPAC = await pacServer.currentURL != nil
-        if checkHelper || mayHaveProxyOverride || isServingPAC {
-            try await proxyPreferences.clearSystemProxy(force: force, timeoutSeconds: 10)
+    private func clearAppliedSystemProxy() async throws {
+        if mayHaveProxyOverride {
+            try await proxyPreferences.clearSystemProxy(timeoutSeconds: 10)
         }
-        await pacServer.stop()
         mayHaveProxyOverride = false
-        appliedProxyMode = nil
         await disconnectHelperIfIdle()
     }
 
-    func reloadPAC(
-        listeners: ListenerSettings,
-        skipValidation: Bool = false,
-        forceCacheBust: Bool = true
-    ) async throws {
-        try await gate.withLock {
-            try await self._reloadPAC(
-                listeners: listeners,
-                skipValidation: skipValidation,
-                forceCacheBust: forceCacheBust)
-        }
-    }
-
-    func savePACScript(
-        _ template: String,
-        listeners: ListenerSettings,
-        applyLive: Bool
-    ) async throws {
-        try Task.checkCancellation()
-        try PACServer.validateSize(template)
-        let rendered = PACServer.render(template: template, listeners: listeners)
-        try await PACServer.validateForUse(script: rendered)
-        let previousTemplate = try storage.readPACScript()
-        try await storage.writePACScriptAsync(template)
-        if applyLive {
-            do {
-                try await reloadPAC(
-                    listeners: listeners, skipValidation: true, forceCacheBust: false)
-            } catch {
-                try? await storage.writePACScriptAsync(previousTemplate)
-                _ = try? await reloadPAC(
-                    listeners: listeners, skipValidation: true, forceCacheBust: false)
-                throw error
-            }
-        }
-    }
-
-    private func _reloadPAC(
-        listeners: ListenerSettings,
-        skipValidation: Bool,
-        forceCacheBust: Bool
-    ) async throws {
-        let template = try storage.readPACScript()
-        let previousURL = await pacServer.currentURL
-        if mayHaveProxyOverride, appliedProxyMode == .pac, listeners.hasProxyListener {
-            let pacURL: URL
-            if previousURL == nil {
-                pacURL = try await pacServer.start(template: template, listeners: listeners)
-            } else if let updated = try await pacServer.update(
-                template: template,
-                listeners: listeners,
-                skipValidation: skipValidation,
-                forceCacheBust: forceCacheBust)
-            {
-                pacURL = updated
-            } else {
-                pacURL = try await pacServer.start(template: template, listeners: listeners)
-            }
-            if pacURL != previousURL || forceCacheBust {
-                let fields = HelperProxyFields(
-                    pacEnabled: true,
-                    pacURL: pacURL,
-                    bypass: [])
-                try await proxyPreferences.setSystemProxy(fields)
-                lastLeaseEpoch = await helper.activeConnectionEpoch()
-            }
-        } else {
-            _ = try await pacServer.update(
-                template: template,
-                listeners: listeners,
-                skipValidation: skipValidation,
-                forceCacheBust: forceCacheBust)
-        }
-    }
-
     func applyAutoDNSIfNeeded(enabled: Bool, allowed: Bool, dnsServers: [String]) async throws {
-        let target = enabled && allowed ? (dnsServers.isEmpty ? ["198.18.0.2"] : dnsServers) : nil
         try await gate.withLock {
-            let previous = self.confirmedDNS
-            do {
-                try await self.writeDNS(target)
-            } catch {
-                let failure = error
-                // A missing acknowledgement can follow a committed change. Restore the last confirmed binding.
-                do { try await Task { try await self.writeDNS(previous) }.value } catch {
-                    throw AppError.helper(
-                        "\(failure.localizedDescription)\nFailed to restore Auto-DNS: \(error.localizedDescription)"
-                    )
-                }
-                throw failure
-            }
+            self.lastBindingRefresh = nil
+            try await self.updateDNS(enabled && allowed && !dnsServers.isEmpty ? dnsServers : nil)
         }
     }
 
-    private func writeDNS(_ servers: [String]?) async throws {
-        if let servers {
-            manualRecovery?.sweepDNS = false
+    private func updateDNS(_ dnsServers: [String]?) async throws {
+        if let dnsServers {
             mayHaveDNSOverride = true
-            try await helper.setDNS(servers)
+            try await helper.setDNS(dnsServers)
             lastLeaseEpoch = await helper.activeConnectionEpoch()
         } else {
-            if mayHaveDNSOverride { try await helper.clearDNS(force: false) }
+            if mayHaveDNSOverride { try await helper.clearDNS() }
             mayHaveDNSOverride = false
             await disconnectHelperIfIdle()
         }
-        confirmedDNS = servers
     }
 
-    func registerTunCoreProcess(pid: Int32, binaryPath: String) async {
-        await gate.withLockUncancellable {
-            var lastError: Error?
-            for attempt in 0..<3 {
-                guard pid > 1, Darwin.kill(pid, 0) == 0 else { return }
-                do {
-                    try await self.helper.registerCoreProcess(pid: pid, binaryPath: binaryPath)
-                    self.lastLeaseEpoch = await self.helper.activeConnectionEpoch()
-                    self.registeredCorePID = pid
-                    return
-                } catch {
-                    lastError = error
-                    if attempt < 2 {
-                        try? await Task.sleep(for: .milliseconds(attempt == 0 ? 100 : 250))
-                    }
-                }
-            }
-            if let lastError {
-                self.onHelperLog?(
-                    .warning, "Failed to register core process with Helper: \(lastError.localizedDescription)"
-                )
-            }
+    func registerTunCoreProcess(pid: Int32, binaryPath: String) async throws {
+        try await gate.withLock {
+            self.registeredCorePID = pid
+            try await self.helper.registerCoreProcess(pid: pid, binaryPath: binaryPath)
+            self.lastLeaseEpoch = await self.helper.activeConnectionEpoch()
         }
     }
 
     func unregisterTunCoreProcess(pid: Int32? = nil) async {
         await gate.withLockUncancellable {
-            let target = pid ?? self.registeredCorePID
-            guard let target else { return }
-            if self.registeredCorePID == target {
-                self.registeredCorePID = nil
+            guard let target = pid ?? self.registeredCorePID else { return }
+            do {
+                try await self.helper.unregisterCoreProcess(pid: target)
+                if self.registeredCorePID == target { self.registeredCorePID = nil }
+                await self.disconnectHelperIfIdle()
+            } catch {
+                self.onHelperLog?(.warning, "Failed to unregister the core: \(error.localizedDescription)")
             }
-            try? await self.helper.unregisterCoreProcess(pid: target)
-            await self.disconnectHelperIfIdle()
         }
     }
 
@@ -317,13 +176,17 @@ actor SystemNetworkManager {
         await gate.withLockUncancellable {
             guard let id = self.activeTunSessionID else { return }
             do {
-                try await self.helper.activateTun(sessionID: id)
-                self.lastLeaseEpoch = await self.helper.activeConnectionEpoch()
+                try await self.refreshTunRoutes(sessionID: id)
             } catch {
                 self.onHelperLog?(
                     .warning, "Failed to refresh TUN routes on network change: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func refreshTunRoutes(sessionID: UUID) async throws {
+        try await helper.activateTun(sessionID: sessionID)
+        lastLeaseEpoch = await helper.activeConnectionEpoch()
     }
 
     func closeTun(timeoutSeconds: Double = 10) async {
@@ -363,6 +226,7 @@ actor SystemNetworkManager {
                 return false
             }
             self.lastLeaseEpoch = 0
+            self.lastBindingRefresh = nil
             if !self.cleanupUnconfirmed {
                 self.activeTunSessionID = nil
                 self.registeredCorePID = nil
@@ -371,69 +235,37 @@ actor SystemNetworkManager {
         }
     }
 
-    /// Restores leftover proxy/DNS/TUN after an unclean crash WITHOUT `force: true` so manual changes
-    /// made by the user while ClashYuer was offline are never clobbered on next launch.
-    func restoreResidualOnLaunch(timeoutSeconds: Double = 8) async throws {
-        try await gate.withLock {
-            try await self.helper.cleanupShutdown(
-                corePID: nil,
-                tunSessionID: nil,
-                clearProxy: true,
-                clearDNS: true,
-                timeoutSeconds: timeoutSeconds)
-            await self.finishNetworkCleanup()
+    func restoreAll() async throws {
+        if let failure = await cleanupAll(includingPersistedState: Self.hasResidualBaseline) {
+            throw AppError.helper(failure)
         }
-    }
-
-    func restoreAll(timeoutSeconds: Double = 10, retryingPreferenceSave: Bool = false) async throws {
-        if retryingPreferenceSave {
-            // Clear any leases reacquired since recovery, including writes with uncertain replies.
-            if let failure = await cleanupAll() { throw AppError.helper(failure) }
-            return
-        }
-        try await gate.withLock {
-            try await self.recoverNetwork(proxyOnly: false, timeoutSeconds: timeoutSeconds)
-            await self.finishNetworkCleanup()
-        }
-    }
-
-    private func recoverNetwork(proxyOnly: Bool, timeoutSeconds: Double) async throws {
-        if manualRecovery == nil {
-            // Snapshot both kinds before stopping the core. A disconnect can restore a
-            // baseline before our next request, even if its acknowledgement was lost.
-            let status = try await helper.ping(timeoutSeconds: timeoutSeconds)
-            let epoch = await helper.activeConnectionEpoch()
-            let leaseWasLost = lastLeaseEpoch != epoch
-            manualRecovery = (
-                UUID(), !status.hasActiveProxyOverride && !(leaseWasLost && mayHaveProxyOverride),
-                !status.hasActiveDNSOverride && !(leaseWasLost && mayHaveDNSOverride)
-            )
-        }
-        guard let recovery = manualRecovery else { throw AppError.cancelled }
-        try await helper.recoverNetwork(
-            id: recovery.id, proxyOnly: proxyOnly,
-            sweepProxy: recovery.sweepProxy, sweepDNS: recovery.sweepDNS, timeoutSeconds: timeoutSeconds)
     }
 
     @discardableResult
-    func cleanupAll(finalShutdown: Bool = false) async -> String? {
+    func cleanupAll(
+        finalShutdown: Bool = false, includingPersistedState: Bool = false
+    ) async -> String? {
         await gate.withLockUncancellable {
             // An interrupted core start can already be cancelled. Finish its cleanup while holding the gate.
-            await Task { await self.cleanupStoppedCore(finalShutdown: finalShutdown) }.value
+            await Task {
+                await self.cleanupStoppedCore(
+                    finalShutdown: finalShutdown, includingPersistedState: includingPersistedState)
+            }.value
         }
     }
 
-    private func cleanupStoppedCore(finalShutdown: Bool) async -> String? {
-        let servingPAC = await pacServer.currentURL != nil
-        let clearProxy = mayHaveProxyOverride || servingPAC
+    private func cleanupStoppedCore(finalShutdown: Bool, includingPersistedState: Bool) async -> String? {
+        lastBindingRefresh = nil
+        let clearProxy = mayHaveProxyOverride || includingPersistedState
+        let clearDNS = mayHaveDNSOverride || includingPersistedState
         var failure: String?
-        if registeredCorePID != nil || activeTunSessionID != nil || clearProxy || mayHaveDNSOverride {
+        if registeredCorePID != nil || activeTunSessionID != nil || clearProxy || clearDNS {
             for attempt in 0..<(finalShutdown ? 1 : 2) {
                 if attempt > 0 { try? await Task.sleep(for: .milliseconds(150)) }
                 do {
                     try await proxyPreferences.cleanupShutdown(
                         corePID: registeredCorePID, tunSessionID: activeTunSessionID,
-                        clearProxy: clearProxy, clearDNS: mayHaveDNSOverride, timeoutSeconds: 5)
+                        clearProxy: clearProxy, clearDNS: clearDNS, timeoutSeconds: 5)
                     failure = nil
                     break
                 } catch {
@@ -453,15 +285,11 @@ actor SystemNetworkManager {
     private func finishNetworkCleanup() async {
         // On final exit a failed clear is retried by the Helper when the XPC owner disconnects.
         await helper.disconnect()
-        await pacServer.stop()
         activeTunSessionID = nil
         registeredCorePID = nil
         mayHaveProxyOverride = false
-        appliedProxyMode = nil
         mayHaveDNSOverride = false
-        confirmedDNS = nil
         cleanupUnconfirmed = false
-        manualRecovery = nil
         lastLeaseEpoch = 0
     }
 
@@ -479,16 +307,19 @@ actor SystemNetworkManager {
     }
 
     static var hasResidualBaseline: Bool {
-        Darwin.access("/Library/Application Support/ClashYuerHelper/baseline.json", F_OK) == 0
+        Darwin.access(HelperProductIdentity.networkBaselinePath, F_OK) == 0
     }
 
     func restoreResidualIfNeededOnLaunch(hadOrphanPID: Bool) async {
-        guard Self.hasResidualBaseline || hadOrphanPID,
-            let status = try? await helperStatus(),
-            status.hasActiveProxyOverride || status.hasActiveDNSOverride || status.activeTunDevice != nil
-        else { return }
+        guard Self.hasResidualBaseline || hadOrphanPID else { return }
         do {
-            try await restoreResidualOnLaunch()
+            if !Self.hasResidualBaseline {
+                let status = try await helperStatus()
+                guard status.activeTunDevice != nil else { return }
+            }
+            if let failure = await cleanupAll(includingPersistedState: true) {
+                throw AppError.helper(failure)
+            }
             onHelperLog?(
                 .warning, "Restored leftover system proxy/DNS/TUN state from an unclean shutdown.")
         } catch {
@@ -497,26 +328,56 @@ actor SystemNetworkManager {
         }
     }
 
-    func probeHelperProtocolMismatch() async -> Bool {
-        do {
-            _ = try await helperStatus()
-            return false
-        } catch let err as AppError where err.isHelperProtocolMismatch {
-            return true
-        } catch {
-            return false
-        }
-    }
+    func reapplyActiveBindings(
+        for info: RunningCoreInfo, settings: AppSettings,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }
+    ) async {
+        await gate.withLockUncancellable {
+            guard !Task.isCancelled else { return }
+            let dnsServers =
+                settings.tun.autoDNS && info.autoDNSAllowed && !info.tunDNSServers.isEmpty
+                ? info.tunDNSServers : nil
+            var request = BindingRefresh(
+                pid: info.pid, subscriptionID: info.subscriptionID,
+                tunSessionID: info.tunEnabled ? self.activeTunSessionID : nil,
+                listeners: info.listeners, proxy: settings.systemProxy, dnsServers: dnsServers,
+                pathRevision: await self.reachability.pathRevision,
+                leaseEpoch: await self.helper.activeConnectionEpoch())
+            guard await isCurrent() else { return }
+            if let last = self.lastBindingRefresh, last.request == request,
+                last.completedAt.duration(to: .now) < .seconds(2)
+            {
+                return
+            }
 
-    func reapplyActiveBindings(for info: RunningCoreInfo, settings: AppSettings) async {
-        if info.tunEnabled { await reapplyActiveTunRoutesIfNeeded() }
-        if settings.systemProxy.enabled && info.listeners.hasProxyListener {
-            try? await applySystemProxy(settings: settings.systemProxy, listeners: info.listeners)
+            self.lastBindingRefresh = nil
+            var succeeded = true
+            if let sessionID = request.tunSessionID {
+                do { try await self.refreshTunRoutes(sessionID: sessionID) } catch {
+                    succeeded = false
+                    self.onHelperLog?(.warning, "Failed to refresh TUN routes: \(error.localizedDescription)")
+                }
+            }
+            if request.proxy.enabled {
+                guard await isCurrent() else { return }
+                do {
+                    try await self.updateSystemProxy(settings: request.proxy, listeners: request.listeners)
+                } catch {
+                    succeeded = false
+                    self.onHelperLog?(
+                        .warning, "Failed to reapply system proxy: \(error.localizedDescription)")
+                }
+            }
+            guard await isCurrent() else { return }
+            do { try await self.updateDNS(request.dnsServers) } catch {
+                succeeded = false
+                self.onHelperLog?(.warning, "Failed to reapply Auto-DNS: \(error.localizedDescription)")
+            }
+            if succeeded {
+                request.leaseEpoch = await self.helper.activeConnectionEpoch()
+                self.lastBindingRefresh = (request, .now)
+            }
         }
-        do {
-            try await applyAutoDNSIfNeeded(
-                enabled: settings.tun.autoDNS, allowed: info.autoDNSAllowed, dnsServers: info.tunDNSServers)
-        } catch { onHelperLog?(.warning, "Failed to reapply Auto-DNS: \(error.localizedDescription)") }
     }
 }
 
@@ -535,6 +396,7 @@ final class NetworkReachabilityMonitor {
 
     private let handles = Mutex(Handles())
     private var lastNetworkPathFingerprint: String?
+    private(set) var pathRevision: UInt64 = 0
     func updateTunIPv6(_ info: RunningCoreInfo, probed: Bool?) async {
         if info.tunEnabled, probed == nil {
             lastObservedTunIPv6Available = await Task.detached(priority: .utility) {
@@ -583,6 +445,7 @@ final class NetworkReachabilityMonitor {
     ) {
         guard handles.withLock({ $0.pathMonitor == nil }) else { return }
         let monitor = NWPathMonitor()
+        let monitorID = ObjectIdentifier(monitor)
         struct PathGateState {
             var isFirstSatisfiedCallback = true
             var sawUnsatisfiedTransition = false
@@ -595,7 +458,8 @@ final class NetworkReachabilityMonitor {
                     $0.sawUnsatisfiedTransition = true
                 }
                 Task { @MainActor [weak self] in
-                    self?.cancelDebounceTask()
+                    guard let self, self.isCurrentPathMonitor(monitorID) else { return }
+                    self.cancelDebounceTask()
                 }
                 return
             }
@@ -614,7 +478,7 @@ final class NetworkReachabilityMonitor {
             let fingerprint =
                 "\(path.status)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|if=\(interfaces)|gw=\(gateways)|ip=\(Self.activePhysicalAddressesDigest())"
             Task { @MainActor [weak self] in
-                guard let self, self.handles.withLock({ $0.pathMonitor != nil }), isCoreRunning() else {
+                guard let self, self.isCurrentPathMonitor(monitorID), isCoreRunning() else {
                     return
                 }
                 if isInitial && self.lastNetworkPathFingerprint == nil {
@@ -625,9 +489,12 @@ final class NetworkReachabilityMonitor {
                     return
                 }
                 self.lastNetworkPathFingerprint = fingerprint
+                self.pathRevision &+= 1
                 let debounce = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(1500))
-                    guard !Task.isCancelled, self != nil, isCoreRunning() else { return }
+                    guard !Task.isCancelled, let self, self.isCurrentPathMonitor(monitorID),
+                        isCoreRunning()
+                    else { return }
                     await onDebouncedChange()
                 }
                 let prevDebounce = self.handles.withLock { h -> Task<Void, Never>? in
@@ -665,6 +532,10 @@ final class NetworkReachabilityMonitor {
         removed.wakeTask?.cancel()
         lastNetworkPathFingerprint = nil
         lastObservedTunIPv6Available = nil
+    }
+
+    private func isCurrentPathMonitor(_ id: ObjectIdentifier) -> Bool {
+        handles.withLock { $0.pathMonitor.map(ObjectIdentifier.init) == id }
     }
 
     private func cancelDebounceTask() {

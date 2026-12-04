@@ -4,19 +4,15 @@ import Foundation
 import Synchronization
 import zlib
 
-struct CoreReleaseAsset: Identifiable, Equatable, Sendable {
-    let id: String
-    let name: String
+struct CoreReleaseAsset: Equatable, Sendable {
     let downloadURL: URL
     let expectedSize: Int64
     let expectedSHA256: String?
 }
 
 struct CoreReleaseInfo: Equatable, Sendable {
-    let engineID: String
     let version: String
-    let repository: String
-    let assets: [CoreReleaseAsset]
+    let asset: CoreReleaseAsset
 }
 
 extension MihomoDriver {
@@ -46,9 +42,9 @@ extension MihomoDriver {
                 proxyRoute: .currentCore, runningListeners: listeners)
             do {
                 return try await fetchLatestRelease(architecture: architecture, proxyDictionary: proxyDict)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {}
+            } catch  where Self.isTransportFailure(error) && !Task.isCancelled {
+                return try await fetchLatestRelease(architecture: architecture, proxyDictionary: nil)
+            }
         }
         return try await fetchLatestRelease(architecture: architecture, proxyDictionary: nil)
     }
@@ -69,9 +65,6 @@ extension MihomoDriver {
         guard let http = response as? HTTPURLResponse else {
             throw AppError.network("GitHub release check failed.")
         }
-        if http.statusCode == 403 || http.statusCode == 429 {
-            return try await latestReleaseViaWebRedirect(architecture: architecture, session: session)
-        }
         guard http.statusCode == 200 else {
             throw AppError.network("GitHub release check failed (HTTP \(http.statusCode)).")
         }
@@ -79,139 +72,33 @@ extension MihomoDriver {
         let arch = architecture == .arm64 ? "arm64" : "amd64"
         let prefix = "mihomo-darwin-\(arch)-"
         let exactName = "\(prefix)\(dto.tagName).gz"
-        let matchingAssets = dto.assets.compactMap { asset -> CoreReleaseAsset? in
-            guard asset.name.hasPrefix(prefix), asset.name.hasSuffix(".gz"),
-                !asset.name.contains("compatible")
-            else {
-                return nil
-            }
-            let sha = asset.digest?.hasPrefix("sha256:") == true ? String(asset.digest!.dropFirst(7)) : nil
-            return CoreReleaseAsset(
-                id: String(asset.id),
-                name: asset.name,
-                downloadURL: asset.browserDownloadURL,
-                expectedSize: asset.size,
-                expectedSHA256: sha)
-        }
-        guard
-            let selectedAsset = matchingAssets.first(where: { $0.name == exactName })
-                ?? matchingAssets.first(where: { !$0.name.contains("-go1") })
-                ?? matchingAssets.first
-        else {
+        guard let asset = dto.assets.first(where: { $0.name == exactName }) else {
             throw AppError.notFound("No compatible macOS Mihomo asset found in \(dto.tagName).")
         }
+        guard let digest = asset.digest, digest.hasPrefix("sha256:") else {
+            throw AppError.network("Release metadata is missing the SHA-256 digest for \(asset.name).")
+        }
+        let sha256 = String(digest.dropFirst(7)).lowercased()
+        guard sha256.utf8.count == 64,
+            sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else {
+            throw AppError.network("Release metadata has an invalid SHA-256 digest for \(asset.name).")
+        }
         return CoreReleaseInfo(
-            engineID: id, version: dto.tagName, repository: Self.repository, assets: [selectedAsset])
+            version: dto.tagName,
+            asset: CoreReleaseAsset(
+                downloadURL: asset.browserDownloadURL, expectedSize: asset.size, expectedSHA256: sha256))
     }
 
-    private func latestReleaseViaWebRedirect(
-        architecture: CoreArchitecture, session: URLSession
-    ) async throws -> CoreReleaseInfo {
-        let latestPage = URL(string: "https://github.com/\(Self.repository)/releases/latest")!
-        var req = URLRequest(url: latestPage, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        req.httpMethod = "HEAD"
-        req.setValue(ProductInfo.name, forHTTPHeaderField: "User-Agent")
-        let (_, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse,
-            (200...399).contains(http.statusCode),
-            let finalURL = resp.url,
-            finalURL.scheme?.lowercased() == "https",
-            finalURL.host?.lowercased() == "github.com",
-            let tag = finalURL.pathComponents.last,
-            tag.hasPrefix("v"),
-            tag.count > 1,
-            tag.dropFirst().allSatisfy({
-                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_" || $0 == "+")
-            })
-        else {
-            throw AppError.network("GitHub API rate limit reached and fallback release redirect failed.")
+    private static func isTransportFailure(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+            .networkConnectionLost, .notConnectedToInternet:
+            return true
+        default:
+            return false
         }
-        let arch = architecture == .arm64 ? "arm64" : "amd64"
-        let assetName = "mihomo-darwin-\(arch)-\(tag).gz"
-        let downloadURL = URL(
-            string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(assetName)")!
-        let expectedSHA = try await fetchWebAssetSHA256(tag: tag, assetName: assetName, session: session)
-        let asset = CoreReleaseAsset(
-            id: assetName, name: assetName, downloadURL: downloadURL, expectedSize: 0,
-            expectedSHA256: expectedSHA)
-        return CoreReleaseInfo(engineID: id, version: tag, repository: Self.repository, assets: [asset])
-    }
-
-    private func fetchWebAssetSHA256(
-        tag: String, assetName: String, session: URLSession
-    ) async throws -> String {
-        for suffix in ["\(assetName).sha256", "sha256sum", "checksums.txt"] {
-            if let checksumURL = URL(
-                string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(suffix)")
-            {
-                var req = URLRequest(
-                    url: checksumURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-                req.setValue(ProductInfo.name, forHTTPHeaderField: "User-Agent")
-                if let (data, resp) = try? await session.data(for: req),
-                    let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                    let text = String(data: data, encoding: .utf8),
-                    let parsed = Self.extractHexSHA256(
-                        for: assetName,
-                        fromChecksumText: text,
-                        allowSingleUnnamedHash: suffix.hasSuffix(".sha256"))
-                {
-                    return parsed
-                }
-            }
-        }
-
-        guard
-            let assetsURL = URL(
-                string: "https://github.com/\(Self.repository)/releases/expanded_assets/\(tag)")
-        else {
-            throw AppError.network("Could not construct GitHub assets metadata URL.")
-        }
-        var req = URLRequest(url: assetsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        req.setValue(ProductInfo.name, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-            let html = String(data: data, encoding: .utf8)
-        else {
-            throw AppError.network(
-                "GitHub API rate limit reached and release checksum metadata could not be verified.")
-        }
-        let pattern =
-            NSRegularExpression.escapedPattern(for: assetName)
-            + "(?:(?!</li|<li)[\\s\\S]){0,1500}?sha256:([0-9a-fA-F]{64})"
-        if let regex = try? NSRegularExpression(pattern: pattern),
-            let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-            let range = Range(match.range(at: 1), in: html)
-        {
-            return String(html[range]).lowercased()
-        }
-        throw AppError.network(
-            "Could not verify SHA-256 checksum for \(assetName) from GitHub release metadata.")
-    }
-
-    static func extractHexSHA256(
-        for assetName: String,
-        fromChecksumText text: String,
-        allowSingleUnnamedHash: Bool = false
-    ) -> String? {
-        let nonEmptyLines = text.split(whereSeparator: \.isNewline).filter {
-            !$0.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        for rawLine in nonEmptyLines {
-            let parts = rawLine.split(whereSeparator: \.isWhitespace)
-            guard let first = parts.first, first.count == 64, first.allSatisfy(\.isHexDigit) else { continue }
-            if parts.count == 1 {
-                if allowSingleUnnamedHash && nonEmptyLines.count == 1 {
-                    return first.lowercased()
-                }
-                continue
-            }
-            let nameField = parts.dropFirst().joined(separator: " ").trimmingCharacters(
-                in: CharacterSet(charactersIn: "*./"))
-            if nameField == assetName || nameField.hasSuffix("/\(assetName)") {
-                return first.lowercased()
-            }
-        }
-        return nil
     }
 
     func downloadAndExtract(
@@ -246,9 +133,7 @@ extension MihomoDriver {
                 archiveFileURL = try await downloadFileWithProgress(
                     request: request, expectedSize: asset.expectedSize, allowPlainLoopback: false,
                     proxyDictionary: proxyDict, onProgress: onProgress)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
+            } catch  where Self.isTransportFailure(error) && !Task.isCancelled {
                 archiveFileURL = try await downloadFileWithProgress(
                     request: request, expectedSize: asset.expectedSize, allowPlainLoopback: false,
                     proxyDictionary: nil, onProgress: onProgress)
@@ -434,14 +319,13 @@ extension MihomoDriver {
 
 private struct GitHubReleaseDTO: Decodable {
     struct Asset: Decodable {
-        let id: Int64
         let name: String
         let size: Int64
         let browserDownloadURL: URL
         let digest: String?
 
         enum CodingKeys: String, CodingKey {
-            case id, name, size, digest
+            case name, size, digest
             case browserDownloadURL = "browser_download_url"
         }
     }

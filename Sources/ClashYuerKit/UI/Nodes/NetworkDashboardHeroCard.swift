@@ -84,7 +84,7 @@ struct NetworkDashboardHeroCard: View {
     }
 
     private var coreFailureMessage: String? {
-        guard case .failed(let msg) = state.coreState else { return nil }
+        guard let msg = state.coreState.failureMessage else { return nil }
         let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -289,13 +289,13 @@ struct NetworkDashboardHeroCard: View {
         let refreshSucceeded = refreshedSubIDs.isActive(sub.id)
         return Button {
             Task {
-                let beforeStamp = state.subscriptions.first { $0.id == sub.id }?.updatedAt
-                let err = await state.refreshSubscription(
-                    sub.id, notifyError: false, showErrorToast: false, showSuccessToast: false)
-                if err == nil,
-                    state.subscriptions.first(where: { $0.id == sub.id })?.updatedAt != beforeStamp
-                {
-                    refreshedSubIDs.trigger(sub.id)
+                await NativeErrorContext.$window.withValue(WeakWindowBox()) {
+                    switch await state.refreshSubscription(sub.id) {
+                    case .updated: refreshedSubIDs.trigger(sub.id)
+                    case .failed(let message):
+                        if !state.isPresentedCoreFailure(message) { state.presentNativeError(message) }
+                    case .skipped, .cancelled: break
+                    }
                 }
             }
         } label: {

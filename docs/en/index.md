@@ -36,8 +36,8 @@ features:
     title: Process Icons & Fast Latency Pool
     details: Inspect active connections with macOS app icons alongside 24-way concurrent latency testing and live log streaming.
   - icon: 🌐
-    title: System Proxy & Local PAC Server
-    details: Configure HTTP/SOCKS system proxies, serve validated PAC scripts on 127.0.0.1, and copy shell export snippets in one click.
+    title: System Proxy
+    details: Configure HTTP/SOCKS system proxies and bypass addresses, and copy terminal proxy commands in one click.
 ---
 
 <div class="cy-install-box">

@@ -1,7 +1,6 @@
 import AppKit
 import ClashYuerHelperProtocol
 import Foundation
-import Synchronization
 
 struct SubscriptionPreviewContext: Equatable, Sendable {
     struct BindingEdits: Equatable, Sendable {
@@ -9,67 +8,13 @@ struct SubscriptionPreviewContext: Equatable, Sendable {
         let edited: [UUID]
     }
 
-    var replacementYAML: String? = nil
-    var replacementData: Data? = nil
-    var ageIdentityKey: String? = nil
     var bindingEdits: BindingEdits? = nil
     var inlineOverrideYAML: String? = nil
-    var overrideLibrary: [UUID: String]? = nil
-    var globalOverrideIDs: [UUID]? = nil
     var settings: AppSettings? = nil
 }
 
-/// Stateless configuration compile preview and sandboxed provider file reader with a bounded,
-/// `MemoryReclamation`-managed stopped-state provider path cache.
+/// Builds configuration previews and reads provider files for an active core session.
 enum ConfigPreviewReader {
-    static let maxCachedProviderPaths = 256
-
-    private struct StoppedProviderCache {
-        var registeredReclamation = false
-        var key: String?
-        var paths: [String: URL] = [:]
-    }
-
-    private static let cache = Mutex(StoppedProviderCache())
-
-    @MainActor
-    private static func ensureReclamationRegistered() {
-        let shouldRegister = cache.withLock { c -> Bool in
-            guard !c.registeredReclamation else { return false }
-            c.registeredReclamation = true
-            return true
-        }
-        guard shouldRegister else { return }
-        MemoryReclamation.shared.register(id: "ConfigPreviewReader") { trigger in
-            switch trigger {
-            case .windowClosed, .coreStopped, .shutdown:
-                Self.clearCachedProviderPaths()
-            case .popoverClosed:
-                break
-            }
-        }
-    }
-
-    static func clearCachedProviderPaths() {
-        cache.withLock {
-            $0.key = nil
-            $0.paths.removeAll(keepingCapacity: false)
-        }
-    }
-
-    static var cachedProviderPathsCountForTesting: Int {
-        cache.withLock { $0.paths.count }
-    }
-
-    @MainActor
-    static func seedCachedProviderPathsForTesting(key: String, paths: [String: URL]) {
-        ensureReclamationRegistered()
-        cache.withLock {
-            $0.key = key
-            $0.paths = paths
-        }
-    }
-
     private static func verifyExistingRegularFileInsideRuntime(
         _ candidateURL: URL, runtimeDir: URL
     ) -> URL? {
@@ -83,80 +28,30 @@ enum ConfigPreviewReader {
         return resolved
     }
 
-    private static func resolveSandboxedProviderURL(_ rawPath: String, runtimeDir: URL) -> URL? {
+    static func resolveSandboxedProviderURL(_ rawPath: String, runtimeDir: URL) -> URL? {
         guard let safeRel = MihomoDriver.sanitizedRelativeProviderPath(rawPath) else { return nil }
         return verifyExistingRegularFileInsideRuntime(
             runtimeDir.appendingPathComponent(safeRel), runtimeDir: runtimeDir)
     }
 
-    private static func parseProviderFilePaths(
-        runtimeConfigURL: URL, runtimeDir: URL
-    ) -> [String: URL] {
-        guard
-            case .success(let configData) = SafeFileIO.readRegularFile(
-                atPath: runtimeConfigURL.path, maxBytes: YAMLCodec.maxBytes),
-            let rawConfig = String(data: configData, encoding: .utf8),
-            let parsed = try? YAMLCodec.parseMapping(rawConfig)
-        else { return [:] }
-        var map: [String: URL] = [:]
-        for sectionKey in ["proxy-providers", "rule-providers"] {
-            guard case .mapping(let providersMap) = parsed[sectionKey] else { continue }
-            for (name, val) in providersMap {
-                guard map.count < maxCachedProviderPaths else { break }
-                guard case .mapping(let entry) = val,
-                    case .scalar(.string(let rawPath)) = entry["path"],
-                    let safeRel = MihomoDriver.sanitizedRelativeProviderPath(rawPath)
-                else { continue }
-                map["\(sectionKey)|\(name)"] = runtimeDir.appendingPathComponent(safeRel)
-            }
-        }
-        return map
-    }
-
     private static func resolveProviderFileURL(
         for provider: ProviderInfo,
         storage: AppStorage,
-        runningInfo: RunningCoreInfo?
+        runningInfo: RunningCoreInfo
     ) async -> URL? {
         let sectionKey = provider.kind == .proxy ? "proxy-providers" : "rule-providers"
-        let lookupKey = "\(sectionKey)|\(provider.name)"
+        guard let rawPath = runningInfo.providerPaths["\(sectionKey)|\(provider.name)"], !rawPath.isEmpty
+        else { return nil }
         let runtimeDir = storage.runtimeDir
-        let runtimeConfigURL = storage.runtimeConfigURL
-
-        if let runningInfo {
-            guard let rawPath = runningInfo.providerPaths[lookupKey], !rawPath.isEmpty else { return nil }
-            return await Task.detached(priority: .userInitiated) {
-                Self.resolveSandboxedProviderURL(rawPath, runtimeDir: runtimeDir)
-            }.value
-        }
-
-        await MainActor.run { ensureReclamationRegistered() }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: runtimeConfigURL.path)
-        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let cacheKey = "stopped-\(mtime)"
-        let targetURL: URL?
-        if let hit = cache.withLock({ $0.key == cacheKey ? .some($0.paths[lookupKey]) : nil }) {
-            targetURL = hit
-        } else {
-            let parsed = await Task.detached(priority: .userInitiated) {
-                Self.parseProviderFilePaths(runtimeConfigURL: runtimeConfigURL, runtimeDir: runtimeDir)
-            }.value
-            cache.withLock {
-                $0.key = cacheKey
-                $0.paths = parsed
-            }
-            targetURL = parsed[lookupKey]
-        }
-        guard let targetURL else { return nil }
         return await Task.detached(priority: .userInitiated) {
-            Self.verifyExistingRegularFileInsideRuntime(targetURL, runtimeDir: runtimeDir)
+            Self.resolveSandboxedProviderURL(rawPath, runtimeDir: runtimeDir)
         }.value
     }
 
     static func hasProviderFile(
         for provider: ProviderInfo,
         storage: AppStorage,
-        runningInfo: RunningCoreInfo?
+        runningInfo: RunningCoreInfo
     ) async -> Bool {
         await resolveProviderFileURL(for: provider, storage: storage, runningInfo: runningInfo) != nil
     }
@@ -164,7 +59,7 @@ enum ConfigPreviewReader {
     static func readProviderContent(
         for provider: ProviderInfo,
         storage: AppStorage,
-        runningInfo: RunningCoreInfo?,
+        runningInfo: RunningCoreInfo,
         language: AppLanguage,
         maxBytes: Int = 512 * 1024
     ) async -> (text: String, isMonospaced: Bool)? {
@@ -196,22 +91,11 @@ enum ConfigPreviewReader {
                 sub = sub.rebasingBindings(from: edits.original, onto: live, in: state.overrides)
             }
             if let inlineYAML = context?.inlineOverrideYAML { sub.inlineOverrideYAML = inlineYAML }
-            if let ageKey = context?.ageIdentityKey {
-                sub.ageIdentityKey = AppState.normalizedNonEmpty(ageKey)
-            }
             effectiveSub = sub
         }
         let settingsSnap = context?.settings ?? state.settings
-        let directPayload: Data? = context?.replacementData ?? context?.replacementYAML.map { Data($0.utf8) }
-        let globalIDs = context?.globalOverrideIDs ?? state.resolvedGlobalOverrideIDs
-        let preloadedLibrary = context?.overrideLibrary
-        let knownOverrideIDs = preloadedLibrary.map { Set($0.keys) } ?? Set(state.overrides.map(\.id))
-        let orderedIDs: [UUID] =
-            effectiveSub.map {
-                state.orderedEnabledOverrideIDs(for: $0, globalIDs: globalIDs, knownIDs: knownOverrideIDs)
-            } ?? []
+        let orderedIDs = effectiveSub.map { state.orderedEnabledOverrideIDs(for: $0) } ?? []
         let effectiveSubSnap = effectiveSub
-        let ageIdentityKey = effectiveSub?.ageIdentityKey
         let driverRef = state.coreManager.driver
         let storageRef = state.storage
 
@@ -225,42 +109,24 @@ enum ConfigPreviewReader {
 
             let fullRaw: String
             let rawPreview: String
-            if let replacementPayload = directPayload {
-                do {
-                    fullRaw = try AgeDecryptor.decryptIfNeeded(
-                        replacementPayload, identityKey: ageIdentityKey)
-                    rawPreview = Self.truncateUTF8Preview(fullRaw, maxBytes: maxBytes, english: en)
-                } catch {
-                    let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    let errText =
-                        en
-                        ? "# Failed to read replacement configuration:\n# \(reason)\n"
-                        : "# 读取替换配置失败：\n# \(reason)\n"
-                    return (errText, errText)
-                }
-            } else {
-                do {
-                    fullRaw = try storageRef.readSubscriptionBody(id: id)
-                    rawPreview = Self.truncateUTF8Preview(fullRaw, maxBytes: maxBytes, english: en)
-                } catch {
-                    let fallbackPreview =
-                        Self.loadBoundedProviderContent(
-                            url: fileURL, format: "yaml", maxBytes: maxBytes, english: en)?.text ?? ""
-                    let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    let errText =
-                        en
-                        ? "# Failed to compile configuration preview:\n# \(reason)\n"
-                        : "# 配置编译预览失败：\n# \(reason)\n"
-                    return (fallbackPreview, errText)
-                }
+            do {
+                fullRaw = try storageRef.readSubscriptionBody(id: id)
+                rawPreview = Self.truncateUTF8Preview(fullRaw, maxBytes: maxBytes, english: en)
+            } catch {
+                let fallbackPreview =
+                    Self.loadBoundedProviderContent(
+                        url: fileURL, format: "yaml", maxBytes: maxBytes, english: en)?.text ?? ""
+                let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let errText =
+                    en
+                    ? "# Failed to read subscription configuration:\n# \(reason)\n"
+                    : "# 读取订阅配置失败：\n# \(reason)\n"
+                return (fallbackPreview, errText)
             }
 
             do {
                 try storageRef.requireReadableInlineOverride(for: id)
-                var overridesSnap = try orderedIDs.map { oid in
-                    if let draft = preloadedLibrary?[oid] { return draft }
-                    return try storageRef.readRequiredOverrideBody(id: oid)
-                }
+                var overridesSnap = try orderedIDs.map { try storageRef.readRequiredOverrideBody(id: $0) }
                 if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     overridesSnap.append(sub.inlineOverrideYAML)
                 }
@@ -360,12 +226,14 @@ enum ConfigPreviewReader {
     @discardableResult
     static func openProviderFile(
         _ provider: ProviderInfo,
+        for identity: CoreRunState.RoutingIdentity,
         state: AppState,
         showErrorToast: Bool = true
     ) async -> String? {
-        guard
+        guard state.coreState.routingIdentity == identity, let running = state.coreState.runningInfo,
             let url = await resolveProviderFileURL(
-                for: provider, storage: state.storage, runningInfo: state.coreState.runningInfo)
+                for: provider, storage: state.storage, runningInfo: running),
+            state.coreState.routingIdentity == identity
         else {
             return state.reportError(
                 AppError.notFound(state.tr("未找到该集合的本地资源文件。", "Provider resource file not found.")),

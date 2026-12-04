@@ -3,8 +3,8 @@ import Darwin
 import Foundation
 import Observation
 
-/// Manages Mihomo release checking, SHA-256 deduplicated download/extraction, installation switching,
-/// and rollback without invalidating global `AppState` observers on download progress ticks.
+/// Manages Mihomo release checking, SHA-256 deduplicated download/extraction, installation switching
+/// without invalidating global `AppState` observers on download progress ticks.
 @Observable
 @MainActor
 final class CoreUpgradeController {
@@ -23,8 +23,7 @@ final class CoreUpgradeController {
 
     var availableUpdate: CoreReleaseInfo? {
         guard let release = latestRelease,
-            let selected = state?.selectedInstallation,
-            !release.assets.isEmpty
+            let selected = state?.selectedInstallation
         else { return nil }
         return damagedInstallationID == selected.id
             || CoreVersionComparator.isVersion(release.version, newerThan: selected.version) ? release : nil
@@ -77,7 +76,6 @@ final class CoreUpgradeController {
     @discardableResult
     func installRelease(
         _ release: CoreReleaseInfo,
-        asset: CoreReleaseAsset,
         showErrorToast: Bool = true
     ) async -> String? {
         guard !isDownloading, let state else { return nil }
@@ -95,14 +93,21 @@ final class CoreUpgradeController {
         state.lastError = nil
         let driver = state.coreManager.driver
 
+        let id = UUID()
+        let destination = state.storage.coreBinaryURL(engineID: driver.id, id: id)
+        var keepDownloadedBinary = false
+        defer { if !keepDownloadedBinary { _ = unlink(destination.path) } }
+
+        func canActivate() -> Bool {
+            !state.isShuttingDown && !state.coreOps.stopRequested
+                && state.coreOps.stopGeneration == stopGeneration
+        }
+
         let record: CoreInstallation
-        let createdNewRecord: Bool
         do {
-            let id = UUID()
-            let dest = state.storage.coreBinaryURL(engineID: driver.id, id: id)
             let sha = try await driver.downloadAndExtract(
-                asset: asset,
-                to: dest,
+                asset: release.asset,
+                to: destination,
                 runningListeners: state.coreState.runningInfo?.listeners
             ) { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -110,178 +115,114 @@ final class CoreUpgradeController {
                     self.downloadProgress = fraction
                 }
             }
-
-            if let existing = state.installations.first(where: {
+            let existing = state.installations.first {
                 $0.sha256 == sha
                     && $0.binaryPath == state.storage.coreBinaryURL(engineID: driver.id, id: $0.id).path
-            }) {
-                defer { _ = unlink(dest.path) }
-                if await Self.binaryMatchesRecord(existing) {
+            }
+            let repairExisting: Bool
+            if let existing {
+                repairExisting = !(await Self.binaryMatchesRecord(existing))
+                if repairExisting { _ = try await driver.probeVersion(binaryURL: destination) }
+                record = existing
+            } else {
+                repairExisting = false
+                let version = try await driver.probeVersion(binaryURL: destination)
+                record = CoreInstallation(
+                    id: id, engineID: driver.id, version: version, binaryPath: destination.path, sha256: sha)
+            }
+            try await state.coreOps.settingsGate.withLock {
+                guard !Task.isCancelled, canActivate(),
+                    state.selectedSubscriptionID == initialSubscription,
+                    state.selectedInstallationID == initialInstallation
+                else {
+                    throw AppError.cancelled
+                }
+                if let existing, repairExisting {
+                    guard rename(destination.path, existing.binaryPath) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                }
+                if existing == nil || state.selectedInstallationID != record.id {
+                    var candidate = state.persistableData
+                    if existing == nil { candidate.installations.append(record) }
+                    candidate.selectedInstallationID = record.id
+                    state.coreOps.backgroundSaveState = .deferred
+                    defer {
+                        let needsSave = state.coreOps.backgroundSaveState == .requested
+                        state.coreOps.backgroundSaveState = .idle
+                        if needsSave { state.saveData() }
+                    }
+                    try await state.storage.saveStateConfirmed(candidate)
+                    if existing == nil {
+                        state.installations.append(record)
+                        keepDownloadedBinary = true
+                    }
+                    state.selectedInstallationID = record.id
+                }
+            }
+            if let existing {
+                if repairExisting {
+                    state.appendLog(.info, "Restored Mihomo \(existing.version).")
+                } else {
                     state.showToast(
                         state.tr("已安装相同版本：\(existing.version)", "Already installed: \(existing.version)"),
                         style: .info)
-                } else {
-                    _ = try await driver.probeVersion(binaryURL: dest)
-                    guard rename(dest.path, existing.binaryPath) == 0 else {
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                    state.appendLog(.info, "Restored Mihomo \(existing.version).")
                 }
                 if damagedInstallationID == existing.id { damagedInstallationID = nil }
-                record = existing
-                createdNewRecord = false
             } else {
-                let version: String
-                do {
-                    version = try await driver.probeVersion(binaryURL: dest)
-                } catch {
-                    try? FileManager.default.removeItem(at: dest)
-                    throw error
-                }
-                record = CoreInstallation(
-                    id: id, engineID: driver.id, version: version, binaryPath: dest.path, sha256: sha)
-                do {
-                    try await state.coreOps.settingsGate.withLock {
-                        guard !state.isShuttingDown else { throw AppError.cancelled }
-                        var candidate = state.persistableData
-                        candidate.installations.append(record)
-                        try await state.storage.saveStateConfirmed(candidate)
-                        state.installations.append(record)
-                        state.saveData()
-                    }
-                } catch {
-                    try? FileManager.default.removeItem(at: dest)
-                    throw error
-                }
-                state.appendLog(.info, "Installed Mihomo \(version).")
-                createdNewRecord = true
+                state.appendLog(.info, "Installed Mihomo \(record.version).")
             }
         } catch {
+            if error is CancellationError || (error as? AppError) == .cancelled {
+                return CoreOperationCoordinator.abortedSyncError
+            }
             return state.reportError(error, showToast: showErrorToast)
         }
 
         downloadProgress = nil
-        guard !Task.isCancelled, !state.isShuttingDown, !state.coreOps.stopRequested,
-            state.coreOps.stopGeneration == stopGeneration,
-            state.selectedSubscriptionID == initialSubscription,
-            state.selectedInstallationID == initialInstallation
-        else { return CoreOperationCoordinator.abortedSyncError }
-
-        let previousInstallationID = state.selectedInstallationID
-        let wasRunning = state.coreState.isRunning
-        var switchError: String?
-        if wasRunning {
-            switchError = await selectInstallation(record.id, showErrorToast: showErrorToast)
-        } else {
-            state.selectedInstallationID = record.id
-            if state.selectedSubscription != nil {
-                switchError = await state.startCore(showErrorToast: showErrorToast)
-                if let failure = switchError, state.selectedInstallationID == record.id,
-                    state.selectedSubscriptionID == initialSubscription, !state.isShuttingDown,
-                    state.coreOps.stopGeneration == stopGeneration
-                {
-                    if state.coreState.runningInfo?.installationID == record.id,
-                        let error = await state.stopCore()
-                    {
-                        switchError = failure + "\n" + error
-                    }
-                    if !state.coreState.isRunning, state.selectedInstallationID == record.id,
-                        state.selectedSubscriptionID == initialSubscription, let previousInstallationID
-                    {
-                        state.selectedInstallationID = previousInstallationID
-                    }
-                }
+        // Once the installation is selected on disk, finish applying it to the latest subscription.
+        return await Task { @MainActor () -> String? in
+            guard canActivate(), state.selectedInstallationID == record.id else {
+                return CoreOperationCoordinator.abortedSyncError
             }
-        }
-        do {
-            let obsolete = try await state.coreOps.settingsGate.withLock {
-                guard !state.isShuttingDown else { throw AppError.cancelled }
-                let newVersionActive =
-                    state.selectedInstallationID == record.id
-                    && (state.coreState.runningInfo?.installationID == record.id
-                        || (!state.coreState.isRunning && state.selectedSubscription == nil))
-                let obsolete: [CoreInstallation]
-                if newVersionActive && switchError == nil {
-                    obsolete = state.installations.filter { $0.id != record.id }
-                } else if createdNewRecord, state.selectedInstallationID != record.id,
-                    state.coreState.runningInfo?.installationID != record.id
-                {
-                    obsolete = [record]
-                } else {
-                    obsolete = []
-                }
-                let obsoleteIDs = Set(obsolete.map(\.id))
-                let original = state.installations
-                state.installations.removeAll { obsoleteIDs.contains($0.id) }
-                do { try await state.storage.saveStateConfirmed(state.persistableData) } catch {
-                    state.installations = original
-                    throw error
-                }
-                return obsolete
-            }
-            for old in obsolete
-            where old.binaryPath == state.storage.coreBinaryURL(engineID: driver.id, id: old.id).path {
-                _ = unlink(old.binaryPath)
-            }
-        } catch {
-            var message = error.localizedDescription
-            if state.selectedInstallationID == record.id, state.selectedSubscriptionID == initialSubscription,
-                !state.isShuttingDown, state.coreOps.stopGeneration == stopGeneration
+            if state.selectedSubscription != nil,
+                state.coreState.runningInfo?.installationID != record.id,
+                let error = await state.startCore(showErrorToast: showErrorToast)
             {
-                if wasRunning, let initialInstallation, initialInstallation != record.id {
-                    if let restoreError = await selectInstallation(initialInstallation, showErrorToast: false)
-                    {
-                        message += "\n" + restoreError
-                    }
-                } else if !wasRunning {
-                    if state.coreState.runningInfo?.installationID == record.id,
-                        let stopError = await state.stopCore()
-                    {
-                        message += "\n" + stopError
-                    }
-                    if !state.coreState.isRunning && state.selectedInstallationID == record.id {
-                        state.selectedInstallationID = initialInstallation
-                    }
-                }
+                return error
             }
-            state.saveData()
-            return state.reportError(AppError.storage(message), showToast: showErrorToast)
-        }
-        if switchError == nil, state.selectedInstallationID == record.id,
-            latestRelease?.version == release.version
-        {
-            latestRelease = nil
-        }
-        return switchError
-    }
 
-    @discardableResult
-    func selectInstallation(_ id: UUID, showErrorToast: Bool = true) async -> String? {
-        guard let state else { return nil }
-        if state.coreOps.isLocked { await state.coreOps.waitUntilIdle(timeout: .seconds(8)) }
-        guard !state.coreOps.isShuttingDown, !state.coreOps.stopRequested else {
-            return CoreOperationCoordinator.abortedSyncError
-        }
-        guard id != state.selectedInstallationID,
-            state.installations.contains(where: { $0.id == id })
-        else { return nil }
-        let previous = state.selectedInstallationID
-        let recovery = CoreRecoveryPoint(state: state)
-        state.selectedInstallationID = id
-        state.saveData()
-        if state.coreState.isRunning || state.coreOps.isLocked {
-            let err = await state.syncRunningCoreIfNeeded(showErrorToast: showErrorToast)
-            if state.selectedInstallationID == id,
-                err != nil || (state.coreState.isRunning && state.coreState.runningInfo?.installationID != id)
-            {
-                state.selectedInstallationID = previous
-                state.saveData()
-                if let err {
-                    return await recovery.recover(after: err, in: state, restoreChangedConfig: true)
+            do {
+                let obsolete = try await state.coreOps.settingsGate.withLock {
+                    guard canActivate(), state.selectedInstallationID == record.id,
+                        state.coreState.runningInfo?.installationID == record.id
+                            || (state.coreState.runningInfo == nil && state.selectedSubscription == nil)
+                    else { return [CoreInstallation]() }
+                    let obsolete = state.installations.filter { $0.id != record.id }
+                    guard !obsolete.isEmpty else { return obsolete }
+                    var candidate = state.persistableData
+                    candidate.installations = [record]
+                    state.coreOps.backgroundSaveState = .deferred
+                    defer {
+                        let needsSave = state.coreOps.backgroundSaveState == .requested
+                        state.coreOps.backgroundSaveState = .idle
+                        if needsSave { state.saveData() }
+                    }
+                    try await state.storage.saveStateConfirmed(candidate)
+                    state.installations = candidate.installations
+                    return obsolete
                 }
+                for old in obsolete
+                where old.binaryPath == state.storage.coreBinaryURL(engineID: driver.id, id: old.id).path {
+                    _ = unlink(old.binaryPath)
+                }
+            } catch {
+                return state.reportError(error, showToast: showErrorToast)
             }
-            return err
-        }
-        return nil
+            if state.selectedInstallationID == record.id, self.latestRelease?.version == release.version {
+                self.latestRelease = nil
+            }
+            return nil
+        }.value
     }
 }

@@ -156,7 +156,7 @@ final class StatusItemContentView {
         switch coreState {
         case .running(let info): tunOn = info.tunEnabled
         case .starting: tunOn = tunEnabledFallback
-        case .stopped, .stopping, .failed: return ("ClashYuerStopped", 0.50)
+        case .stopped, .stopping, .failed, .stopUnconfirmed: return ("ClashYuerStopped", 0.50)
         }
         return switch (systemProxyEnabled, tunOn) {
         case (true, true): ("ClashYuerTunProxy", 1.0)

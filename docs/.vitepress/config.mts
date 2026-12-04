@@ -79,7 +79,7 @@ export default defineConfig({
             text: '核心功能',
             items: [
               { text: '订阅管理与 age 加密订阅', link: '/features/subscriptions' },
-              { text: '系统代理、PAC 与 TUN 模式', link: '/features/network' },
+              { text: '系统代理与 TUN 模式', link: '/features/network' },
               { text: '4 阶段 YAML 覆写详解', link: '/features/overrides' },
               { text: '连接洞察、测速与内核维护', link: '/features/monitoring-and-core' },
             ],

@@ -208,17 +208,13 @@ final class GroupIconCache {
         } else {
             let maxBytes = Self.maxCompressedBytes
             let maxPx = Self.maxThumbnailPixelSize
-            let primarySession = proxiedIconSession ?? directIconSession
-            let fallbackSession = proxiedIconSession != nil ? directIconSession : nil
+            let session = proxiedIconSession ?? directIconSession
             let created = Task.detached(priority: .utility) { () -> (NSImage, Int)? in
-                guard !Task.isCancelled else { return nil }
-                var data = await Self.fetchBoundedIconData(
-                    from: url, session: primarySession, maxBytes: maxBytes)
-                if data == nil, !Task.isCancelled, let fallbackSession {
-                    data = await Self.fetchBoundedIconData(
-                        from: url, session: fallbackSession, maxBytes: maxBytes)
-                }
-                guard let data, !Task.isCancelled else { return nil }
+                guard !Task.isCancelled,
+                    let data = await Self.fetchBoundedIconData(
+                        from: url, session: session, maxBytes: maxBytes),
+                    !Task.isCancelled
+                else { return nil }
                 return Self.decodeDownsampledIcon(data, maxPixelSize: maxPx)
             }
             inFlight[urlString] = created

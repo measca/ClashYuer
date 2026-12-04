@@ -54,7 +54,7 @@ final class OverridesDraftModel {
 
     func markSaved(_ submittedEdits: [UUID: String], from state: AppState) {
         savedLibrary = state.overrides.map { OverrideDraftItem(id: $0.id, name: $0.name) }
-        savedGlobalIDs = state.resolvedGlobalOverrideIDs
+        savedGlobalIDs = state.globalOverrideIDs
         let currentIDs = Set(library.map(\.id))
         for (id, saved) in submittedEdits {
             // Reverting to the old baseline during the save removes that entry from editedYAMLByID.
@@ -69,7 +69,7 @@ final class OverridesDraftModel {
 
     func reset(from state: AppState) {
         let items = state.overrides.map { OverrideDraftItem(id: $0.id, name: $0.name) }
-        let globals = state.resolvedGlobalOverrideIDs
+        let globals = state.globalOverrideIDs
         savedLibrary = items
         savedGlobalIDs = globals
         initialSavedYAMLByID.removeAll()
@@ -80,10 +80,9 @@ final class OverridesDraftModel {
         if isDirty { isDirty = false }
     }
 
-    func yamlForEditing(id: UUID, storage: AppStorage) -> String {
+    func yamlForEditing(id: UUID, storage: AppStorage) throws -> String {
         if let edited = editedYAMLByID[id] { return edited }
-        if let cached = initialSavedYAMLByID[id] { return cached }
-        let loaded = storage.readOverrideBody(id: id)
+        let loaded = try storage.readRequiredOverrideBody(id: id)
         initialSavedYAMLByID[id] = loaded
         return loaded
     }
@@ -233,6 +232,7 @@ final class OverridesDraftModel {
 
         let previousOverrides = state.overrides
         let previousGlobals = state.globalOverrideIDs
+        let previousConfigSHA = state.coreState.runningInfo?.compiledSHA256
         let oldIDs = Set(previousOverrides.map(\.id))
         let removedIDs = oldIDs.subtracting(validIDs)
         let orderedWrites: [(UUID, String)] = cleanLibrary.compactMap { entry in
@@ -267,6 +267,7 @@ final class OverridesDraftModel {
             return OverrideItem(id: entry.id, name: entry.name, updatedAt: now)
         }
 
+        let saveRevision = storageRef.stateSaveRevision
         var previousSubRefs: [UUID: [UUID]] = [:]
         if !removedIDs.isEmpty {
             for i in state.subscriptions.indices
@@ -277,7 +278,6 @@ final class OverridesDraftModel {
         }
 
         state.applyNormalizedOverrides(nextOverrides, explicitGlobalIDs: cleanGlobalIDs)
-        let stopGeneration = state.coreOps.stopGeneration
 
         return StagedCommit(
             activeOverridesChanged: activeOverridesChanged, editedYAML: relevantEdits,
@@ -286,7 +286,8 @@ final class OverridesDraftModel {
                 state.coreOps.pendingValidatedCompile = nil
                 var bodyError: Error?
                 do { try await storageRef.rollbackOverrideBodiesAsync(backups) } catch { bodyError = error }
-                let activeIDs = state.selectedSubscription.map { state.orderedEnabledOverrideIDs(for: $0) }
+                let selected = state.selectedSubscription
+                let stagedIDs = selected.map { state.orderedEnabledOverrideIDs(for: $0) } ?? []
                 state.applyNormalizedOverrides(previousOverrides, explicitGlobalIDs: previousGlobals)
                 for (subID, prevRefs) in previousSubRefs {
                     if let idx = state.subscriptions.firstIndex(where: { $0.id == subID }) {
@@ -295,73 +296,24 @@ final class OverridesDraftModel {
                             including: removedIDs)
                     }
                 }
-                if let bodyError { throw bodyError }
-                guard !state.isShuttingDown, !state.coreOps.stopRequested,
-                    state.coreOps.stopGeneration == stopGeneration,
-                    let running = state.coreState.runningInfo, let selected = state.selectedSubscription,
-                    running.subscriptionID == selected.id
-                else { return }
-                let restoredIDs = state.orderedEnabledOverrideIDs(for: selected)
-                if activeIDs != restoredIDs || restoredIDs.contains(where: { relevantEdits[$0] != nil }),
-                    let error = await state.syncRunningCoreIfNeeded(silent: true, showErrorToast: false)
-                {
-                    throw AppError.coreProcessFailed(error)
+                // Another save may already have queued a snapshot containing the staged metadata.
+                if storageRef.stateSaveRevision != saveRevision {
+                    state.coreOps.settingsProxyTransaction?.restoredOverridesNeedSave = true
                 }
+
+                // An independent subscription edit may have loaded the staged overrides first.
+                if let transaction = state.coreOps.settingsProxyTransaction,
+                    let running = state.coreState.runningInfo,
+                    let restored = state.selectedSubscription, running.subscriptionID == restored.id,
+                    selected?.id == restored.id, running.compiledSHA256 != previousConfigSHA
+                {
+                    let restoredIDs = state.orderedEnabledOverrideIDs(for: restored)
+                    if stagedIDs != restoredIDs || stagedIDs.contains(where: { relevantEdits[$0] != nil }) {
+                        transaction.invalidatedCoreSequence = state.coreOps.lastStateSequence
+                    }
+                }
+                if let bodyError { throw bodyError }
             })
-    }
-}
-
-/// Isolates PAC script keystrokes from `SettingsWindowView` root state.
-@Observable
-@MainActor
-final class PACScriptDraftModel {
-    private(set) var isLoaded = false
-    private(set) var loadError: String?
-    private(set) var isDirty = false
-    private(set) var isDefault = true
-    private(set) var externalRevision = 0
-
-    @ObservationIgnored private(set) var currentScript: String = ""
-    @ObservationIgnored private var savedSnapshot: String = ""
-    @ObservationIgnored private let defaultScript: String = AppStorage.defaultPACScript()
-
-    func loadIfNeeded(from storage: AppStorage) {
-        guard !isLoaded else { return }
-        let loaded: String
-        do { loaded = try storage.readPACScript() } catch {
-            loadError = error.localizedDescription
-            return
-        }
-        loadError = nil
-        savedSnapshot = loaded
-        currentScript = loaded
-        isLoaded = true
-        isDirty = false
-        isDefault = (loaded == defaultScript)
-        externalRevision &+= 1
-    }
-
-    func updateFromEditor(_ newValue: String) {
-        currentScript = newValue
-        syncFlags()
-    }
-
-    func resetToDefault() {
-        currentScript = defaultScript
-        syncFlags()
-        externalRevision &+= 1
-    }
-
-    func markSaved(_ submitted: String) {
-        savedSnapshot = submitted
-        syncFlags()
-    }
-
-    private func syncFlags() {
-        let nextDirty = isLoaded && (currentScript != savedSnapshot)
-        if isDirty != nextDirty { isDirty = nextDirty }
-        let nextDefault = (currentScript == defaultScript)
-        if isDefault != nextDefault { isDefault = nextDefault }
     }
 }
 

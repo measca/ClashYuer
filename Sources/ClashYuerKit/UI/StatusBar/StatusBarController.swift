@@ -221,6 +221,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         switch coreState {
         case .running(let info): tunOn = info.tunEnabled
         case .starting: tunOn = tunEnabledFallback
+        case .stopUnconfirmed:
+            return L10n.tr(language, "ClashYuer · 停止未确认", "ClashYuer · Stop Unconfirmed")
         case .stopped, .stopping, .failed:
             return hasCoreInstallation
                 ? L10n.tr(language, "ClashYuer · 未运行", "ClashYuer · Stopped")
@@ -506,8 +508,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 symbol: "cpu", action: #selector(menuOpenCore)))
 
         let hasCore = state.selectedInstallation != nil
+        let stopUnconfirmed = state.coreState.isStopUnconfirmed
         let (restartTitle, restartSymbol): (String, String) =
-            if !hasCore {
+            if stopUnconfirmed {
+                (state.tr("重试停止内核", "Retry Stopping Core"), "stop")
+            } else if !hasCore {
                 state.coreUpgrader.isDownloading
                     ? (state.tr("正在下载内核…", "Downloading Core…"), "arrow.down.circle")
                     : (state.tr("未安装内核", "No Core Installed"), "exclamationmark.circle")
@@ -519,7 +524,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         menu.addItem(
             makeItem(
                 restartTitle, symbol: restartSymbol, action: #selector(menuRestartCore),
-                enabled: hasCore && state.selectedSubscription != nil && !busy))
+                enabled: (stopUnconfirmed || (hasCore && state.selectedSubscription != nil)) && !busy))
 
         menu.addItem(.separator())
         menu.addItem(
@@ -571,7 +576,25 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
     @objc private func menuClearDNSCache() { Task { await state.clearDNSCache() } }
     @objc private func menuClearFakeIPCache() { Task { await state.clearFakeIPCache() } }
-    @objc private func menuRestartCore() { Task { await state.restartCore() } }
+    @objc private func menuRestartCore() {
+        presentWindowAfterMenuDismiss { [weak self] _ in
+            guard let self else { return }
+            Task {
+                await NativeErrorContext.$window.withValue(WeakWindowBox()) {
+                    if self.state.coreState.isStopUnconfirmed {
+                        if let error = await self.state.stopCore(showErrorToast: false),
+                            error != CoreOperationCoordinator.abortedSyncError,
+                            !self.state.isPresentedCoreFailure(error)
+                        {
+                            self.state.presentNativeError(error)
+                        }
+                    } else {
+                        await self.state.restartCore()
+                    }
+                }
+            }
+        }
+    }
     @objc private func menuOpenRouting() { presentWindowAfterMenuDismiss { $0.show(.routing) } }
     @objc private func menuOpenConnections() { presentWindowAfterMenuDismiss { $0.show(.connections) } }
     @objc private func menuOpenLogs() { presentWindowAfterMenuDismiss { $0.show(.logs) } }

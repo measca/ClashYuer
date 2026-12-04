@@ -3,6 +3,20 @@ import ClashYuerHelperProtocol
 import Darwin
 import Foundation
 
+enum SubscriptionRefreshTrigger: Equatable, Sendable {
+    case manual, scheduled
+}
+
+enum SubscriptionRefreshOutcome: Equatable, Sendable {
+    case updated, skipped, cancelled
+    case failed(String)
+
+    var error: String? {
+        if case .failed(let message) = self { return message }
+        return nil
+    }
+}
+
 extension AppState {
     // MARK: - Subscriptions & Scheduler Wiring
 
@@ -14,43 +28,17 @@ extension AppState {
     func selectSubscription(_ id: UUID, showErrorToast: Bool = true) async -> String? {
         guard !isShuttingDown, !coreOps.stopRequested else { return nil }
         guard id != selectedSubscriptionID, subscriptions.contains(where: { $0.id == id }) else { return nil }
-        let wasStopped = !coreState.isRunning && !coreOps.isLocked
-        let recovery = CoreRecoveryPoint(state: self)
-        let previous = selectedSubscriptionID
-        let completedStop = coreOps.completedStopGeneration
         proxySession.cancelActiveTasks()
         selectedSubscriptionID = id
         saveData()
         guard selectedInstallation != nil else { return nil }
         let allowHotReload = settings.general.hotReloadOnSubscriptionSwitch
-        let closeOnHotReload = allowHotReload && settings.general.closeConnectionsOnHotReload
-        let err = await performCoreStartOrSync(
+        let error = await performCoreStartOrSync(
             skipIfUnchanged: false,
-            stopCurrentOnFailure: false,
             allowHotReload: allowHotReload,
-            closeConnectionsOnHotReload: closeOnHotReload,
+            closeConnectionsOnHotReload: allowHotReload && settings.general.closeConnectionsOnHotReload,
             showErrorToast: showErrorToast)
-        if err == CoreOperationCoordinator.abortedSyncError {
-            await coreOps.waitForStopCompletion()
-            if !isShuttingDown, coreOps.completedStopGeneration == completedStop, selectedSubscriptionID == id
-            {
-                selectedSubscriptionID = coreState.runningInfo?.subscriptionID ?? previous
-                saveData()
-            }
-            return nil
-        }
-        if let err, selectedSubscriptionID == id, !isShuttingDown, !coreOps.stopRequested {
-            if wasStopped, coreState.runningInfo?.subscriptionID == id, let failure = await stopCore(),
-                coreState.isRunning
-            {
-                return err + "\n" + failure
-            }
-            guard selectedSubscriptionID == id else { return err }
-            selectedSubscriptionID = previous
-            saveData()
-            return await recovery.recover(after: err, in: self, restoreChangedConfig: true)
-        }
-        return err
+        return error == CoreOperationCoordinator.abortedSyncError ? nil : error
     }
 
     static func normalizedNonEmpty(_ raw: String?) -> String? {
@@ -150,22 +138,18 @@ extension AppState {
 
     private enum SubscriptionCommitOutcome {
         case committed(name: String)
-        case skippedOrAborted
+        case cancelled
         case syncFailed(String)
     }
 
-    private func withSubscriptionBackupRollback(
+    private func commitSubscriptionChange(
         id: UUID, replacementYAML: String?,
         silentSync: Bool, showErrorToast: Bool,
-        persistSyncErrorOnRollback: Bool,
-        previousSHARequiringSync: String?,
         applyMetadata: @escaping @MainActor (_ current: inout Subscription, _ previous: Subscription) -> Void
     ) async throws -> SubscriptionCommitOutcome {
         try Task.checkCancellation()
-        let recovery = CoreRecoveryPoint(state: self)
         let stopGeneration = coreOps.stopGeneration
-        // The caller holds the subscription's lock until this task finishes. Editing may cancel
-        // the fetch, but must never detach an in-flight core sync from its disk rollback.
+        // The subscription lock stays held through disk confirmation and core synchronization.
         return try await Task { @MainActor in
             let backup: AppStorage.SubscriptionBackup =
                 if let replacementYAML {
@@ -186,71 +170,45 @@ extension AppState {
             let previousRecord = subscriptions[latestIdx]
             applyMetadata(&subscriptions[latestIdx], previousRecord)
             let submitted = subscriptions[latestIdx]
-            let syncError: String?
-            var metadataCommitted = false
             do {
                 try await coreOps.settingsGate.withLock {
                     try await storage.saveStateConfirmed(persistableData)
                 }
-                metadataCommitted = true
-                syncError =
-                    isActiveOrStartingSubscription(id)
-                    ? await syncRunningCoreIfNeeded(silent: silentSync, showErrorToast: showErrorToast) : nil
             } catch {
-                syncError = error.localizedDescription
-            }
-            let interrupted =
-                metadataCommitted
-                && (syncError == CoreOperationCoordinator.abortedSyncError
-                    || stopGeneration != coreOps.stopGeneration
-                    || coreOps.stopRequested || isShuttingDown)
-            if interrupted {
-                await coreOps.waitForStopCompletion()
-                guard !isShuttingDown, let previousSHARequiringSync, let running = coreState.runningInfo,
-                    running.subscriptionID == id, running.compiledSHA256 == previousSHARequiringSync
-                else {
-                    storage.removeSubscriptionBackup(backup)
-                    return .skippedOrAborted
-                }
-            }
-            if interrupted || syncError != nil {
-                let syncErr = syncError ?? CoreOperationCoordinator.abortedSyncError
+                let failure = error.localizedDescription
                 do {
                     try await storage.restoreSubscriptionBackupAsync(backup, id: id)
-                } catch {
-                    throw AppError.storage("\(syncErr)\n\(error.localizedDescription)")
-                }
-                guard let rollbackIdx = subscriptions.firstIndex(where: { $0.id == id }) else {
-                    return .skippedOrAborted
-                }
-                var restored = previousRecord.rebasingBindings(
-                    from: submitted.enabledOverrideIDs, onto: subscriptions[rollbackIdx], in: overrides)
-                restored.selectedNodes = subscriptions[rollbackIdx].selectedNodes
-                if persistSyncErrorOnRollback && metadataCommitted && !interrupted {
-                    restored.lastError = syncErr
-                }
-                subscriptions[rollbackIdx] = restored
-                var failure = syncErr
-                var rollbackSaveFailed = false
-                do {
-                    try await coreOps.settingsGate.withLock {
-                        try await storage.saveStateConfirmed(persistableData)
+                    if let index = subscriptions.firstIndex(where: { $0.id == id }) {
+                        var restored = previousRecord.rebasingBindings(
+                            from: submitted.enabledOverrideIDs, onto: subscriptions[index], in: overrides)
+                        restored.selectedNodes = subscriptions[index].selectedNodes
+                        subscriptions[index] = restored
+                        try await coreOps.settingsGate.withLock {
+                            try await storage.saveStateConfirmed(persistableData)
+                        }
                     }
                 } catch {
-                    rollbackSaveFailed = true
-                    if error.localizedDescription != syncErr { failure += "\n" + error.localizedDescription }
+                    throw AppError.storage([failure, error.localizedDescription].joined(separator: "\n"))
                 }
-                if metadataCommitted && !interrupted {
-                    failure = await recovery.recover(after: failure, in: self, restoreChangedConfig: true)
-                }
-                if !metadataCommitted || rollbackSaveFailed { throw AppError.storage(failure) }
-                if interrupted { throw CancellationError() }
-                if stopGeneration != coreOps.stopGeneration || isShuttingDown {
-                    return .skippedOrAborted
-                }
-                return .syncFailed(failure)
+                throw AppError.storage(failure)
             }
+
             storage.removeSubscriptionBackup(backup)
+            guard !isShuttingDown, !coreOps.stopRequested, stopGeneration == coreOps.stopGeneration else {
+                return .cancelled
+            }
+            if isActiveOrStartingSubscription(id),
+                let error = await syncRunningCoreIfNeeded(
+                    silent: silentSync, showErrorToast: showErrorToast)
+            {
+                if error == CoreOperationCoordinator.abortedSyncError { return .cancelled }
+                if let index = subscriptions.firstIndex(where: { $0.id == id }) {
+                    subscriptions[index].lastError = error
+                    saveData()
+                }
+                return .syncFailed(error)
+            }
+            guard !isShuttingDown, stopGeneration == coreOps.stopGeneration else { return .cancelled }
             return .committed(name: submitted.name)
         }.value
     }
@@ -338,9 +296,8 @@ extension AppState {
                 return (existingRaw, nil, loadedOverrides)
             }.value
 
-        var previousSHARequiringSync: String?
         if isActiveOrStartingSub, let install = selectedInstallation, !candidateYAML.isEmpty {
-            previousSHARequiringSync = try await prevalidateAndCacheCandidate(
+            try await prevalidateAndCacheCandidate(
                 installation: install,
                 subscriptionID: updated.id,
                 subscriptionYAML: candidateYAML,
@@ -354,13 +311,11 @@ extension AppState {
             throw AppError.notFound("Subscription was deleted while updating.")
         }
 
-        let outcome = try await withSubscriptionBackupRollback(
+        let outcome = try await commitSubscriptionChange(
             id: targetID,
             replacementYAML: hasReplacement ? candidateYAML : nil,
             silentSync: false,
-            showErrorToast: false,
-            persistSyncErrorOnRollback: false,
-            previousSHARequiringSync: previousSHARequiringSync
+            showErrorToast: false
         ) { current, previousRecord in
             var record = updated.rebasingBindings(from: bindingBase, onto: previousRecord, in: self.overrides)
             if record.kind == .local { record.ageIdentityKey = nil }
@@ -399,47 +354,43 @@ extension AppState {
 
     @discardableResult
     func refreshSubscription(
-        _ id: UUID, notifyError: Bool = true, showErrorToast: Bool = true,
-        showSuccessToast: Bool = true,
-        fromScheduler: Bool = false
-    ) async -> String? {
-        guard !isShuttingDown, !refreshingSubscriptionIDs.contains(id) else { return nil }
-        guard let sub = subscriptions.first(where: { $0.id == id }) else { return nil }
-        guard sub.kind != .local || !fromScheduler else { return nil }
-        if notifyError { lastError = nil }
+        _ id: UUID, trigger: SubscriptionRefreshTrigger = .manual
+    ) async -> SubscriptionRefreshOutcome {
+        guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+        guard !refreshingSubscriptionIDs.contains(id),
+            let sub = subscriptions.first(where: { $0.id == id }),
+            sub.kind != .local || trigger == .manual
+        else { return .skipped }
         refreshingSubscriptionIDs.insert(id)
         defer {
             refreshingSubscriptionIDs.remove(id)
             coreOps.clearValidatedCompileIfMatching(subscriptionID: id)
         }
         return await subscriptionScheduler.runTrackedRefresh(id: id) { [weak self] in
-            guard let self else { return nil }
+            guard let self else { return .cancelled }
             do {
                 return try await subscriptionScheduler.withSubscriptionLock(id) {
-                    guard !isShuttingDown, let current = subscriptions.first(where: { $0.id == id }) else {
-                        return nil
-                    }
-                    if fromScheduler && !subscriptionScheduler.isDue(current) { return nil }
+                    guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+                    guard let current = subscriptions.first(where: { $0.id == id }) else { return .skipped }
+                    if trigger == .scheduled && !subscriptionScheduler.isDue(current) { return .skipped }
                     if current.kind == .local {
-                        return await reloadLocalSubscription(
-                            id, notifyError: notifyError, showErrorToast: showErrorToast,
-                            showSuccessToast: showSuccessToast)
+                        return await reloadLocalSubscription(id)
                     }
-                    guard let url = current.url else { return nil }
+                    guard let url = current.url else { return .skipped }
                     return await executeRefreshSubscription(
-                        id, initialSub: current, url: url, notifyError: notifyError,
-                        showErrorToast: showErrorToast, showSuccessToast: showSuccessToast,
-                        fromScheduler: fromScheduler)
+                        id, initialSub: current, url: url, trigger: trigger)
                 }
-            } catch { return nil }  // Only gate acquisition can throw here, on cancellation.
+            } catch {
+                return .cancelled
+            }
         }
     }
 
-    private func reloadLocalSubscription(
-        _ id: UUID, notifyError: Bool, showErrorToast: Bool, showSuccessToast: Bool
-    ) async -> String? {
+    private func reloadLocalSubscription(_ id: UUID) async -> SubscriptionRefreshOutcome {
+        let sequence = coreOps.lastStateSequence
+        let stopGeneration = coreOps.stopGeneration
         do {
-            guard let sub = subscriptions.first(where: { $0.id == id }) else { return nil }
+            guard let sub = subscriptions.first(where: { $0.id == id }) else { return .skipped }
             let isActive = isActiveOrStartingSubscription(id)
             let needAST = isActive && selectedInstallation != nil
             let storageRef = storage
@@ -456,17 +407,17 @@ extension AppState {
                     installation: install, subscriptionID: id, subscriptionYAML: body,
                     preparsedSubscription: parsed, overrideYAMLs: candidateOverrides, settings: settings)
             }
-            guard !isShuttingDown, let idx = subscriptions.firstIndex(where: { $0.id == id }) else {
-                return nil
+            guard !isShuttingDown, !Task.isCancelled, coreOps.stopGeneration == stopGeneration else {
+                return .cancelled
             }
+            guard let idx = subscriptions.firstIndex(where: { $0.id == id }) else { return .skipped }
             subscriptions[idx].updatedAt = Date()
             subscriptions[idx].lastError = nil
             let updatedName = subscriptions[idx].name
             saveData()
 
             if isActiveOrStartingSubscription(id),
-                let syncErr = await syncRunningCoreIfNeeded(
-                    silent: !notifyError, showErrorToast: showErrorToast)
+                let syncErr = await syncRunningCoreIfNeeded(showErrorToast: false)
             {
                 if let failIdx = subscriptions.firstIndex(where: { $0.id == id }),
                     syncErr != CoreOperationCoordinator.abortedSyncError
@@ -474,22 +425,30 @@ extension AppState {
                     subscriptions[failIdx].lastError = syncErr
                     saveData()
                 }
-                return syncErr == CoreOperationCoordinator.abortedSyncError ? nil : syncErr
+                return syncErr == CoreOperationCoordinator.abortedSyncError ? .cancelled : .failed(syncErr)
+            }
+            guard !isShuttingDown, !Task.isCancelled, coreOps.stopGeneration == stopGeneration else {
+                return .cancelled
             }
             appendLog(.info, "Reloaded local subscription '\(updatedName)'.")
-            if notifyError && showSuccessToast {
-                showToast(tr("已重新加载「\(updatedName)」", "Reloaded '\(updatedName)'."))
-            }
-            return nil
+            return .updated
         } catch {
-            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if error is CancellationError || (error as? AppError) == .cancelled || Task.isCancelled {
+                return .cancelled
+            }
+            let activeFailure =
+                coreState.runningInfo?.subscriptionID == id && selectedSubscriptionID == id
+                && stopGeneration == coreOps.stopGeneration && sequence == coreOps.lastStateSequence
+            let msg =
+                activeFailure
+                ? await failCoreIfCurrent(error, expectedSequence: sequence)
+                : (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if let idx = subscriptions.firstIndex(where: { $0.id == id }) {
                 subscriptions[idx].lastError = msg
                 saveData()
             }
-            if notifyError { return reportError(error, showToast: showErrorToast) }
-            appendLog(.error, msg)
-            return msg
+            if !activeFailure { appendLog(.error, msg) }
+            return msg == CoreOperationCoordinator.abortedSyncError ? .cancelled : .failed(msg)
         }
     }
 
@@ -497,11 +456,8 @@ extension AppState {
         _ id: UUID,
         initialSub sub: Subscription,
         url: URL,
-        notifyError: Bool,
-        showErrorToast: Bool,
-        showSuccessToast: Bool,
-        fromScheduler: Bool
-    ) async -> String? {
+        trigger: SubscriptionRefreshTrigger
+    ) async -> SubscriptionRefreshOutcome {
         var beganCommit = false
         do {
             let isRunningActive = isActiveOrStartingSubscription(id) && selectedInstallation != nil
@@ -516,31 +472,27 @@ extension AppState {
                 ageIdentityKey: sub.ageIdentityKey,
                 retainParsedMapping: isRunningActive)
 
-            guard !isShuttingDown, !Task.isCancelled,
-                let currentSub = subscriptions.first(where: { $0.id == id }), currentSub.url == url
-            else { return nil }
+            guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+            guard let currentSub = subscriptions.first(where: { $0.id == id }), currentSub.url == url
+            else { return .skipped }
 
-            var previousSHARequiringSync: String?
             if isActiveOrStartingSubscription(id), let install = selectedInstallation {
                 let candidateOverrides = try await loadEffectiveOverrideYAMLsAsync(for: currentSub)
-                previousSHARequiringSync = try await prevalidateAndCacheCandidate(
+                try await prevalidateAndCacheCandidate(
                     installation: install, subscriptionID: id, subscriptionYAML: fetched.yaml,
                     preparsedSubscription: fetched.parsedMapping, overrideYAMLs: candidateOverrides,
                     settings: settings)
             }
 
-            guard !isShuttingDown, !Task.isCancelled,
-                let verifySub = subscriptions.first(where: { $0.id == id }), verifySub.url == url
-            else { return nil }
+            guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+            guard subscriptions.first(where: { $0.id == id })?.url == url else { return .skipped }
 
             beganCommit = true
-            let outcome = try await withSubscriptionBackupRollback(
+            let outcome = try await commitSubscriptionChange(
                 id: id,
                 replacementYAML: fetched.yaml,
-                silentSync: !notifyError,
-                showErrorToast: showErrorToast,
-                persistSyncErrorOnRollback: true,
-                previousSHARequiringSync: previousSHARequiringSync
+                silentSync: trigger == .scheduled,
+                showErrorToast: false
             ) { current, _ in
                 current.updatedAt = Date()
                 current.lastError = nil
@@ -551,27 +503,25 @@ extension AppState {
                 }
             }
             switch outcome {
-            case .skippedOrAborted:
-                return nil
+            case .cancelled:
+                return .cancelled
             case .syncFailed(let syncError):
                 subscriptionScheduler.recordFailure(id: id)
-                if !fromScheduler { rescheduleSubscriptionTimerIfActive() }
-                return syncError
+                if trigger == .manual { rescheduleSubscriptionTimerIfActive() }
+                return .failed(syncError)
             case .committed(let updatedName):
                 subscriptionScheduler.recordSuccess(id: id)
                 appendLog(.info, "Refreshed subscription '\(updatedName)'.")
-                if !fromScheduler { rescheduleSubscriptionTimerIfActive() }
-                if notifyError && showSuccessToast {
-                    showToast(tr("已刷新「\(updatedName)」", "Refreshed '\(updatedName)'."))
-                }
-                return nil
+                if trigger == .manual { rescheduleSubscriptionTimerIfActive() }
+                return .updated
             }
         } catch {
-            if error is CancellationError || (!beganCommit && Task.isCancelled)
+            if error is CancellationError || (error as? AppError) == .cancelled
+                || (!beganCommit && Task.isCancelled)
                 || (error as? URLError)?.code == .cancelled
                 || isShuttingDown || !subscriptions.contains(where: { $0.id == id })
             {
-                return nil
+                return .cancelled
             }
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             subscriptionScheduler.recordFailure(id: id)
@@ -579,28 +529,27 @@ extension AppState {
                 subscriptions[currentIndex].lastError = msg
                 saveData()
             }
-            if !fromScheduler { rescheduleSubscriptionTimerIfActive() }
-            if notifyError { return reportError(error, showToast: showErrorToast) }
+            if trigger == .manual { rescheduleSubscriptionTimerIfActive() }
             appendLog(.error, msg)
-            return msg
+            return .failed(msg)
         }
     }
 
     @discardableResult
-    func refreshAllSubscriptions(
-        notifyError: Bool = true,
-        showErrorToast: Bool = true,
-        showSuccessToast: Bool = true
-    ) async -> String? {
+    func refreshAllSubscriptions() async -> SubscriptionRefreshOutcome {
         let remoteTargets = subscriptions.filter { $0.kind == .remote }.map { (id: $0.id, name: $0.name) }
-        let combined = await SubscriptionScheduler.runBoundedBatch(targets: remoteTargets) {
-            [weak self] id in
-            await self?.refreshSubscription(
-                id, notifyError: notifyError, showErrorToast: showErrorToast,
-                showSuccessToast: showSuccessToast)
+        var presentedFailure: String?
+        let result = await SubscriptionScheduler.runBoundedBatch(targets: remoteTargets) { [weak self] id in
+            guard let self else { return .cancelled }
+            let outcome = await self.refreshSubscription(id)
+            if let message = outcome.error, self.isPresentedCoreFailure(message) {
+                presentedFailure = message
+                return .cancelled
+            }
+            return outcome
         }
-        if let combined, notifyError { lastError = combined }
-        return combined
+        if let presentedFailure, result.error == nil { return .failed(presentedFailure) }
+        return result
     }
 
     @discardableResult
@@ -617,7 +566,6 @@ extension AppState {
         if wasRunningThisSub, subscriptions.allSatisfy({ $0.id == id }), let stopError = await stopCore() {
             return stopError
         }
-        let generation = coreOps.stopGeneration
         do {
             try await coreOps.settingsGate.withLock {
                 guard !isShuttingDown,
@@ -637,14 +585,7 @@ extension AppState {
                 }
             }
         } catch {
-            var message = error.localizedDescription
-            if wasRunningThisSub, !coreState.isRunning, !coreOps.stopRequested, !isShuttingDown,
-                generation == coreOps.stopGeneration, selectedSubscriptionID == id,
-                let restartError = await startCore(showErrorToast: false)
-            {
-                message += "\n" + restartError
-            }
-            return reportError(AppError.storage(message), showToast: showErrorToast)
+            return reportError(error, showToast: showErrorToast)
         }
         subscriptionScheduler.removeSubscriptionState(id: id)
         rescheduleSubscriptionTimerIfActive()
@@ -654,13 +595,12 @@ extension AppState {
             coreState.runningInfo?.subscriptionID == id, !isShuttingDown
         else { return nil }
         let err = await performCoreStartOrSync(
-            skipIfUnchanged: false, stopCurrentOnFailure: true, showErrorToast: showErrorToast)
+            skipIfUnchanged: false, showErrorToast: showErrorToast)
         return err == CoreOperationCoordinator.abortedSyncError ? nil : err
     }
 
     private func refreshDueSubscription(_ id: UUID) async {
-        _ = await refreshSubscription(
-            id, notifyError: false, showErrorToast: false, showSuccessToast: false, fromScheduler: true)
+        _ = await refreshSubscription(id, trigger: .scheduled)
     }
 
     func startSubscriptionScheduler() {
@@ -679,12 +619,10 @@ extension AppState {
 
     // MARK: - Candidate Prevalidation & Staged Overrides Commit
 
-    /// Returns the running config's fingerprint when the candidate still needs to be applied.
-    @discardableResult
     func prevalidateAndCacheCandidate(
         installation: CoreInstallation, subscriptionID: UUID, subscriptionYAML: String,
         preparsedSubscription: YAMLMapping? = nil, overrideYAMLs: [String], settings: AppSettings
-    ) async throws -> String? {
+    ) async throws {
         let ipv6Hint: Bool? =
             settings.tunEnabled
             ? await Task.detached(priority: .userInitiated) { MihomoTunIPv6.available() }.value
@@ -699,11 +637,6 @@ extension AppState {
                 subscriptionYAMLSHA256: AppStorage.sha256Hex(subscriptionYAML),
                 overrideYAMLs: overrideYAMLs, settings: settings, ipv6Available: ipv6Hint, compiled: compiled)
         }
-        guard let running = coreState.runningInfo, running.subscriptionID == subscriptionID,
-            !CoreManager.matchesRunningConfig(
-                running, compiled: compiled, installation: installation, subscriptionID: subscriptionID)
-        else { return nil }
-        return running.compiledSHA256
     }
 
     func orderedEnabledOverrideIDs(
@@ -712,7 +645,7 @@ extension AppState {
         knownIDs: Set<UUID>? = nil
     ) -> [UUID] {
         let valid = knownIDs ?? Set(overrides.map(\.id))
-        let globals = globalIDs ?? resolvedGlobalOverrideIDs
+        let globals = globalIDs ?? globalOverrideIDs
         var seen: Set<UUID> = []
         return (globals + subscription.enabledOverrideIDs).filter {
             valid.contains($0) && seen.insert($0).inserted

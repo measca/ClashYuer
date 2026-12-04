@@ -7,6 +7,8 @@ import UniformTypeIdentifiers
 private struct OverrideEditRequest: Identifiable {
     let id = UUID()
     let existing: OverrideDraftItem?
+    var initialYAMLText: String? = nil
+    var missingBody = false
 }
 
 private struct OverrideReferenceDetail: Identifiable {
@@ -141,10 +143,22 @@ private struct OverrideCatalogRowItem<Content: View>: View {
 struct OverridesSettingsPage: View {
     let state: AppState
     let draft: OverridesDraftModel
+    let onError: (String) -> Void
 
     @State private var editRequest: OverrideEditRequest?
     @State private var referenceDetail: OverrideReferenceDetail?
     @State private var removalRequest: OverrideRemovalRequest?
+
+    private func editOverride(_ entry: OverrideDraftItem) {
+        do {
+            let yaml = try draft.yamlForEditing(id: entry.id, storage: state.storage)
+            editRequest = OverrideEditRequest(existing: entry, initialYAMLText: yaml)
+        } catch AppError.notFound {
+            editRequest = OverrideEditRequest(existing: entry, missingBody: true)
+        } catch {
+            onError(state.reportError(error, showToast: false))
+        }
+    }
 
     private func locations(for id: UUID) -> [String] {
         var result: [String] = []
@@ -219,7 +233,7 @@ struct OverridesSettingsPage: View {
                         .help(state.tr("查看引用位置", "View override references"))
                         WindowIconButton(
                             symbol: "square.and.pencil", title: state.tr("编辑", "Edit"), size: 22
-                        ) { editRequest = OverrideEditRequest(existing: entry) }
+                        ) { editOverride(entry) }
                         WindowIconButton(
                             symbol: "trash", title: state.tr("删除", "Delete"), size: 22, destructive: true
                         ) {
@@ -254,7 +268,8 @@ struct OverridesSettingsPage: View {
         .sheet(item: $editRequest) { req in
             OverrideEditorSheet(
                 existing: req.existing,
-                initialYAMLText: req.existing.map { draft.yamlForEditing(id: $0.id, storage: state.storage) },
+                initialYAMLText: req.initialYAMLText,
+                missingBody: req.missingBody,
                 existingNames: Set(
                     draft.library.filter { $0.id != req.existing?.id }.map { $0.name.lowercased() }),
                 language: state.language
@@ -360,6 +375,7 @@ private struct OverrideReferencesSheet: View {
 private struct OverrideEditorSheet: View {
     let existing: OverrideDraftItem?
     let initialYAMLText: String?
+    let missingBody: Bool
     let existingNames: Set<String>
     let language: AppLanguage
     let onCommit: (String, String) -> Void
@@ -411,6 +427,15 @@ private struct OverrideEditorSheet: View {
                         : L10n.tr(language, "编辑覆写", "Edit Override")
                 )
                 .font(.system(size: 16, weight: .semibold))
+
+                if missingBody {
+                    Text(
+                        L10n.tr(
+                            language, "找不到覆写文件。填写 YAML 并保存即可重建。",
+                            "The override file is missing. Enter YAML and save to recreate it.")
+                    )
+                    .foregroundStyle(.secondary)
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 12) {

@@ -48,7 +48,7 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func complete(_ sender: Any?) {
-        // Suppress macOS English dictionary completion popup on Esc/F5 inside YAML/PAC code editors.
+        // Suppress macOS English dictionary completion popup on Esc/F5 inside YAML editors.
     }
 }
 

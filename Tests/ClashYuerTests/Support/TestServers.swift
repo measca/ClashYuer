@@ -131,7 +131,7 @@ actor GatedProxyPreferences: SystemProxyPreferences {
         appliedFields = fields
     }
 
-    func clearSystemProxy(force: Bool, timeoutSeconds: Double) throws {
+    func clearSystemProxy(timeoutSeconds: Double) throws {
         if failClear {
             failClear = false
             throw AppError.helper("Proxy restoration failed")
@@ -226,6 +226,53 @@ enum MockMihomoBinary {
         var warmupZeroMemoryFrame: Bool = false
         var warmupProxyListeners: Bool = false
         var scopedConnectionsMode: Bool = false
+    }
+
+    /// The Helper checks the registered process's real executable path.
+    static func writeNativeLauncher(script: URL, to url: URL) async throws {
+        let sourceURL = url.appendingPathExtension("c")
+        let source = """
+            #include <errno.h>
+            #include <signal.h>
+            #include <sys/wait.h>
+            #include <unistd.h>
+
+            static volatile sig_atomic_t worker;
+
+            static void forward(int signal_number) {
+                if (worker > 0) kill(worker, signal_number);
+            }
+
+            int main(int argc, char **argv) {
+                char *arguments[argc + 2];
+                arguments[0] = "/usr/bin/python3";
+                arguments[1] = \(String(reflecting: script.path));
+                for (int index = 1; index <= argc; ++index) arguments[index + 1] = argv[index];
+
+                signal(SIGTERM, forward);
+                signal(SIGINT, forward);
+                worker = fork();
+                if (worker == 0) {
+                    execv(arguments[0], arguments);
+                    _exit(127);
+                }
+                if (worker < 0) return 127;
+
+                int status;
+                while (waitpid(worker, &status, 0) < 0) {
+                    if (errno != EINTR) return 127;
+                }
+                return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            }
+            """
+        try source.write(to: sourceURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+        let compiled = try await SubprocessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/clang"),
+            arguments: [sourceURL.path, "-o", url.path])
+        guard compiled.exitCode == 0 else {
+            throw AppError.coreProcessFailed(String(decoding: compiled.stderr, as: UTF8.self))
+        }
     }
 
     static func write(to url: URL, options: Options = .init()) throws {
@@ -686,10 +733,19 @@ final class TestLoopbackHTTPServer: @unchecked Sendable {
 }
 
 extension AppState {
-    func installMockCoreOnFreePorts(options: MockMihomoBinary.Options = .init()) async throws {
+    func installMockCoreOnFreePorts(
+        options: MockMihomoBinary.Options = .init(), useNativeLauncher: Bool = false
+    ) async throws {
         try storage.ensureDirectories()
-        let binary = storage.rootURL.appendingPathComponent("mock-mihomo")
-        try MockMihomoBinary.write(to: binary, options: options)
+        let script = storage.rootURL.appendingPathComponent("mock-mihomo")
+        try MockMihomoBinary.write(to: script, options: options)
+        let binary: URL
+        if useNativeLauncher {
+            binary = storage.rootURL.appendingPathComponent("mock-mihomo-launcher")
+            try await MockMihomoBinary.writeNativeLauncher(script: script, to: binary)
+        } else {
+            binary = script
+        }
         settings.controller.port = try TestNet.freeLoopbackPort()
         settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
         try await installTestCoreBinary(url: binary)
@@ -702,11 +758,10 @@ extension AppState {
         let name = "mihomo-\(version).gz"
         server.setRoute("/" + name, body: data)
         let asset = CoreReleaseAsset(
-            id: version, name: name, downloadURL: server.url(for: "/" + name),
+            downloadURL: server.url(for: "/" + name),
             expectedSize: Int64(data.count), expectedSHA256: AppStorage.sha256Hex(data))
-        let release = CoreReleaseInfo(
-            engineID: "mihomo", version: version, repository: MihomoDriver.repository, assets: [asset])
-        return await coreUpgrader.installRelease(release, asset: asset, showErrorToast: false)
+        let release = CoreReleaseInfo(version: version, asset: asset)
+        return await coreUpgrader.installRelease(release, showErrorToast: false)
     }
 
     func installTestCoreBinary(url: URL) async throws {

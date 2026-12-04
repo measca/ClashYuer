@@ -39,9 +39,6 @@ public final class HelperState: Sendable {
         var disconnectRecoveryTimer: DispatchSourceTimer?
         var activeActivity: NSObjectProtocol?
         var isShuttingDown = false
-        var manualRecovery: (id: UUID, uid: uid_t)?
-        var recoveredProxy = false
-        var recoveredDNS = false
 
         func isIdle(scNetwork: any HelperSystemNetworkAdapting) -> Bool {
             activeConnections.isEmpty
@@ -155,7 +152,6 @@ public final class HelperState: Sendable {
         connectionID: UUID,
         clientUID: uid_t = Darwin.getuid()
     ) -> HelperReply {
-        var coreToTerminateSync: RegisteredCoreProcess?
         var supersededCoreAsync: RegisteredCoreProcess?
         let reply: HelperReply = withSerialState { s in
             guard !s.isShuttingDown else {
@@ -178,33 +174,29 @@ public final class HelperState: Sendable {
                 case .setSystemProxy(let fields):
                     try verifySameUIDOrUnowned(
                         s.proxyOwner?.uid, callerUID: clientUID, stage: "proxy.set")
-                    s.recoveredProxy = false
                     try scNetwork.setSystemProxy(fields)
                     s.proxyOwner = (connectionID, clientUID)
                     s.pendingProxyDisconnectClear = false
                     return .ok
 
-                case .clearSystemProxy(let force):
+                case .clearSystemProxy:
                     try verifySameUIDOrUnowned(
                         s.proxyOwner?.uid, callerUID: clientUID, stage: "proxy.clear")
-                    try clearNetworkPreferencesLocked(
-                        &s, proxy: true, dns: false, force: force, sweepProxy: force)
+                    try clearNetworkPreferencesLocked(&s, proxy: true, dns: false)
                     return .ok
 
                 case .setDNS(let servers):
                     try verifySameUIDOrUnowned(
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "dns.set")
-                    s.recoveredDNS = false
                     try scNetwork.setDNS(servers)
                     s.dnsOwner = (connectionID, clientUID)
                     s.pendingDNSDisconnectClear = false
                     return .ok
 
-                case .clearDNS(let force):
+                case .clearDNS:
                     try verifySameUIDOrUnowned(
                         s.dnsOwner?.uid, callerUID: clientUID, stage: "dns.clear")
-                    try clearNetworkPreferencesLocked(
-                        &s, proxy: false, dns: true, force: force, sweepDNS: force)
+                    try clearNetworkPreferencesLocked(&s, proxy: false, dns: true)
                     return .ok
 
                 case .registerCoreProcess(let pid, let binaryPath):
@@ -255,28 +247,6 @@ public final class HelperState: Sendable {
                     try tunCleanup.get()
                     return .ok
 
-                case .recoverNetwork(let id, let proxyOnly, let sweepProxy, let sweepDNS):
-                    try verifySameUIDOrUnowned(
-                        s.activeTun?.clientUID, callerUID: clientUID, stage: "restore")
-                    try verifySameUIDOrUnowned(
-                        s.proxyOwner?.uid, callerUID: clientUID, stage: "restore")
-                    try verifySameUIDOrUnowned(
-                        s.dnsOwner?.uid, callerUID: clientUID, stage: "restore")
-                    try verifySameUIDOrUnowned(
-                        s.registeredCore?.clientUID, callerUID: clientUID, stage: "restore")
-                    if s.manualRecovery?.id != id || s.manualRecovery?.uid != clientUID {
-                        s.manualRecovery = (id, clientUID)
-                        s.recoveredProxy = false
-                        s.recoveredDNS = false
-                    }
-                    try clearNetworkPreferencesLocked(
-                        &s, proxy: !s.recoveredProxy, dns: !proxyOnly && !s.recoveredDNS,
-                        force: true, sweepProxy: sweepProxy, sweepDNS: sweepDNS, manualRecovery: true)
-                    if !proxyOnly {
-                        coreToTerminateSync = s.registeredCore
-                        try closeTunAndUnregisterCoreLocked(&s)
-                    }
-                    return .ok
                 }
             } catch let error as CommittedNetworkSettingsError {
                 // Commit reached disk. Keep the originating lease even if live application or its
@@ -299,9 +269,6 @@ public final class HelperState: Sendable {
         }
         if let supersededCoreAsync {
             Self.terminateRegisteredCoreAsync(supersededCoreAsync)
-        }
-        if let coreToTerminateSync {
-            Self.terminateRegisteredCoreSync(coreToTerminateSync)
         }
         return reply
     }
@@ -340,12 +307,7 @@ public final class HelperState: Sendable {
                 }
 
                 let sessionID = UUID()
-                let opened: HelperOpenedTunDevice
-                do {
-                    opened = try tunOpener.open(device: plan.device)
-                } catch let fault as HelperFault where fault.code == .resourceOccupied && plan.device != nil {
-                    opened = try tunOpener.open(device: nil)
-                }
+                let opened = try tunOpener.open(device: plan.device)
 
                 guard let interface = try observeInterface(opened.name) else {
                     try? opened.handle.close()
@@ -431,14 +393,12 @@ public final class HelperState: Sendable {
     }
 
     private func clearNetworkPreferencesLocked(
-        _ s: inout State, proxy: Bool, dns: Bool, force: Bool = false, sweepProxy: Bool = false,
-        sweepDNS: Bool = false, manualRecovery: Bool = false
+        _ s: inout State, proxy: Bool, dns: Bool
     ) throws {
         var firstError: Error?
         if proxy {
             do {
-                try scNetwork.clearSystemProxy(force: force, sweep: sweepProxy)
-                if manualRecovery { s.recoveredProxy = true }
+                try scNetwork.clearSystemProxy()
                 s.proxyOwner = nil
                 s.pendingProxyDisconnectClear = false
             } catch {
@@ -450,8 +410,7 @@ public final class HelperState: Sendable {
         }
         if dns {
             do {
-                try scNetwork.clearDNS(force: force, sweep: sweepDNS)
-                if manualRecovery { s.recoveredDNS = true }
+                try scNetwork.clearDNS()
                 s.dnsOwner = nil
                 s.pendingDNSDisconnectClear = false
             } catch {
@@ -477,8 +436,7 @@ public final class HelperState: Sendable {
         let (coreToKill, activityToRelease): (RegisteredCoreProcess?, NSObjectProtocol?) = withSerialState {
             s in
             s.isShuttingDown = true
-            // Pass `force: false` on SIGTERM (reboot / service update) so manual or external VPN
-            // proxy/DNS changes are never clobbered; hold `activeActivity` until cleanup finishes.
+            // Keep the Helper alive through restoration of its own settings and TUN state.
             let core = s.registeredCore
             try? closeTunAndUnregisterCoreLocked(&s)
             try? clearNetworkPreferencesLocked(&s, proxy: true, dns: true)
@@ -740,7 +698,7 @@ final class HelperConnectionHandler: NSObject, HelperXPCInterface, Sendable {
 
     func send(_ request: Data, reply: @escaping (Data) -> Void) {
         guard request.count <= HelperXPC.maximumFrameBytes,
-            let command = try? HelperXPC.decode(HelperCommand.self, from: request)
+            let command = try? HelperXPC.decodeRequest(HelperCommand.self, from: request)
         else {
             let err = HelperReply.failure(
                 HelperFault(code: .invalidInput, stage: "xpc", message: "Malformed command."))
@@ -753,7 +711,7 @@ final class HelperConnectionHandler: NSObject, HelperXPCInterface, Sendable {
 
     func openTun(_ planData: Data, reply: @escaping (Data, FileHandle?) -> Void) {
         guard planData.count <= HelperXPC.maximumFrameBytes,
-            let plan = try? HelperXPC.decode(HelperTunNetworkPlan.self, from: planData)
+            let plan = try? HelperXPC.decodeRequest(HelperTunNetworkPlan.self, from: planData)
         else {
             let err = HelperReply.failure(
                 HelperFault(code: .invalidInput, stage: "xpc", message: "Malformed TUN plan."))

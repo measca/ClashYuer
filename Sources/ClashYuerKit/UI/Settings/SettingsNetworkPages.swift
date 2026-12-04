@@ -443,80 +443,22 @@ struct TunSettingsPage: View {
 struct SystemProxySettingsPage: View {
     let state: AppState
     @Binding var draft: SystemProxySettings
-    let pacDraft: PACScriptDraftModel
     var onPendingInputChange: ((String, Bool) -> Void)? = nil
-    @State private var localPACScript: String = ""
 
     var body: some View {
         Form {
-            Section(state.tr("代理设置", "Proxy Mode")) {
-                Picker(state.tr("系统代理模式", "System Proxy Mode"), selection: $draft.mode) {
-                    Text(state.tr("手动代理", "Manual Proxy")).tag(ProxyMode.manual)
-                    Text("PAC").tag(ProxyMode.pac)
-                }
-                .pickerStyle(.menu).frame(height: SettingsFormMetrics.rowContentHeight)
-            }
-
-            if draft.mode == .manual {
-                AddressListSection(
-                    title: state.tr("绕过系统代理", "Bypass System Proxy"),
-                    itemName: state.tr("绕过地址", "bypass address"),
-                    hint: state.tr(
-                        "这些域名与地址直接连接。拖动条目可调整顺序。",
-                        "These domains and addresses connect directly. Drag items to reorder."),
-                    presets: SystemProxySettings.defaultBypass, addresses: $draft.bypass,
-                    language: state.language,
-                    onPendingInputChange: { onPendingInputChange?("systemProxy.bypass", $0) })
-            } else {
-                Section {
-                    if let error = pacDraft.loadError {
-                        Text(error).textSelection(.enabled)
-                        HStack {
-                            Button(state.tr("在访达中显示文件", "Show in Finder")) {
-                                NSWorkspace.shared.activateFileViewerSelecting([state.storage.pacFileURL])
-                            }
-                            Button(state.tr("重新读取", "Reload")) { pacDraft.loadIfNeeded(from: state.storage) }
-                        }
-                    } else {
-                        NativeYAMLEditor(text: $localPACScript, syntax: .javascript, drawsBackground: false)
-                            .frame(height: 274).padding(-6)
-                    }
-                } header: {
-                    HStack {
-                        Text(state.tr("PAC 脚本", "PAC Script"))
-                        Spacer()
-                        Button {
-                            pacDraft.resetToDefault()
-                            localPACScript = pacDraft.currentScript
-                        } label: {
-                            Label(
-                                state.tr("恢复默认", "Reset Default"), systemImage: "arrow.counterclockwise")
-                        }
-                        .buttonStyle(WindowActionStyle.section)
-                        .disabled(pacDraft.isDefault).fixedSize()
-                    }
-                } footer: {
-                    Text(
-                        state.tr(
-                            "脚本中的 %proxy-host%、%proxy-chain% 和 %mixed-port% 会自动替换为当前监听端口，点击右上角保存后校验并生效。",
-                            "Placeholders %proxy-host%, %proxy-chain%, and %mixed-port% are substituted automatically. Click Save to validate and apply."
-                        )
-                    )
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            AddressListSection(
+                title: state.tr("绕过系统代理", "Bypass System Proxy"),
+                itemName: state.tr("绕过地址", "bypass address"),
+                hint: state.tr(
+                    "这些域名与地址直接连接。拖动条目可调整顺序。",
+                    "These domains and addresses connect directly. Drag items to reorder."),
+                presets: SystemProxySettings.defaultBypass, addresses: $draft.bypass,
+                language: state.language,
+                onPendingInputChange: { onPendingInputChange?("systemProxy.bypass", $0) })
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .onAppear {
-            pacDraft.loadIfNeeded(from: state.storage)
-            localPACScript = pacDraft.currentScript
-        }
-        .onChange(of: pacDraft.externalRevision) { _, _ in
-            if localPACScript != pacDraft.currentScript { localPACScript = pacDraft.currentScript }
-        }
-        .onChange(of: localPACScript) { _, newValue in pacDraft.updateFromEditor(newValue) }
     }
 }
 
@@ -526,7 +468,7 @@ struct NetworkRecoverySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var restoring = false
     @State private var completed = false
-    @State private var errorMessage: String?
+    @State private var errorWindow = WeakWindowBox()
 
     private var helperStatusText: String {
         switch state.helperState.status {
@@ -545,8 +487,8 @@ struct NetworkRecoverySheet: View {
                     .font(.system(size: 16, weight: .semibold))
                 Text(
                     state.tr(
-                        "如果异常退出后系统代理或虚拟网卡 DNS 仍处于残留状态，可在此一键清理并恢复系统默认网络配置。",
-                        "If system proxy or TUN DNS settings remain applied after an unexpected exit, restore them cleanly to macOS defaults."
+                        "如果异常退出后 ClashYuer 接管的系统代理或 DNS 仍未恢复，可在此重试清理。",
+                        "Retry restoring proxy or DNS settings still managed by ClashYuer after an unexpected exit."
                     )
                 )
                 .font(.system(size: 12)).foregroundStyle(.secondary)
@@ -588,14 +530,10 @@ struct NetworkRecoverySheet: View {
 
                 if completed {
                     Label(
-                        state.tr("已成功恢复系统代理与网络配置。", "System proxy and TUN network state restored."),
+                        state.tr("已恢复 ClashYuer 管理的网络设置。", "ClashYuer-managed network settings restored."),
                         systemImage: "checkmark.circle.fill"
                     )
                     .font(.system(size: 12)).foregroundStyle(.green)
-                } else if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.circle.fill")
-                        .font(.system(size: 12)).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 24).padding(.top, 24)
@@ -607,13 +545,19 @@ struct NetworkRecoverySheet: View {
                 Button(role: .destructive) {
                     restoring = true
                     completed = false
-                    errorMessage = nil
                     Task {
-                        let err = await state.restoreSystemNetwork(
-                            showErrorToast: false, showSuccessToast: false)
-                        state.refreshHelperStatus()
-                        restoring = false
-                        if let err, !err.isEmpty { errorMessage = err } else { completed = true }
+                        await NativeErrorContext.$window.withValue(errorWindow) {
+                            let error = await state.restoreSystemNetwork(
+                                showErrorToast: false, showSuccessToast: false)
+                            state.refreshHelperStatus()
+                            restoring = false
+                            if let error {
+                                state.presentNativeError(
+                                    error, title: state.tr("系统网络恢复失败", "Network Recovery Failed"))
+                            } else {
+                                completed = true
+                            }
+                        }
                     }
                 } label: {
                     Text(state.tr("立即恢复网络", "Restore Network"))
@@ -624,6 +568,7 @@ struct NetworkRecoverySheet: View {
         }
         .frame(width: 480, height: 350)
         .background(Color(nsColor: .textBackgroundColor))
+        .background(HostWindowReader(box: errorWindow))
         .interactiveDismissDisabled(restoring)
         .onAppear { state.refreshHelperStatus() }
     }

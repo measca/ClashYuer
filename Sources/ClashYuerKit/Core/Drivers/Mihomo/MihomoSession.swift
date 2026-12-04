@@ -642,21 +642,7 @@ final class MihomoSession: Sendable {
                     client.close()
                 }
                 do {
-                    do {
-                        try await client.connect(timeoutSeconds: 10)
-                    } catch {
-                        if !Task.isCancelled, (error as? AppError) != .cancelled,
-                            (error as? AppError)?.httpStatusCode == nil,
-                            let self, !self.state.withLock({ $0.isClosed })
-                        {
-                            do {
-                                _ = try await self.version()
-                            } catch let apiErr as AppError where apiErr.httpStatusCode != nil {
-                                throw apiErr
-                            } catch {}
-                        }
-                        throw error
-                    }
+                    try await client.connect(timeoutSeconds: 10)
                     while !Task.isCancelled {
                         let messageData = try await client.receiveMessage()
                         do {

@@ -17,7 +17,6 @@ struct SettingsWindowView: View {
     @Environment(\.featureWindowActions) private var windowActions
 
     @State private var draft: AppSettings = .init()
-    @State private var pacDraft = PACScriptDraftModel()
     @State private var overridesDraft = OverridesDraftModel()
     @State private var didLoadDraft = false
     @State private var closeGuard = SettingsCloseGuardState()
@@ -25,7 +24,7 @@ struct SettingsWindowView: View {
     @State private var isSaving = false
     @State private var isCommittingSettings = false
     @State private var savedFeedback = TransientFeedback()
-    @State private var presentedError: String?
+    @State private var errorWindow = WeakWindowBox()
     @State private var rawFieldTexts: [SettingsValidationField: String] = [:]
     @State private var rawFieldErrors: [SettingsValidationField: String] = [:]
     @State private var pendingAddressEditors: [String: SettingsTab] = [:]
@@ -57,12 +56,7 @@ struct SettingsWindowView: View {
         var result: Set<SettingsTab> = []
         if draft.general != saved.general || draft.proxy != saved.proxy { result.insert(.general) }
         if draft.tun != saved.tun { result.insert(.tun) }
-        if draft.systemProxy.mode != saved.systemProxy.mode
-            || draft.systemProxy.bypass != saved.systemProxy.bypass
-            || pacDraft.isDirty
-        {
-            result.insert(.systemProxy)
-        }
+        if draft.systemProxy.bypass != saved.systemProxy.bypass { result.insert(.systemProxy) }
         if overridesDraft.isDirty { result.insert(.overrides) }
         if draft.geo != saved.geo { result.insert(.resources) }
         if draft.controller != saved.controller { result.insert(.controller) }
@@ -220,24 +214,17 @@ struct SettingsWindowView: View {
             if draft.proxy == oldValue.proxy { draft.proxy = newValue.proxy }
             if draft.tun == oldValue.tun { draft.tun = newValue.tun }
             draft.systemProxy.enabled = newValue.systemProxy.enabled
-            if draft.systemProxy.mode == oldValue.systemProxy.mode {
-                draft.systemProxy.mode = newValue.systemProxy.mode
-            }
             if draft.systemProxy.bypass == oldValue.systemProxy.bypass {
                 draft.systemProxy.bypass = newValue.systemProxy.bypass
             }
             if draft.geo == oldValue.geo { draft.geo = newValue.geo }
             if draft.controller == oldValue.controller { draft.controller = newValue.controller }
         }
-        .localErrorAlert(state: state, presentedError: $presentedError)
+        .background(HostWindowReader(box: errorWindow))
     }
 
     private func loadLazyTabStateIfNeeded(for tab: SettingsTab) {
-        switch tab {
-        case .systemProxy: pacDraft.loadIfNeeded(from: state.storage)
-        case .overrides: overridesDraft.loadIfNeeded(from: state)
-        default: break
-        }
+        if tab == .overrides { overridesDraft.loadIfNeeded(from: state) }
     }
 
     private func syncCloseGuardState() {
@@ -292,7 +279,10 @@ struct SettingsWindowView: View {
     }
 
     private func presentLocalError(_ message: String) {
-        if !message.isEmpty { presentedError = message }
+        guard !message.isEmpty, message != CoreOperationCoordinator.abortedSyncError,
+            !state.isPresentedCoreFailure(message)
+        else { return }
+        NativeErrorContext.$window.withValue(errorWindow) { state.presentNativeError(message) }
     }
 
     private func presentLocalError(_ error: Error) {
@@ -323,10 +313,9 @@ struct SettingsWindowView: View {
             SystemProxySettingsPage(
                 state: state,
                 draft: $draft.systemProxy,
-                pacDraft: pacDraft,
                 onPendingInputChange: { setPendingAddressInput(id: $0, tab: .systemProxy, pending: $1) })
         case .overrides:
-            OverridesSettingsPage(state: state, draft: overridesDraft)
+            OverridesSettingsPage(state: state, draft: overridesDraft, onError: presentLocalError)
         case .resources:
             ResourcesSettingsPage(
                 state: state,
@@ -450,7 +439,9 @@ struct SettingsWindowView: View {
                         isPresented: $showingValidationPopover)
                 }
                 Button {
-                    state.coreOps.startSettingsWindowSave { await commitAllDirtyTabs() }
+                    state.coreOps.startSettingsWindowSave {
+                        await NativeErrorContext.$window.withValue(errorWindow) { await commitAllDirtyTabs() }
+                    }
                 } label: {
                     Text(saveButtonTitle).contentTransition(.opacity)
                 }
@@ -490,13 +481,11 @@ struct SettingsWindowView: View {
         candidate.general = draft.general
         candidate.proxy = draft.proxy
         candidate.tun = draft.tun
-        candidate.systemProxy.mode = draft.systemProxy.mode
         candidate.systemProxy.bypass = draft.systemProxy.bypass
         candidate.geo = draft.geo
         candidate.controller = draft.controller
 
         let settingsChanged = candidate != previous
-        let submittedPAC = pacDraft.isDirty ? pacDraft.currentScript : nil
         let overridesChanged = overridesDraft.isDirty
 
         if settingsChanged {
@@ -576,16 +565,14 @@ struct SettingsWindowView: View {
                 current = candidate
             },
             forceCoreSync: stagedOverrides?.activeOverridesChanged ?? false,
-            pacScript: submittedPAC,
             showErrorToast: false,
             showSavedToast: false, fromSettingsWindow: true,
             rollbackStagedChanges: { await rollbackChanges(stagedOverrides) })
         state.coreOps.pendingValidatedCompile = nil
 
         if let err = syncErr {
-            if err != CoreOperationCoordinator.abortedSyncError { presentLocalError(err) }
+            presentLocalError(err)
         } else {
-            if let submittedPAC { pacDraft.markSaved(submittedPAC) }
             if let stagedOverrides { overridesDraft.markSaved(stagedOverrides.editedYAML, from: state) }
             if !hasPendingEdits { savedFeedback.trigger() }
         }

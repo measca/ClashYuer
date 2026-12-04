@@ -192,15 +192,13 @@ final class ProxySessionStore {
         else { return }
         // Providers can become ready after startup without any further popover interaction.
         replayRetryTask = Task { @MainActor [weak self] in
-            var delay = 1
-            while !Task.isCancelled {
+            for delay in [1, 3, 10] {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard let self, self.pendingReplayGroups?.isEmpty != true,
                     self.state?.coreState.runningInfo?.subscriptionID == subscriptionID
                 else { return }
                 await self.refresh()
                 if self.pendingReplayGroups?.isEmpty == true { return }
-                delay = min(delay * 2, 300)
             }
         }
     }

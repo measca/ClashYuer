@@ -46,38 +46,6 @@ enum HelperPrompt: Equatable, Sendable {
         }
     }
 
-    static func tunEnableFailed(
-        errText: String?,
-        restoredNormalProxy: Bool,
-        language: AppLanguage
-    ) -> HelperPrompt {
-        func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
-        let isConflict =
-            errText.map {
-                $0.localizedCaseInsensitiveContains("already present")
-                    || $0.localizedCaseInsensitiveContains("resourceOccupied")
-                    || $0.localizedCaseInsensitiveContains("tunnel interface")
-            } ?? false
-        let friendlyMsg: String
-        if isConflict {
-            friendlyMsg =
-                restoredNormalProxy
-                ? tr(
-                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。已自动恢复常规代理运行。",
-                    "Another proxy or VPN TUN interface is already active. Please disable it first. Restored normal proxy mode."
-                )
-                : tr(
-                    "检测到其他代理或 VPN 的 TUN 虚拟网卡正在运行，请先关闭后再启用。",
-                    "Another proxy or VPN TUN interface is already active. Please disable it first.")
-        } else {
-            let base = errText ?? tr("未知错误", "Unknown error")
-            friendlyMsg =
-                restoredNormalProxy
-                ? tr("\(base)，已自动恢复常规代理运行。", "\(base). Restored normal proxy mode.")
-                : base
-        }
-        return .error(title: tr("无法启用 TUN", "Failed to Enable TUN"), message: friendlyMsg)
-    }
 }
 
 struct HelperInstallState: Equatable, Sendable {
@@ -86,7 +54,6 @@ struct HelperInstallState: Equatable, Sendable {
     var hasInstalledLocal = false
     var isBusy = false
     var isRecoveryBusy = false
-    var recoveryNeedsSave = false
     var lastPrompt: HelperPrompt?
     var testingReadyOverride: Bool?
 
@@ -115,6 +82,7 @@ struct HelperPromptPresentation: Identifiable {
     let secondaryTitle: String?
     weak var anchorWindow: NSWindow?
     let onPrimary: @MainActor () -> Void
+    var copyMessage = false
 
     static func make(
         for prompt: HelperPrompt,
@@ -152,10 +120,11 @@ struct HelperPromptPresentation: Identifiable {
                 alertStyle: .warning,
                 title: errTitle,
                 message: errMessage,
-                primaryTitle: tr("好", "OK"),
-                secondaryTitle: nil,
+                primaryTitle: tr("确认", "OK"),
+                secondaryTitle: tr("复制错误", "Copy Error"),
                 anchorWindow: anchorWindow,
-                onPrimary: {})
+                onPrimary: {},
+                copyMessage: true)
         }
     }
 }
@@ -198,27 +167,31 @@ struct HostWindowReader: NSViewRepresentable {
     }
 }
 
-/// Presents either a window-attached native sheet or a standalone non-blocking native `NSAlert`
-/// decoupled from Popover/app deactivation when `AppState` emits `onHelperPrompt`.
+enum NativeErrorContext {
+    @TaskLocal static var window: WeakWindowBox?
+}
+
+/// Presents native sheets and standalone alerts for Helper prompts and operation failures.
 @MainActor
 final class HelperPromptController: NSObject, NSWindowDelegate {
     private let state: AppState
+    private let pasteboard: NSPasteboard
     private var activeAlert: NSAlert?
-    private var onPrimaryAction: (@MainActor () -> Void)?
-    private var onDismiss: (@MainActor () -> Void)?
+    private var presentation: HelperPromptPresentation?
+    private var pendingErrors: [HelperPromptPresentation] = []
     private var escapeKeyMonitor: Any?
-    private var isPresentingPrompt = false
     private var active = false
 
     var panelWindow: NSWindow? {
-        guard let win = activeAlert?.window, win.isVisible else { return nil }
-        return win
+        guard let window = activeAlert?.window, window.isVisible else { return nil }
+        return window
     }
 
     var presentedAlertForTesting: NSAlert? { activeAlert }
 
-    init(state: AppState) {
+    init(state: AppState, pasteboard: NSPasteboard = .general) {
         self.state = state
+        self.pasteboard = pasteboard
         super.init()
     }
 
@@ -228,13 +201,24 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
         state.onHelperPrompt = { [weak self] prompt, anchorWindow in
             self?.present(prompt, anchorWindow: anchorWindow)
         }
+        state.onNativeError = { [weak self] title, message, source in
+            let anchor = source == nil ? Self.foregroundFeatureWindow : source?.value
+            self?.present(.error(title: title, message: message), anchorWindow: anchor)
+        }
     }
 
     func shutdown() {
         active = false
         state.onHelperPrompt = nil
-        isPresentingPrompt = false
+        state.onNativeError = nil
+        pendingErrors.removeAll()
         closeSilently()
+    }
+
+    private static var foregroundFeatureWindow: NSWindow? {
+        guard NSApp.isActive, var window = NSApp.keyWindow else { return nil }
+        while let parent = window.sheetParent { window = parent }
+        return window is FeatureWindow ? window : nil
     }
 
     static func targetAlertOrigin(alertSize: NSSize, visibleFrame: NSRect) -> NSPoint {
@@ -249,22 +233,37 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
     }
 
     func present(_ rawPrompt: HelperPrompt, anchorWindow: NSWindow? = nil) {
-        guard active, !isPresentingPrompt else { return }
+        guard active else { return }
         let prompt = HelperPromptPresentation.make(
             for: rawPrompt, language: state.language, anchorWindow: anchorWindow)
-        isPresentingPrompt = true
+        guard presentation == nil else {
+            if prompt.copyMessage { pendingErrors.append(prompt) }
+            return
+        }
+        present(prompt)
+    }
 
-        if let window = prompt.anchorWindow, window.isVisible {
-            closeSilently()
-            let alert = makeConfiguredAlert(for: prompt)
-            alert.beginSheetModal(for: window) { [weak self] response in
-                Task { @MainActor [weak self] in
-                    self?.isPresentingPrompt = false
-                    if response == .alertFirstButtonReturn { prompt.onPrimary() }
-                }
+    private func present(_ prompt: HelperPromptPresentation) {
+        let alert = makeConfiguredAlert(for: prompt)
+        presentation = prompt
+        activeAlert = alert
+        alert.window.appearance = state.resolvedAppearance
+
+        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self, event.keyCode == 53, event.window === self.activeAlert?.window else {
+                return event
+            }
+            self.dismiss(promptID: prompt.id, response: .cancel)
+            return nil
+        }
+
+        if var anchor = prompt.anchorWindow, anchor.isVisible, !anchor.isMiniaturized {
+            while let sheet = anchor.attachedSheet, sheet.isVisible { anchor = sheet }
+            alert.beginSheetModal(for: anchor) { [weak self] response in
+                Task { @MainActor [weak self] in self?.dismiss(promptID: prompt.id, response: response) }
             }
         } else {
-            presentStandaloneAlert(prompt: prompt)
+            presentStandaloneAlert(alert)
         }
     }
 
@@ -272,89 +271,85 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
         let alert = NSAlert()
         alert.alertStyle = prompt.alertStyle
         alert.messageText = prompt.title
-        alert.informativeText = prompt.message
+        if prompt.message.count > 1200 {
+            let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 180))
+            scrollView.hasVerticalScroller = true
+            let textView = NSTextView(frame: scrollView.bounds)
+            textView.string = prompt.message
+            textView.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.isVerticallyResizable = true
+            textView.autoresizingMask = [.width]
+            textView.textContainer?.widthTracksTextView = true
+            scrollView.documentView = textView
+            alert.accessoryView = scrollView
+        } else {
+            alert.informativeText = prompt.message
+        }
         alert.addButton(withTitle: prompt.primaryTitle)
         if let secondaryTitle = prompt.secondaryTitle {
-            alert.addButton(withTitle: secondaryTitle)
+            alert.addButton(withTitle: secondaryTitle).keyEquivalent = ""
         }
         return alert
     }
 
-    private func presentStandaloneAlert(prompt: HelperPromptPresentation) {
-        closeSilently()
-
-        let alert = makeConfiguredAlert(for: prompt)
+    private func presentStandaloneAlert(_ alert: NSAlert) {
         for (index, button) in alert.buttons.enumerated() {
             button.tag = index
             button.target = self
             button.action = #selector(handleStandaloneAlertButton(_:))
         }
-        if alert.buttons.count >= 2, alert.buttons[1].keyEquivalent.isEmpty {
-            alert.buttons[1].keyEquivalent = "\u{1b}"
-        }
         alert.layout()
 
-        let alertWindow = alert.window
-        alertWindow.hidesOnDeactivate = false
-        alertWindow.isReleasedWhenClosed = false
-        alertWindow.level = .floating
-        alertWindow.appearance = state.resolvedAppearance
-        alertWindow.delegate = self
+        let window = alert.window
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.delegate = self
 
         let visibleFrame =
             FloatingToastController.preferredTargetScreen()?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
-        alertWindow.setFrameOrigin(
-            Self.targetAlertOrigin(alertSize: alertWindow.frame.size, visibleFrame: visibleFrame))
-
-        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self,
-                event.keyCode == 53,
-                let win = self.activeAlert?.window,
-                event.window === win
-            else { return event }
-            if let buttons = self.activeAlert?.buttons, buttons.count >= 2 {
-                buttons[1].performClick(nil)
-            } else {
-                self.dismissStandaloneAlert(runPrimary: false)
-            }
-            return nil
-        }
-
-        activeAlert = alert
-        onPrimaryAction = prompt.onPrimary
-        onDismiss = { [weak self] in
-            self?.isPresentingPrompt = false
-        }
-
-        alertWindow.orderFront(nil)
+        window.setFrameOrigin(
+            Self.targetAlertOrigin(alertSize: window.frame.size, visibleFrame: visibleFrame))
+        window.orderFront(nil)
         WindowManager.activateCurrentApplication()
-        alertWindow.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc private func handleStandaloneAlertButton(_ sender: NSButton) {
-        dismissStandaloneAlert(runPrimary: sender.tag == 0)
+        guard let id = presentation?.id else { return }
+        dismiss(
+            promptID: id,
+            response: sender.tag == 0 ? .alertFirstButtonReturn : .alertSecondButtonReturn)
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let closingWin = notification.object as? NSWindow,
-            closingWin === activeAlert?.window
+        guard let window = notification.object as? NSWindow, window === activeAlert?.window,
+            let id = presentation?.id
         else { return }
-        dismissStandaloneAlert(runPrimary: false)
+        dismiss(promptID: id, response: .cancel)
     }
 
-    private func dismissStandaloneAlert(runPrimary: Bool) {
-        let primary = onPrimaryAction
-        let dismiss = onDismiss
+    private func dismiss(promptID: UUID, response: NSApplication.ModalResponse) {
+        guard active, let prompt = presentation, prompt.id == promptID else { return }
         closeSilently()
-        dismiss?()
-        if runPrimary { primary?() }
-        DispatchQueue.main.async {
-            guard NSApp.activationPolicy() == .accessory,
-                NSApp.isActive,
-                !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey })
-            else { return }
-            NSApp.deactivate()
+        if response == .alertFirstButtonReturn {
+            prompt.onPrimary()
+        } else if response == .alertSecondButtonReturn, prompt.copyMessage {
+            pasteboard.clearContents()
+            pasteboard.setString(prompt.message, forType: .string)
+        }
+        if !pendingErrors.isEmpty {
+            present(pendingErrors.removeFirst())
+        } else {
+            DispatchQueue.main.async {
+                guard NSApp.activationPolicy() == .accessory, NSApp.isActive,
+                    !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey })
+                else { return }
+                NSApp.deactivate()
+            }
         }
     }
 
@@ -363,13 +358,13 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
             NSEvent.removeMonitor(escapeKeyMonitor)
             self.escapeKeyMonitor = nil
         }
-        if let win = activeAlert?.window {
-            win.animationBehavior = .none
-            win.delegate = nil
-            win.orderOut(nil)
-        }
+        let window = activeAlert?.window
         activeAlert = nil
-        onPrimaryAction = nil
-        onDismiss = nil
+        presentation = nil
+        guard let window else { return }
+        window.animationBehavior = .none
+        window.delegate = nil
+        if let parent = window.sheetParent { parent.endSheet(window, returnCode: .cancel) }
+        window.orderOut(nil)
     }
 }

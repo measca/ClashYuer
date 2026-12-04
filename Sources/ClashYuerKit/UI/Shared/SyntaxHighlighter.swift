@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 enum SyntaxLanguage: Equatable, Sendable {
-    case plain, yaml, javascript, ruleSet
+    case plain, yaml, ruleSet
 
     static func forProvider(
         kind: ProviderKind, format: String?, isMonospaced: Bool, sampleText: String
@@ -28,7 +28,7 @@ enum SyntaxLanguage: Equatable, Sendable {
 }
 
 enum SyntaxTokenKind: UInt8, Equatable, Sendable {
-    case comment, key, overrideModifier, keyword, boolean, number, string, function
+    case comment, key, overrideModifier, keyword, boolean, number, string
     case policyDirect, policyReject, policyGroup, punctuation
 }
 
@@ -59,7 +59,6 @@ enum SyntaxPalette {
         .overrideModifier: c(0.96, 0.56, 0.36, 0.78, 0.30, 0.08),
         .keyword: c(0.84, 0.56, 0.98, 0.61, 0.14, 0.58), .boolean: c(0.95, 0.52, 0.72, 0.68, 0.12, 0.44),
         .number: c(0.94, 0.78, 0.42, 0.66, 0.39, 0.02), .string: c(0.53, 0.85, 0.62, 0.11, 0.49, 0.24),
-        .function: c(0.40, 0.84, 0.84, 0.05, 0.47, 0.52),
         .policyDirect: c(0.32, 0.84, 0.55, 0.11, 0.56, 0.29),
         .policyReject: c(0.98, 0.45, 0.45, 0.82, 0.16, 0.18),
         .policyGroup: c(0.44, 0.75, 1.00, 0.06, 0.44, 0.86),
@@ -80,12 +79,6 @@ enum SyntaxHighlighter {
     )
     private static let yamlNumberRegex = rx(#"^[+-]?\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d[\d_]*|/\d+)?$"#)
     private static let ruleSetNumberRegex = rx(#"\d[\d.:/]*"#)
-    private static let jsPlaceholderRegex = rx(#"%[A-Za-z_-]+%"#)
-    private static let jsCommentRegex = rx(#"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)"#)
-    private static let jsTokenRegex = rx(
-        #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|(?:^|([(,=:\[!&|?{};*%~^<>]|(?<!\+)\+|(?<!\-)\-)|\b(return|case|throw|typeof|void|delete|in|instanceof|new|else|do)\b)(?:\s|//[^\r\n]*|/\*[\s\S]*?\*/)*(/(?![/*])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\r\n])+/[a-zA-Z]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(true|false)\b|\b(function|return|if|else|var|let|const|for|while|do|switch|case|default|break|continue|new|typeof|in|of|try|catch|throw)\b|\b([A-Za-z_$][\w$]*)(?=\s*\()|\b(\d[\w.]*)"#
-    )
-
     static func tokenize(_ text: String, language: SyntaxLanguage) -> [SyntaxSpan] {
         let ns = text as NSString
         guard language != .plain, ns.length > 0 else { return [] }
@@ -160,46 +153,6 @@ enum SyntaxHighlighter {
         switch language {
         case .plain:
             break
-        case .javascript:
-            let (base, slice) = (targetRange.location, ns.substring(with: targetRange))
-            let nsSlice = slice as NSString
-            let simple: [(Int, SyntaxTokenKind)] = [
-                (5, .boolean), (6, .keyword), (7, .function), (8, .number),
-            ]
-            for m in jsTokenRegex.matches(in: slice, range: NSRange(location: 0, length: nsSlice.length)) {
-                if m.range(at: 3).location != NSNotFound {
-                    let (rx, kw) = (m.range(at: 3), m.range(at: 2))
-                    if kw.location != NSNotFound,
-                        !["void", "delete", "instanceof"].contains(nsSlice.substring(with: kw))
-                    {
-                        spans.append(.at(base + kw.location, kw.length, .keyword))
-                    }
-                    if rx.location > m.range.location {
-                        for cm in jsCommentRegex.matches(
-                            in: slice,
-                            range: NSRange(location: m.range.location, length: rx.location - m.range.location)
-                        ) {
-                            spans.append(.at(base + cm.range.location, cm.range.length, .comment))
-                        }
-                    }
-                    spans.append(.at(base + rx.location, rx.length, .string))
-                } else if m.range(at: 4).location != NSNotFound {
-                    let sr = m.range(at: 4)
-                    var cur = sr.location
-                    for pm in jsPlaceholderRegex.matches(in: slice, range: sr) {
-                        if pm.range.location > cur {
-                            spans.append(.at(base + cur, pm.range.location - cur, .string))
-                        }
-                        spans.append(.at(base + pm.range.location, pm.range.length, .overrideModifier))
-                        cur = NSMaxRange(pm.range)
-                    }
-                    if cur < NSMaxRange(sr) { spans.append(.at(base + cur, NSMaxRange(sr) - cur, .string)) }
-                } else if let hit = simple.first(where: { m.range(at: $0.0).location != NSNotFound }) {
-                    spans.append(.at(base + m.range(at: hit.0).location, m.range(at: hit.0).length, hit.1))
-                } else {
-                    spans.append(.at(base + m.range.location, m.range.length, .comment))
-                }
-            }
         case .ruleSet, .yaml:
             func isWS(_ c: Character) -> Bool { c == " " || c == "\t" }
             ns.enumerateSubstrings(in: targetRange, options: .byLines) { line, lr, _, _ in

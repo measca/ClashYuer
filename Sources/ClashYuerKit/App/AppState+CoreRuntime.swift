@@ -15,7 +15,8 @@ extension AppState {
     }
 
     @discardableResult
-    func stopCore(forNetworkRecovery: Bool = false) async -> String? {
+    func stopCore(showErrorToast: Bool = true) async -> String? {
+        let settingsTransaction = coreOps.settingsProxyTransaction
         coreOps.pushStopRequest()
         defer { coreOps.popStopRequest() }
         await coreManager.requestPreemptiveStop()
@@ -36,11 +37,18 @@ extension AppState {
             coreOps.release()
         }
 
-        return await runCoreBusy {
-            if self.coreState.isRunning {
+        var unconfirmedExit: String?
+        let error = await runCoreBusy(showErrorToast: showErrorToast) {
+            let session = await self.coreManager.currentState().sessionIdentity
+            // A live candidate may already have replaced the ports from the saved settings.
+            // Even if restoring the proxy fails, that candidate must not survive Stop.
+            if let session,
+                settingsTransaction?.bindingSession != session,
+                settingsTransaction?.appliedCoreSession != session,
+                settingsTransaction?.invalidatedCoreSequence != self.coreOps.lastStateSequence
+            {
                 do {
-                    try await self.networkManager.clearSystemProxyBeforeStoppingCore(
-                        forNetworkRecovery: forNetworkRecovery)
+                    try await self.networkManager.clearSystemProxyBeforeStoppingCore()
                 } catch {
                     if let pendingReplay {
                         await Task { await self.proxySession.loadAndReplay(for: pendingReplay) }.value
@@ -54,64 +62,45 @@ extension AppState {
             self.networkManager.reachability.lastObservedTunIPv6Available = nil
             self.proxySession.cancelActiveTasks()
             self.telemetry.stopAllStreams()
-            await self.coreManager.stop()
-            self.coreOps.completedStopGeneration = self.coreOps.stopGeneration
-            self.handleCoreStateChange(.stopped)
+            let stopError = await self.coreManager.stop()
+            let sequence = await self.coreManager.currentStateSequence()
+            let newState = await self.coreManager.currentState()
+            self.handleSequencedCoreStateChange(sequence: sequence, newState: newState)
             self.proxySession.releaseTransientData()
             self.telemetry.resetLiveMetrics()
             MemoryReclamation.shared.notify(.coreStopped)
-            self.appendLog(.info, "Core stopped.")
-            if forNetworkRecovery {
-                try await self.networkManager.restoreAll()
-            } else if let cleanupError = await self.networkManager.cleanupAll() {
-                throw AppError.helper(cleanupError)
+            let cleanupError = await self.networkManager.cleanupAll()
+            if let stopError {
+                let message = [stopError, cleanupError].compactMap { $0 }.joined(separator: "\n")
+                unconfirmedExit = message
+                if self.coreOps.lastStateSequence == sequence {
+                    self.coreState = .stopUnconfirmed(message)
+                    self.publishCoreFailure(message, sequence: sequence)
+                }
+            } else {
+                self.appendLog(.info, "Core stopped.")
+                if let cleanupError { throw AppError.helper(cleanupError) }
             }
         }
+        return unconfirmedExit ?? error
     }
 
     @discardableResult
     func syncRunningCoreIfNeeded(silent: Bool = false, showErrorToast: Bool = true) async -> String? {
         guard !isShuttingDown else { return nil }
-        let preSyncPID = coreState.runningInfo?.pid
         let allowHotReload = settings.general.hotReloadOnSubscriptionSwitch
-        let err: String?
-        if coreOps.isLocked {
+        guard coreOps.isLocked || coreState.isRunning else {
             coreOps.pendingValidatedCompile = nil
-            err = await coreOps.enqueueAndAwaitSync(
-                skipIfUnchanged: true, stopCurrentOnFailure: false,
-                allowHotReload: allowHotReload, closeConnectionsOnHotReload: false,
-                silent: silent, showErrorToast: showErrorToast)
-        } else {
-            guard coreState.isRunning else {
-                coreOps.pendingValidatedCompile = nil
-                return nil
-            }
-            err = await performCoreStartOrSync(
-                skipIfUnchanged: true, allowHotReload: allowHotReload,
-                closeConnectionsOnHotReload: false, silent: silent, showErrorToast: showErrorToast)
+            return nil
         }
-        if err == CoreOperationCoordinator.abortedSyncError {
-            if isShuttingDown { return nil }
-            let deadline = ContinuousClock.now + .seconds(4)
-            while (coreOps.stopRequested || coreOps.isLocked) && !isShuttingDown && !Task.isCancelled
-                && ContinuousClock.now < deadline
-            {
-                if coreOps.isLocked {
-                    await coreOps.waitUntilIdle(timeout: .milliseconds(250))
-                } else {
-                    try? await Task.sleep(for: .milliseconds(15))
-                }
-            }
-            if !coreState.isRunning || coreOps.stopRequested || isShuttingDown { return nil }
-            if let currentPID = coreState.runningInfo?.pid, currentPID != preSyncPID { return nil }
-        }
-        return err
+        return await performCoreStartOrSync(
+            skipIfUnchanged: true, allowHotReload: allowHotReload,
+            closeConnectionsOnHotReload: false, silent: silent, showErrorToast: showErrorToast)
     }
 
     @discardableResult
     func performCoreStartOrSync(
         skipIfUnchanged: Bool,
-        stopCurrentOnFailure: Bool = false,
         allowHotReload: Bool = false,
         closeConnectionsOnHotReload: Bool = false,
         silent: Bool = false,
@@ -122,7 +111,6 @@ extension AppState {
             coreOps.pendingValidatedCompile = nil
             return await coreOps.enqueueAndAwaitSync(
                 skipIfUnchanged: skipIfUnchanged,
-                stopCurrentOnFailure: stopCurrentOnFailure,
                 allowHotReload: allowHotReload,
                 closeConnectionsOnHotReload: closeConnectionsOnHotReload,
                 silent: silent,
@@ -141,7 +129,6 @@ extension AppState {
                 self.coreOps.activeRunnerTask = Task { @MainActor [weak self] in
                     await self?.runCoreSyncLoop(
                         initialSkipIfUnchanged: skipIfUnchanged,
-                        initialStopOnFailure: stopCurrentOnFailure,
                         initialAllowHotReload: allowHotReload,
                         initialCloseConnectionsOnHotReload: closeConnectionsOnHotReload,
                         initialSilent: silent,
@@ -224,13 +211,12 @@ extension AppState {
         }
         let msg = t(key, fallback: fallback)
         lastError = msg
-        if showToastFlag { showToast(msg, style: .warning, duration: .seconds(3)) }
+        if showToastFlag { presentNativeError(msg) }
         coreOps.completeActiveBatch(with: msg)
     }
 
     private func runCoreSyncLoop(
         initialSkipIfUnchanged: Bool,
-        initialStopOnFailure: Bool,
         initialAllowHotReload: Bool,
         initialCloseConnectionsOnHotReload: Bool,
         initialSilent: Bool,
@@ -238,22 +224,26 @@ extension AppState {
     ) async {
         defer { coreOps.release() }
 
+        if let crash = await coreManager.currentUnexpectedExit(),
+            crash.sequence >= coreOps.lastStateSequence,
+            coreOps.lastPresentedFailureSequence != crash.sequence,
+            !isShuttingDown, !coreOps.stopRequested
+        {
+            _ = await finishCoreFailure(crash.message, sequence: crash.sequence)
+        }
+
         var currentSkip = initialSkipIfUnchanged
-        var currentStopOnFail = initialStopOnFailure
         var currentAllowHotReload = initialAllowHotReload
         var currentCloseOnHotReload = initialCloseConnectionsOnHotReload
         var currentSilent = initialSilent
         var currentShowToast = initialShowErrorToast
-        var isFirstIteration = true
 
         func advanceToNextPending() -> Bool {
-            isFirstIteration = false
             guard !coreOps.stopRequested, !isShuttingDown, let next = coreOps.popPendingSync() else {
                 coreOps.pendingValidatedCompile = nil
                 return false
             }
             currentSkip = next.skipIfUnchanged
-            currentStopOnFail = next.stopCurrentOnFailure
             currentAllowHotReload = next.allowHotReload
             currentCloseOnHotReload = next.closeConnectionsOnHotReload
             currentSilent = next.silent
@@ -270,7 +260,7 @@ extension AppState {
         }
         while true {
             if abortIfRequested() { return }
-            if currentSkip && !isFirstIteration && !coreState.isRunning {
+            if currentSkip && !coreState.isRunning {
                 coreOps.pendingValidatedCompile = nil
                 coreOps.completeActiveBatch(with: nil)
                 return
@@ -313,35 +303,38 @@ extension AppState {
                     await networkManager.reachability.updateTunIPv6(reusedInfo, probed: loaded.probedIPv6)
                     if coreState != .running(reusedInfo) {
                         let curSeq = await coreManager.currentStateSequence()
-                        coreOps.lastStateSequence = max(coreOps.lastStateSequence, curSeq)
-                        handleCoreStateChange(.running(reusedInfo))
+                        guard await coreManager.currentState() == .running(reusedInfo) else {
+                            coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
+                            return
+                        }
+                        handleSequencedCoreStateChange(sequence: curSeq, newState: .running(reusedInfo))
                     }
                     var bindingError: String?
                     if settingsChanged {
                         if reusedInfo.tunEnabled { await networkManager.reapplyActiveTunRoutesIfNeeded() }
                         do { try await syncNetworkBindings(for: reusedInfo) } catch {
-                            bindingError = reportError(error, showToast: !currentSilent && currentShowToast)
+                            bindingError = await settleCoreFailure(error)
                         }
                     }
                     coreOps.completeActiveBatch(with: bindingError)
+                    if bindingError != nil { return }
                     if advanceToNextPending() { continue }
                     return
                 }
                 preloaded = loaded
             }
 
-            var stepAborted = false
-            let stepErr = await runCoreBusy(
-                clearError: !currentSilent,
-                showErrorToast: !currentSilent && currentShowToast
-            ) {
+            var stepError: String?
+            await runCoreBusy(clearError: !currentSilent, showErrorToast: false) {
                 do {
                     if self.settings.tunEnabled {
                         let helperReady = await self.ensureHelperReady(
                             featureZh: "TUN", featureEn: "TUN", interactive: false)
                         if !helperReady {
-                            self.settings.tunEnabled = false
-                            self.saveData()
+                            throw AppError.helper(
+                                self.lastError
+                                    ?? self.tr(
+                                        "特权助手不可用，无法启动 TUN。", "The privileged helper is unavailable for TUN."))
                         }
                     }
                     guard !self.isShuttingDown, !self.coreOps.stopRequested, !Task.isCancelled else {
@@ -382,7 +375,7 @@ extension AppState {
                         },
                         prepareNewTun: { plan in try await net.openTun(plan: plan) },
                         onProcessSpawned: { pid in
-                            await net.registerTunCoreProcess(pid: pid, binaryPath: binaryPath)
+                            try await net.registerTunCoreProcess(pid: pid, binaryPath: binaryPath)
                         },
                         activateNewTun: { sessionID in try await net.activateTun(sessionID: sessionID) },
                         cleanupFailedTunSession: { sessionID in
@@ -390,18 +383,22 @@ extension AppState {
                             await net.closeTunSession(sessionID)
                         })
 
+                    if self.coreOps.stopRequested, !outcome.reusedRunning {
+                        await self.coreManager.stop()
+                        throw AppError.cancelled
+                    }
                     let info = outcome.info
                     if !info.tunEnabled { await net.unregisterTunCoreProcess() }
                     self.coreOps.lastSyncedSettings = self.settings
                     await net.reachability.updateTunIPv6(info, probed: candidate.probedIPv6)
-                    if outcome.sequence > 0 {
-                        self.coreOps.lastStateSequence = max(
-                            self.coreOps.lastStateSequence, outcome.sequence)
-                    }
+                    guard !self.isShuttingDown, !self.coreOps.stopRequested,
+                        await self.coreManager.currentState() == .running(info),
+                        outcome.sequence >= self.coreOps.lastStateSequence
+                    else { throw AppError.cancelled }
                     if !outcome.reusedRunning {
                         self.proxySession.markReplaying(subscriptionID: subscription.id)
                     }
-                    self.handleCoreStateChange(.running(info))
+                    self.handleSequencedCoreStateChange(sequence: outcome.sequence, newState: .running(info))
 
                     if outcome.reusedRunning {
                         if info.tunEnabled { await net.reapplyActiveTunRoutesIfNeeded() }
@@ -410,10 +407,7 @@ extension AppState {
                     }
 
                     defer { self.proxySession.clearReplayingIfMatching(subscription.id) }
-                    do { try await self.syncNetworkBindings(for: info) } catch {
-                        await self.proxySession.loadAndReplay(for: subscription.id)
-                        throw error
-                    }
+                    try await self.syncNetworkBindings(for: info)
                     self.appendLog(
                         .info,
                         outcome.hotReloaded
@@ -425,54 +419,23 @@ extension AppState {
                     {
                         try? await session.closeAllConnections()
                     }
-                    if !(await self.coreManager.currentState().isRunning) {
-                        await net.cleanupAll()
+                    if let reason = await self.coreManager.currentState().failureMessage {
+                        throw AppError.coreProcessFailed(reason)
                     }
                 } catch {
-                    let restored = error as? CoreManager.RestoredReload
-                    if let restored, !self.isShuttingDown {
-                        if self.coreOps.stopRequested {
-                            self.proxySession.markReplaying(subscriptionID: restored.subscriptionID)
-                        } else {
-                            await Task { await self.proxySession.loadAndReplay(for: restored.subscriptionID) }
-                                .value
-                        }
-                    }
-                    let error = restored?.cause ?? error
-                    let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    let managerState = await self.coreManager.currentState()
-                    if currentStopOnFail || !managerState.isRunning {
-                        self.proxySession.cancelActiveTasks()
-                        self.telemetry.stopAllStreams()
-                        self.networkManager.reachability.lastObservedTunIPv6Available = nil
-                        await self.coreManager.stopAndMarkFailed(msg)
-                        await self.networkManager.cleanupAll()
-                        self.proxySession.groups = []
-                        self.telemetry.resetLiveMetrics()
-                        if !(error is CancellationError), (error as? AppError) != .cancelled {
-                            self.handleCoreStateChange(.failed(msg))
-                        } else {
-                            self.handleCoreStateChange(.stopped)
-                        }
-                    }
-                    if error is CancellationError || (error as? AppError) == .cancelled {
-                        stepAborted = true
-                        return
-                    }
-                    throw error
+                    stepError = await self.settleCoreFailure(error)
                 }
             }
 
-            coreOps.completeActiveBatch(
-                with: stepAborted ? CoreOperationCoordinator.abortedSyncError : stepErr)
-            if !advanceToNextPending() { return }
+            coreOps.completeActiveBatch(with: stepError)
+            if stepError != nil || !advanceToNextPending() { return }
         }
     }
 
     // MARK: - Sequenced Core Lifecycle & Crash Recovery
 
     func handleSequencedCoreStateChange(sequence: UInt64, newState: CoreRunState) {
-        guard sequence >= coreOps.lastStateSequence else { return }
+        guard sequence > coreOps.lastStateSequence else { return }
         coreOps.lastStateSequence = sequence
         handleCoreStateChange(newState)
     }
@@ -480,7 +443,6 @@ extension AppState {
     func handleCoreStateChange(_ newState: CoreRunState) {
         let previousInfo = coreState.runningInfo
         coreState = newState
-        ConfigPreviewReader.clearCachedProviderPaths()
         switch newState {
         case .running(let newInfo):
             GroupIconCache.shared.updateActiveLocalHTTPPort(newInfo.listeners.effectiveHTTPPort)
@@ -500,7 +462,7 @@ extension AppState {
             proxySession.resetSession()
             networkManager.reachability.stopPathMonitoring()
             telemetry.stopAllStreams()
-        case .stopped, .stopping, .failed:
+        case .stopped, .stopping, .failed, .stopUnconfirmed:
             GroupIconCache.shared.updateActiveLocalHTTPPort(nil)
             coreOps.modePatchGeneration &+= 1
             proxySession.resetSession()
@@ -522,35 +484,125 @@ extension AppState {
             : tr(
                 "代理内核异常退出（\(statusDesc)）：\(stderrTail)",
                 "Core exited (\(statusDesc)): \(stderrTail)")
-        guard sequence >= coreOps.lastStateSequence else { return }
-        coreOps.lastStateSequence = sequence
-        handleCoreStateChange(.failed(msg))
-        lastError = msg
-        appendLog(.error, msg)
-        showToast(msg, style: .error, duration: .seconds(4))
-        proxySession.cancelActiveTasks()
-        proxySession.groups = []
-        telemetry.resetLiveMetrics()
-
-        let crashSequence = coreOps.lastStateSequence
+        guard sequence >= coreOps.lastStateSequence, coreOps.lastPresentedFailureSequence != sequence else {
+            return
+        }
+        handleSequencedCoreStateChange(sequence: sequence, newState: .failed(msg))
         Task { @MainActor [weak self] in
-            guard let self, !self.isShuttingDown else { return }
-            await self.teardownResidualNetworkAfterUnexpectedExit(expectedSequence: crashSequence)
+            await self?.finishUnexpectedExit(msg, sequence: sequence)
         }
     }
 
-    private func teardownResidualNetworkAfterUnexpectedExit(expectedSequence: UInt64) async {
+    private func finishUnexpectedExit(_ message: String, sequence: UInt64) async {
         while !coreOps.tryAcquire() {
-            guard !isShuttingDown, coreOps.lastStateSequence == expectedSequence, !coreState.isRunning else {
-                return
-            }
+            guard !isShuttingDown, coreOps.lastStateSequence == sequence else { return }
             await coreOps.waitUntilIdle(timeout: .seconds(2))
         }
         defer { coreOps.release() }
-        guard !isShuttingDown, coreOps.lastStateSequence == expectedSequence, !coreState.isRunning else {
-            return
+        guard !isShuttingDown, coreOps.lastStateSequence == sequence, !coreOps.stopRequested,
+            coreOps.lastPresentedFailureSequence != sequence
+        else { return }
+        _ = await finishCoreFailure(message, sequence: sequence)
+    }
+
+    func handleInterruptedHelperLease(epoch: UInt64) async {
+        guard !isShuttingDown, let running = coreState.runningInfo else { return }
+        let pid = running.pid
+        let endpoint = running.endpoint
+        let stopGeneration = coreOps.stopGeneration
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, !self.isShuttingDown, !self.coreOps.stopRequested,
+                self.coreOps.stopGeneration == stopGeneration,
+                let current = self.coreState.runningInfo
+            else { return false }
+            return current.pid == pid && current.endpoint == endpoint
         }
-        await networkManager.cleanupAll()
+        await coreOps.settingsGate.withLockUncancellable {
+            guard isCurrent(), await networkManager.handleHelperSessionInterrupted(epoch: epoch),
+                isCurrent(), let info = coreState.runningInfo
+            else { return }
+            appendLog(.warning, "Privileged Helper XPC connection interrupted.", source: "helper")
+            if info.tunEnabled {
+                let message = tr(
+                    "TUN 所需的特权助手连接已断开。",
+                    "The privileged Helper session required by TUN was lost.")
+                await failCoreIfCurrent(
+                    AppError.helper(message), expectedSequence: coreOps.lastStateSequence,
+                    matchingTunProcess: (pid, endpoint))
+            } else {
+                let sequence = coreOps.lastStateSequence
+                await networkManager.reapplyActiveBindings(for: info, settings: settings) { [weak self] in
+                    isCurrent() && self?.coreOps.lastStateSequence == sequence
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func failCoreIfCurrent(
+        _ error: Error, expectedSequence: UInt64,
+        matchingTunProcess: (pid: pid_t, endpoint: CoreControllerEndpoint)? = nil
+    ) async -> String {
+        let stopGeneration = coreOps.stopGeneration
+        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        func matchesTunProcess(_ info: RunningCoreInfo?) -> Bool {
+            guard let matchingTunProcess, let info else { return false }
+            return info.tunEnabled && info.pid == matchingTunProcess.pid
+                && info.endpoint == matchingTunProcess.endpoint
+        }
+        func isCurrent() -> Bool {
+            guard !isShuttingDown, !coreOps.stopRequested, !Task.isCancelled,
+                coreOps.stopGeneration == stopGeneration
+            else { return false }
+            return matchingTunProcess != nil
+                ? matchesTunProcess(coreState.runningInfo) : coreOps.lastStateSequence == expectedSequence
+        }
+        while !coreOps.tryAcquire() {
+            guard isCurrent() else { return message }
+            await coreOps.waitUntilIdle(timeout: .seconds(2))
+        }
+        defer { coreOps.release() }
+        if matchingTunProcess != nil {
+            guard matchesTunProcess(await coreManager.currentState().runningInfo) else { return message }
+        } else {
+            guard await coreManager.currentStateSequence() == expectedSequence else { return message }
+        }
+        guard isCurrent() else { return message }
+        return await settleCoreFailure(error)
+    }
+
+    private func settleCoreFailure(_ error: Error) async -> String {
+        guard !isShuttingDown, !coreOps.stopRequested, !Task.isCancelled,
+            !(error is CancellationError), (error as? AppError) != .cancelled
+        else { return CoreOperationCoordinator.abortedSyncError }
+        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        let failure = await coreManager.stopAndMarkFailed(message)
+        return await finishCoreFailure(
+            failure.message, sequence: failure.sequence, stopUnconfirmed: failure.stopUnconfirmed)
+    }
+
+    private func finishCoreFailure(
+        _ message: String, sequence: UInt64, stopUnconfirmed: Bool = false
+    ) async -> String {
+        func failure(_ message: String) -> CoreRunState {
+            if stopUnconfirmed { return .stopUnconfirmed(message) }
+            return .failed(message)
+        }
+        handleSequencedCoreStateChange(sequence: sequence, newState: failure(message))
+        networkManager.reachability.lastObservedTunIPv6Available = nil
+        proxySession.cancelActiveTasks()
+        proxySession.releaseTransientData()
+        telemetry.stopAllStreams()
+        telemetry.resetLiveMetrics()
+        MemoryReclamation.shared.notify(.coreStopped)
+        let cleanupError = await networkManager.cleanupAll()
+        let fullError = [message, cleanupError].compactMap { $0 }.joined(separator: "\n")
+        guard !isShuttingDown, !coreOps.stopRequested, coreOps.lastStateSequence == sequence else {
+            return CoreOperationCoordinator.abortedSyncError
+        }
+        coreState = failure(fullError)
+        publishCoreFailure(fullError, sequence: sequence)
+        return fullError
     }
 
     @discardableResult
@@ -579,8 +631,9 @@ extension AppState {
                 coreOps.stopGeneration == stopGeneration
             else { return }
             let previous = settings
-            let previousRunning = coreState.runningInfo
-            let effectiveMode = previousRunning?.observedConfig.mode ?? previous.mode
+            let running = coreState.runningInfo
+            let effectiveMode = running?.observedConfig.mode ?? previous.mode
+            guard effectiveMode != mode || previous.mode != mode else { return }
             coreOps.modePatchGeneration &+= 1
             let generation = coreOps.modePatchGeneration
             @MainActor func checkGeneration() throws {
@@ -590,41 +643,34 @@ extension AppState {
             }
             let expectedSequence = coreOps.lastStateSequence
             var patchedSequence: UInt64?
+            var saved = false
             coreOps.settingsForBackgroundSaves = previous
             defer { coreOps.settingsForBackgroundSaves = nil }
             do {
-                settings.mode = mode
-                if let info = previousRunning {
-                    var observed = info.observedConfig
-                    observed.mode = mode
-                    coreState = .running(info.with(observedConfig: observed))
+                if running != nil, effectiveMode != mode {
                     patchedSequence = try await applyHotPatch(.mode(mode), expectedSequence: expectedSequence)
                 }
                 try checkGeneration()
+                settings.mode = mode
                 try await confirmSettingsSave()
+                saved = true
                 try checkGeneration()
                 coreOps.lastSyncedSettings.mode = mode
-                if let patchedSequence, effectiveMode != mode, settings.general.autoCloseConnections {
+                if let patchedSequence, settings.general.autoCloseConnections {
                     try? await coreManager.closeConnectionsIfCurrent(expectedSequence: patchedSequence)
                 }
             } catch {
                 settings.mode = previous.mode
-                coreOps.settingsForBackgroundSaves = settings
-                var message = error.localizedDescription
-                if let patchedSequence, patchedSequence == coreOps.lastStateSequence {
-                    do {
-                        _ = try await applyHotPatch(.mode(effectiveMode), expectedSequence: patchedSequence)
-                    } catch { message += "\n" + error.localizedDescription }
-                } else if patchedSequence == nil, expectedSequence == coreOps.lastStateSequence,
-                    let previousRunning
-                {
-                    coreState = .running(previousRunning)
-                }
-                do { try await confirmSettingsSave() } catch {
-                    if message != error.localizedDescription { message += "\n" + error.localizedDescription }
-                }
-                if message != CoreOperationCoordinator.abortedSyncError {
-                    reportError(AppError.coreProcessFailed(message))
+                coreOps.settingsForBackgroundSaves = previous
+                if saved { saveData() }
+                guard !(error is CancellationError), (error as? AppError) != .cancelled,
+                    stopGeneration == coreOps.stopGeneration, !isShuttingDown
+                else { return }
+                if running != nil, effectiveMode != mode {
+                    await failCoreIfCurrent(error, expectedSequence: patchedSequence ?? expectedSequence)
+                } else {
+                    let message = reportError(error, showToast: false)
+                    presentNativeError(message)
                 }
             }
         }
@@ -640,24 +686,16 @@ extension AppState {
     }
 
     @discardableResult
-    func updateLogLevel(_ level: LogLevel, showErrorToast: Bool = true) async -> String? {
-        let previousLevel = settings.proxy.logLevel
-        settings.proxy.logLevel = level
-        if coreState.isRunning {
-            do {
-                try await applyHotPatch(.logLevel(level), expectedSequence: coreOps.lastStateSequence)
-                coreOps.lastSyncedSettings.proxy.logLevel = level
-                saveData()
-                syncLogStream(forceRestart: true)
-            } catch {
-                settings.proxy.logLevel = previousLevel
-                return reportError(error, showToast: showErrorToast)
-            }
-        } else {
-            coreOps.lastSyncedSettings.proxy.logLevel = level
-            saveData()
+    func updateLogLevel(_ level: LogLevel) async -> String? {
+        guard coreState.isRunning else { return nil }
+        let sequence = coreOps.lastStateSequence
+        do {
+            try await applyHotPatch(.logLevel(level), expectedSequence: sequence)
+            syncLogStream(forceRestart: true)
+            return nil
+        } catch {
+            return await failCoreIfCurrent(error, expectedSequence: sequence)
         }
-        return nil
     }
 
     private func withRunningCoreSession(
@@ -682,7 +720,7 @@ extension AppState {
         lastError = nil
         return await withRunningCoreSession(showErrorToast: showErrorToast) { session in
             try await session.refreshGeo()
-            self.appendLog(.info, "GEO databases updated.")
+            self.appendLog(.info, "The core accepted the GEO update request.")
         }
     }
 

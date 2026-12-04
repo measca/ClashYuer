@@ -122,10 +122,6 @@ enum TunStack: String, Codable, CaseIterable, Sendable {
     }
 }
 
-enum ProxyMode: String, Codable, CaseIterable, Sendable {
-    case manual, pac
-}
-
 enum TerminalProxyShell: String, CaseIterable, Sendable {
     case bashZsh, fish, cmd, powerShell
 
@@ -334,17 +330,15 @@ struct SystemProxySettings: Equatable, Sendable {
         "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1",
     ]
 
-    var mode: ProxyMode = .manual
     var enabled: Bool = false
     var bypass: [String] = SystemProxySettings.defaultBypass
 }
 
 extension SystemProxySettings: Codable {
-    private enum CodingKeys: String, CodingKey { case mode, enabled, bypass }
+    private enum CodingKeys: String, CodingKey { case enabled, bypass }
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            mode: c.decodeOrDefault(.mode, default: .manual),
             enabled: c.decodeOrDefault(.enabled, default: false),
             bypass: c.decodeOrDefault(.bypass, default: SystemProxySettings.defaultBypass))
     }
@@ -687,7 +681,8 @@ struct AppSettings: Equatable, Sendable {
 
 extension AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
-        case general, proxy, controller, tun, systemProxy, geo, mode, tunEnabled
+        case general, proxy, controller, tun, geo, mode, tunEnabled
+        case systemProxy = "standardSystemProxy"
     }
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

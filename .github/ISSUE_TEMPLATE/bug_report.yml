@@ -35,7 +35,7 @@ body:
       options:
         - 仅内核端口监听
         - 系统代理 (HTTP / SOCKS)
-        - 系统代理 (自定义 PAC)
+        - 系统代理 (HTTP / SOCKS)
         - 虚拟网卡 (TUN)
         - 系统代理 + 虚拟网卡 (TUN)
     validations:

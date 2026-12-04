@@ -40,7 +40,6 @@ ClashYuer 遵循 macOS 标准目录规范，所有用户态数据均收敛在单
 ```text
 ~/Library/Application Support/ClashYuer/
 ├── state.json          # 应用设置与状态（自动维护 state.json.bak 备份）
-├── proxy.pac           # 本地自定义 PAC 脚本
 ├── subscriptions/      # 已下载或解密后的订阅配置（权限 0600）
 ├── overrides/          # 自定义 YAML 覆写文件
 ├── cores/              # 已安装或导入的 Mihomo 内核二进制

@@ -37,7 +37,7 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
 ### 2.3 Transient Data Ownership & `MemoryReclamation` (`MemoryReclamation.swift`)
 1. **Keep `AppState` lean when idle**:
    - While in background `.accessory` mode (popover closed, zero open `FeatureWindow`s), `AppState` must hold only persisted metadata, core run status, and references to cohesive sub-controllers (`telemetry`, `proxySession`, `coreUpgrader`, `subscriptionScheduler`).
-   - Heavy runtime payloads (`ProxySessionStore.groups`, routing rules, connection records, filtered log snapshots, process/group icon bitmaps, stopped-state provider path cache in `ConfigPreviewReader`) belong strictly to active UI sessions or self-reclaiming services and must be cleared on close.
+   - Heavy runtime payloads (`ProxySessionStore.groups`, routing rules, connection records, filtered log snapshots, process/group icon bitmaps) belong strictly to active UI sessions or self-reclaiming services and must be cleared on close.
 2. **Register every in-memory cache with `MemoryReclamation.shared`**:
    - Every cache (`NSCache`, dictionary, image/layout cache) must define hard count/byte caps AND register a cleanup hook via `MemoryReclamation.shared.register(id:handler:)` handling `.popoverClosed`, `.windowClosed(allWindowsClosed:)`, `.coreStopped`, and `.shutdown`.
    - `MemoryReclamation` automatically coalesces `malloc_zone_pressure_relief(nil, 0)` on idle transitions so freed `MALLOC_SMALL` / `MALLOC_LARGE` pages return to XNU instead of inflating long-running `phys_footprint`.
@@ -80,9 +80,9 @@ Background `.accessory` idle efficiency (near-zero background CPU and minimal `p
 
 ## 3. Core Lifecycle & UX Invariants
 
-- **Zero-flicker & safe rollback**:
+- **Core failures and validation**:
   - Unchanged subscription refreshes and no-op settings saves must fast-path *before* setting `isCoreLifecycleBusy = true` or spawning `mihomo -t`.
-  - Candidate config/override/PAC edits must pre-validate *before* overwriting disk or killing a live `mihomo` process. Failed TUN/System Proxy toggles or failed upgrades must roll back cleanly while keeping the existing core running.
+  - Validate candidate configuration and overrides before committing them. If the selected core cannot start or apply its configuration, stop it, restore the network settings owned by ClashYuer, and present a copyable error. Leave a healthy core running when validation rejects a draft or download before it is applied. Preserve data integrity when writes fail.
 - **Activation policy & XCTest Dock safety**:
   - Opening the status bar popover, standalone `NSAlert` (`HelperPromptController`), or floating toast HUD (`FloatingToastController`) must keep `NSApp.activationPolicy() == .accessory` (no Dock icon).
   - Opening any `FeatureWindow` in the packaged `.app` switches to `.regular`, and closing the last `FeatureWindow` switches back to `.accessory`.

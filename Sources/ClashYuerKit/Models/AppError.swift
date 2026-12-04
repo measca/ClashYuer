@@ -25,10 +25,11 @@ enum AppError: Error, LocalizedError, Sendable, Equatable {
     }
 
     var isHelperProtocolMismatch: Bool {
-        if case .helperProtocolMismatch = self {
-            return true
+        switch self {
+        case .helperProtocolMismatch: true
+        case .helperFault(let fault): fault.stage == "xpc.version"
+        default: false
         }
-        return false
     }
 
     var errorDescription: String? {

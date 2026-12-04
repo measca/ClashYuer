@@ -13,56 +13,20 @@ protocol HelperSystemNetworkAdapting: Sendable {
     var hasProxyBackup: Bool { get }
     var hasDNSBackup: Bool { get }
     func setSystemProxy(_ fields: HelperProxyFields) throws
-    func clearSystemProxy(force: Bool, sweep: Bool) throws
+    func clearSystemProxy() throws
     func setDNS(_ servers: [String]) throws
-    func clearDNS(force: Bool, sweep: Bool) throws
-}
-
-extension HelperSystemNetworkAdapting {
-    func clearSystemProxy(force: Bool = false) throws {
-        try clearSystemProxy(force: force, sweep: force)
-    }
-
-    func clearDNS(force: Bool = false) throws {
-        try clearDNS(force: force, sweep: force)
-    }
+    func clearDNS() throws
 }
 
 /// SystemConfiguration adapter for reading/writing macOS proxy & DNS settings across active physical network services.
 final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Sendable {
-    struct SavedProxyState: Codable, Equatable, Sendable {
-        var fields: HelperProxyFields
-        var rawPACURLString: String?
-        var autoDiscoveryEnabled: Bool?
-
-        init(fields: HelperProxyFields, rawPACURLString: String? = nil, autoDiscoveryEnabled: Bool? = nil) {
-            self.fields = fields
-            self.rawPACURLString = rawPACURLString
-            self.autoDiscoveryEnabled = autoDiscoveryEnabled
-        }
-
-        init(from decoder: any Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            if container.contains(.fields) {
-                fields = try container.decode(HelperProxyFields.self, forKey: .fields)
-                rawPACURLString = try container.decodeIfPresent(String.self, forKey: .rawPACURLString)
-                autoDiscoveryEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoDiscoveryEnabled)
-            } else {
-                let legacy = try HelperProxyFields(from: decoder)
-                fields = legacy
-                rawPACURLString = legacy.pacURL?.absoluteString
-                autoDiscoveryEnabled = nil
-            }
-        }
-    }
-
     struct Baseline: Codable, Equatable, Sendable {
-        var proxiesByService: [String: SavedProxyState]?
-        var appliedProxiesByService: [String: SavedProxyState]?
+        var proxiesByService: [String: HelperProxyFields]?
+        var appliedProxiesByService: [String: HelperProxyFields]?
         var dnsByService: [String: [String]]?
         var appliedDNSByService: [String: [String]]?
         // Before a commit the preferences on disk may still contain the preceding override.
-        var previousProxiesByService: [String: SavedProxyState]?
+        var previousProxiesByService: [String: HelperProxyFields]?
         var previousDNSByService: [String: [String]]?
         var pendingApply: Set<PreferenceKind>?
     }
@@ -81,7 +45,7 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
     private let requireRootOwnership: Bool
 
     init(
-        baselineURL: URL = URL(fileURLWithPath: "/Library/Application Support/ClashYuerHelper/baseline.json"),
+        baselineURL: URL = URL(fileURLWithPath: HelperProductIdentity.networkBaselinePath),
         requireRootOwnership: Bool = true
     ) {
         self.baselineURL = baselineURL
@@ -112,18 +76,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     code: .invalidInput,
                     stage: "network.preferences",
                     message: "System \(label) proxy must target a valid loopback port.")
-            }
-        }
-        if fields.pacEnabled || fields.pacURL != nil {
-            guard let url = fields.pacURL,
-                url.scheme?.lowercased() == "http",
-                let host = url.host?.lowercased(), allowedHosts.contains(host),
-                let port = url.port, (1...65535).contains(port)
-            else {
-                throw HelperFault(
-                    code: .invalidInput,
-                    stage: "network.preferences",
-                    message: "System PAC URL must target a valid local http://127.0.0.1:<port> endpoint.")
             }
         }
         if fields.bypass.count > 256 || fields.bypass.contains(where: { $0.utf8.count > 512 }) {
@@ -185,6 +137,8 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             .proxy, type: kSCNetworkProtocolTypeProxies, original: \.proxiesByService,
             applied: \.appliedProxiesByService, previous: \.previousProxiesByService,
             stillApplied: Self.hasSameProxyRouting,
+            requireActiveService: true,
+            validateCurrent: Self.validateManualProxyAvailability,
             checkSkipped: { id, current, last, previous in
                 if Self.skippedProxyNeedsUpdate(current, target: fields, last: last, previous: previous) {
                     throw self.fault(
@@ -195,12 +149,10 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             },
             rebaseOriginal: { current, original, applied, previous in
                 Self.restoredProxy(
-                    current: current, original: original, applied: applied, previous: previous, force: false)
+                    current: current, original: original, applied: applied, previous: previous)
             }, read: Self.decodeProxyState
         ) { existing in
-            Self.encodeProxy(
-                fields, rawPACURLOverride: fields.pacURL?.absoluteString, autoDiscoveryOverride: false,
-                preserving: existing)
+            Self.encodeProxy(fields, preserving: existing)
         }
     }
 
@@ -222,12 +174,14 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         applied: WritableKeyPath<Baseline, [String: Value]?>,
         previous: WritableKeyPath<Baseline, [String: Value]?>,
         stillApplied: (Value, Value) -> Bool = (==),
+        requireActiveService: Bool = false,
+        validateCurrent: ([String: Any]) throws -> Void = { _ in },
         checkSkipped: (String, Value, Value, Value?) throws -> Void = { _, _, _, _ in },
         rebaseOriginal: (Value, Value, Value?, Value?) -> Value = { _, original, _, _ in original },
         read: ([String: Any]) -> Value, update: ([String: Any]) -> [String: Any]
     ) throws {
         try withBaselineLock { cached in
-            let initial = try loadBaselineForMutationLocked(&cached, resetIfCorrupt: false)
+            let initial = try loadBaselineForMutationLocked(&cached)
             try withLockedPreferences { prefs in
                 var journal = initial
                 var originals = initial[keyPath: original] ?? [:]
@@ -235,12 +189,15 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                 var preceding = initial[keyPath: previous] ?? [:]
                 var confirmed = Set<String>()
                 var changed = false
-                for id in candidateServiceIDs(
-                    active: try activeServiceIDs(in: prefs), previouslyTracked: originals.keys)
-                {
-                    guard let entry = try? protocolEntry(serviceID: id, type: type, in: prefs) else {
-                        continue
-                    }
+                let activeIDs = try activeServiceIDs(in: prefs)
+                if requireActiveService, let active = SCDynamicStoreCopyProxies(nil) as? [String: Any] {
+                    try validateCurrent(active)
+                }
+                for id in candidateServiceIDs(active: activeIDs, previouslyTracked: originals.keys) {
+                    guard let entry = try? protocolEntry(serviceID: id, type: type, in: prefs),
+                        !requireActiveService || SCNetworkProtocolGetEnabled(entry.proto)
+                    else { continue }
+                    try validateCurrent(entry.values)
                     let current = read(entry.values)
                     if let saved = originals[id], let last = appliedValues[id],
                         current != saved, !stillApplied(current, last),
@@ -267,6 +224,10 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     if originals[id] != nil { appliedValues[id] = candidate }
                     confirmed.insert(id)
                 }
+                if requireActiveService && (activeIDs.isEmpty || !confirmed.isSuperset(of: activeIDs)) {
+                    throw fault(
+                        .resourceOccupied, "Could not apply the system proxy to the active network services.")
+                }
                 if changed {
                     journal[keyPath: original] = originals
                     journal[keyPath: applied] = appliedValues
@@ -286,80 +247,54 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         }
     }
 
-    private static func hasSameProxyRouting(_ lhs: SavedProxyState, _ rhs: SavedProxyState) -> Bool {
-        lhs.fields.http == rhs.fields.http && lhs.fields.https == rhs.fields.https
-            && lhs.fields.socks == rhs.fields.socks
-            && lhs.fields.pacEnabled == rhs.fields.pacEnabled
-            && (!lhs.fields.pacEnabled
-                || (lhs.rawPACURLString ?? lhs.fields.pacURL?.absoluteString)
-                    == (rhs.rawPACURLString ?? rhs.fields.pacURL?.absoluteString))
+    static func validateManualProxyAvailability(_ values: [String: Any]) throws {
+        let automaticConfig = (values[kSCPropNetProxiesProxyAutoConfigEnable as String] as? NSNumber)?
+            .boolValue
+        let automaticDiscovery = (values[kSCPropNetProxiesProxyAutoDiscoveryEnable as String] as? NSNumber)?
+            .boolValue
+        if automaticConfig == true || automaticDiscovery == true {
+            throw HelperFault(
+                code: .resourceOccupied, stage: "network.preferences",
+                message:
+                    "Turn off automatic proxy configuration and discovery in System Settings, then retry.")
+        }
+    }
+
+    private static func hasSameProxyRouting(_ lhs: HelperProxyFields, _ rhs: HelperProxyFields) -> Bool {
+        lhs.http == rhs.http && lhs.https == rhs.https && lhs.socks == rhs.socks
     }
 
     static func skippedProxyNeedsUpdate(
-        _ current: SavedProxyState, target: HelperProxyFields, last: SavedProxyState,
-        previous: SavedProxyState?
+        _ current: HelperProxyFields, target: HelperProxyFields, last: HelperProxyFields,
+        previous: HelperProxyFields?
     ) -> Bool {
-        let bypass = current.fields.bypass
         let bypassNeedsUpdate =
-            bypass != target.bypass && (bypass == last.fields.bypass || bypass == previous?.fields.bypass)
+            current.bypass != target.bypass
+            && (current.bypass == last.bypass || current.bypass == previous?.bypass)
         for key in [\HelperProxyFields.http, \.https, \.socks] {
-            let live = current.fields[keyPath: key]
+            let live = current[keyPath: key]
             if live.enabled, live != target[keyPath: key] || bypassNeedsUpdate,
-                live == last.fields[keyPath: key] || live == previous?.fields[keyPath: key]
+                live == last[keyPath: key] || live == previous?[keyPath: key]
             {
                 return true
             }
         }
-        let activeURL = current.rawPACURLString ?? current.fields.pacURL?.absoluteString
-        return usesRecordedPAC(current, last: last, previous: previous)
-            && (!target.pacEnabled || target.pacURL?.absoluteString != activeURL || bypassNeedsUpdate)
-    }
-
-    private static func usesRecordedPAC(
-        _ current: SavedProxyState, last: SavedProxyState, previous: SavedProxyState?
-    )
-        -> Bool
-    {
-        func endpoint(_ state: SavedProxyState?) -> URLComponents? {
-            guard let state, state.fields.pacEnabled,
-                let raw = state.rawPACURLString ?? state.fields.pacURL?.absoluteString,
-                var url = URLComponents(string: raw)
-            else { return nil }
-            url.query = nil
-            url.fragment = nil
-            return url
-        }
-        guard let active = endpoint(current) else { return false }
-        return active == endpoint(last) || active == endpoint(previous)
+        return false
     }
 
     static func restoredProxy(
-        current: SavedProxyState, original: SavedProxyState, applied: SavedProxyState?,
-        previous: SavedProxyState? = nil, force: Bool
-    ) -> SavedProxyState {
-        guard !force, let applied else { return original }
+        current: HelperProxyFields, original: HelperProxyFields, applied: HelperProxyFields?,
+        previous: HelperProxyFields? = nil
+    ) -> HelperProxyFields {
         var restored = current
-        func owned<T: Equatable>(_ key: KeyPath<SavedProxyState, T>) -> Bool {
-            current[keyPath: key] == applied[keyPath: key]
+        func owned<T: Equatable>(_ key: KeyPath<HelperProxyFields, T>) -> Bool {
+            applied.map { current[keyPath: key] == $0[keyPath: key] } == true
                 || previous.map { current[keyPath: key] == $0[keyPath: key] } == true
         }
-        if owned(\.fields.http) { restored.fields.http = original.fields.http }
-        if owned(\.fields.https) { restored.fields.https = original.fields.https }
-        if owned(\.fields.socks) { restored.fields.socks = original.fields.socks }
-        if owned(\.fields.bypass) { restored.fields.bypass = original.fields.bypass }
-        if owned(\.autoDiscoveryEnabled) { restored.autoDiscoveryEnabled = original.autoDiscoveryEnabled }
-        func samePAC(_ state: SavedProxyState) -> Bool {
-            current.fields.pacEnabled == state.fields.pacEnabled
-                && (current.rawPACURLString ?? current.fields.pacURL?.absoluteString)
-                    == (state.rawPACURLString ?? state.fields.pacURL?.absoluteString)
-        }
-        if usesRecordedPAC(current, last: applied, previous: previous) || samePAC(applied)
-            || previous.map(samePAC) == true
-        {
-            restored.fields.pacEnabled = original.fields.pacEnabled
-            restored.fields.pacURL = original.fields.pacURL
-            restored.rawPACURLString = original.rawPACURLString
-        }
+        if owned(\.http) { restored.http = original.http }
+        if owned(\.https) { restored.https = original.https }
+        if owned(\.socks) { restored.socks = original.socks }
+        if owned(\.bypass) { restored.bypass = original.bypass }
         return restored
     }
 
@@ -369,68 +304,15 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         current != original && (current == applied || current == previous)
     }
 
-    private static func isLoopbackProxyHost(_ raw: String) -> Bool {
-        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
-    }
-
-    static func clearingResidualLoopbackProxies(in existing: [String: Any]) -> [String: Any]? {
-        let fields = decodeProxyState(existing).fields
-        var updated = existing
-        var changed = false
-        for (endpoint, enabled, host, port) in [
-            (fields.http, kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort),
-            (
-                fields.https, kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSProxy,
-                kSCPropNetProxiesHTTPSPort
-            ),
-            (
-                fields.socks, kSCPropNetProxiesSOCKSEnable, kSCPropNetProxiesSOCKSProxy,
-                kSCPropNetProxiesSOCKSPort
-            ),
-        ] where endpoint.enabled && isLoopbackProxyHost(endpoint.host) {
-            updated[enabled as String] = 0
-            updated[host as String] = nil
-            updated[port as String] = nil
-            changed = true
-        }
-        if fields.pacEnabled, let host = fields.pacURL?.host, isLoopbackProxyHost(host) {
-            updated[kSCPropNetProxiesProxyAutoConfigEnable as String] = 0
-            updated[kSCPropNetProxiesProxyAutoConfigURLString as String] = nil
-            changed = true
-        }
-        return changed ? updated : nil
-    }
-
-    func clearSystemProxy(force: Bool, sweep: Bool) throws {
+    func clearSystemProxy() throws {
         try withBaselineLock { cachedBaseline in
-            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force && sweep)
+            var baseline = try loadBaselineForMutationLocked(&cachedBaseline)
             guard let saved = baseline.proxiesByService else {
-                guard sweep || baseline.pendingApply?.contains(.proxy) == true else { return }
-                // Baseline missing/corrupt during explicit System Network Recovery: sweep residual loopback proxies.
+                guard baseline.pendingApply?.contains(.proxy) == true else { return }
                 try withLockedPreferences { prefs in
-                    let activeIDs = sweep ? try activeServiceIDs(in: prefs) : []
-                    var anyModified = false
-                    var firstSweepError: Error?
-                    for id in activeIDs {
-                        guard
-                            let entry = try? protocolEntry(
-                                serviceID: id, type: kSCNetworkProtocolTypeProxies, in: prefs)
-                        else { continue }
-                        guard let cleaned = Self.clearingResidualLoopbackProxies(in: entry.values) else {
-                            continue
-                        }
-                        if SCNetworkProtocolSetConfiguration(entry.proto, cleaned as CFDictionary) {
-                            anyModified = true
-                        } else if firstSweepError == nil {
-                            firstSweepError = fault(
-                                .io, "Failed to clear residual proxy configuration for service \(id).")
-                        }
-                    }
                     var committed = false
                     try commitAndApply(
-                        prefs, .proxy, changed: anyModified, baseline: &cachedBaseline, committed: &committed)
-                    if let firstSweepError { throw firstSweepError }
+                        prefs, .proxy, changed: false, baseline: &cachedBaseline, committed: &committed)
                 }
                 return
             }
@@ -453,18 +335,14 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
                     let currentDecoded = Self.decodeProxyState(entry.values)
                     let target = Self.restoredProxy(
                         current: currentDecoded, original: original,
-                        applied: remainingApplied[id], previous: baseline.previousProxiesByService?[id],
-                        force: force)
+                        applied: remainingApplied[id], previous: baseline.previousProxiesByService?[id])
                     if currentDecoded == target {
                         remaining.removeValue(forKey: id)
                         remainingApplied.removeValue(forKey: id)
                         continue
                     }
                     let restored = Self.encodeProxy(
-                        target.fields, rawPACURLOverride: target.rawPACURLString,
-                        autoDiscoveryOverride: target.autoDiscoveryEnabled,
-                        preserving: entry.values,
-                        preserveDisabledEndpoints: true)
+                        target, preserving: entry.values, preserveDisabledEndpoints: true)
                     if (entry.values as NSDictionary).isEqual(to: restored) {
                         remaining.removeValue(forKey: id)
                         remainingApplied.removeValue(forKey: id)
@@ -497,9 +375,9 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         }
     }
 
-    func clearDNS(force: Bool, sweep: Bool) throws {
+    func clearDNS() throws {
         try withBaselineLock { cachedBaseline in
-            var baseline = try loadBaselineForMutationLocked(&cachedBaseline, resetIfCorrupt: force && sweep)
+            var baseline = try loadBaselineForMutationLocked(&cachedBaseline)
             guard let saved = baseline.dnsByService else {
                 // A ULA or FakeIP address alone does not identify a ClashYuer DNS lease.
                 guard baseline.pendingApply?.contains(.dns) == true else { return }
@@ -710,32 +588,22 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         }
     }
 
-    static func decodeProxyState(_ values: [String: Any]) -> SavedProxyState {
+    static func decodeProxyState(_ values: [String: Any]) -> HelperProxyFields {
         func ep(_ en: CFString, _ host: CFString, _ port: CFString) -> HelperProxyEndpoint {
             HelperProxyEndpoint(
                 enabled: (values[en as String] as? NSNumber)?.boolValue ?? false,
                 host: values[host as String] as? String ?? "",
                 port: (values[port as String] as? NSNumber)?.intValue ?? 0)
         }
-        let rawPAC = values[kSCPropNetProxiesProxyAutoConfigURLString as String] as? String
-        let autoDiscovery = (values[kSCPropNetProxiesProxyAutoDiscoveryEnable as String] as? NSNumber)?
-            .boolValue
-        let fields = HelperProxyFields(
+        return HelperProxyFields(
             http: ep(kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort),
             https: ep(kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSProxy, kSCPropNetProxiesHTTPSPort),
             socks: ep(kSCPropNetProxiesSOCKSEnable, kSCPropNetProxiesSOCKSProxy, kSCPropNetProxiesSOCKSPort),
-            pacEnabled: (values[kSCPropNetProxiesProxyAutoConfigEnable as String] as? NSNumber)?.boolValue
-                ?? false,
-            pacURL: rawPAC.flatMap(URL.init(string:)),
             bypass: values[kSCPropNetProxiesExceptionsList as String] as? [String] ?? [])
-        return SavedProxyState(fields: fields, rawPACURLString: rawPAC, autoDiscoveryEnabled: autoDiscovery)
     }
 
     static func encodeProxy(
-        _ fields: HelperProxyFields,
-        rawPACURLOverride: String?,
-        autoDiscoveryOverride: Bool?,
-        preserving original: [String: Any],
+        _ fields: HelperProxyFields, preserving original: [String: Any],
         preserveDisabledEndpoints: Bool = false
     ) -> [String: Any] {
         var values = original
@@ -756,20 +624,11 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
         set(
             fields.socks, kSCPropNetProxiesSOCKSEnable, kSCPropNetProxiesSOCKSProxy,
             kSCPropNetProxiesSOCKSPort)
-        values[kSCPropNetProxiesProxyAutoConfigEnable as String] = fields.pacEnabled ? 1 : 0
-        let pacString = rawPACURLOverride ?? fields.pacURL?.absoluteString
-        values[kSCPropNetProxiesProxyAutoConfigURLString as String] =
-            (pacString?.isEmpty == false) ? pacString : nil
-        if let autoDiscoveryOverride {
-            values[kSCPropNetProxiesProxyAutoDiscoveryEnable as String] = autoDiscoveryOverride ? 1 : 0
-        } else {
-            values[kSCPropNetProxiesProxyAutoDiscoveryEnable as String] = nil
-        }
         values[kSCPropNetProxiesExceptionsList as String] = fields.bypass.isEmpty ? nil : fields.bypass
         return values
     }
 
-    // MARK: - Secure Baseline Backup (O_NOFOLLOW + fstat uid==0 + 0600 + Corrupt Recovery)
+    // MARK: - Secure Baseline Backup (O_NOFOLLOW + fstat uid==0 + 0600)
 
     func loadBaseline() -> Baseline {
         withBaselineLock { cachedBaseline in
@@ -789,8 +648,7 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
     }
 
     private func loadBaselineForMutationLocked(
-        _ cachedBaseline: inout Baseline?,
-        resetIfCorrupt: Bool
+        _ cachedBaseline: inout Baseline?
     ) throws -> Baseline {
         if let cached = cachedBaseline { return cached }
         switch readBaselineOutcomeLocked() {
@@ -802,10 +660,6 @@ final class SystemConfigurationNetworkAdapter: HelperSystemNetworkAdapting, Send
             cachedBaseline = decoded
             return decoded
         case .corruptRegularFile(let reason):
-            if resetIfCorrupt {
-                try saveBaselineLocked(&cachedBaseline, Baseline())
-                return Baseline()
-            }
             throw fault(.recoveryBlocked, reason)
         case .untrustedPath(let reason):
             throw fault(.permissionDenied, reason)

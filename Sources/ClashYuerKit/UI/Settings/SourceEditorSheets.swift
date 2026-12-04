@@ -476,7 +476,6 @@ struct SourceEditorSheet: View {
                 state: state, subscription: subscription,
                 displayName: trimmedName.isEmpty ? subscription.name : trimmedName,
                 previewContext: SubscriptionPreviewContext(
-                    ageIdentityKey: isRemote ? ageKey : nil,
                     bindingEdits: .init(
                         original: initialSnapshot?.boundOverrideIDs ?? subscription.enabledOverrideIDs,
                         edited: boundOverrideIDs),
@@ -617,7 +616,7 @@ struct SourceEditorSheet: View {
 
     private var globalOverridesSection: some View {
         let names = Dictionary(uniqueKeysWithValues: availableOverrideLibrary)
-        let globalIDs = state.resolvedGlobalOverrideIDs
+        let globalIDs = state.globalOverrideIDs
         return Section {
             if globalIDs.isEmpty {
                 Text(state.tr("暂无全局覆写", "No Global Overrides"))

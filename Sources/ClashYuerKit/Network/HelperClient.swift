@@ -25,13 +25,23 @@ actor HelperClient {
     }
 
     func ping(timeoutSeconds: Double = 10) async throws -> HelperStatus {
-        let reply = try await send(
-            .ping,
-            establishesLease: false,
-            allowRetryWhenLeased: true,
-            timeoutSeconds: timeoutSeconds)
+        let reply: HelperReply
+        do {
+            reply = try await send(
+                .ping,
+                establishesLease: false,
+                allowRetryWhenLeased: true,
+                timeoutSeconds: timeoutSeconds)
+        } catch AppError.helperFault(let fault)
+            where fault.code == .invalidInput && fault.stage.hasPrefix("xpc")
+        {
+            throw AppError.helperFault(
+                HelperFault(
+                    code: .invalidInput, stage: "xpc.version",
+                    message: "Incompatible Privileged Helper. Re-authorize the Privileged Helper."))
+        }
         guard case .status(let status) = reply else {
-            throw AppError.helper("Unexpected response from Helper.")
+            throw AppError.helper("Unexpected response from Helper. Re-authorize the Privileged Helper.")
         }
         guard status.protocolVersion == HelperProductIdentity.protocolVersion else {
             throw AppError.helperProtocolMismatch(
@@ -45,9 +55,9 @@ actor HelperClient {
         _ = try await send(.setSystemProxy(fields), establishesLease: true)
     }
 
-    func clearSystemProxy(force: Bool = false, timeoutSeconds: Double = 10) async throws {
+    func clearSystemProxy(timeoutSeconds: Double = 10) async throws {
         _ = try await send(
-            .clearSystemProxy(force: force),
+            .clearSystemProxy,
             establishesLease: false,
             allowRetryWhenLeased: true,
             timeoutSeconds: timeoutSeconds)
@@ -57,9 +67,9 @@ actor HelperClient {
         _ = try await send(.setDNS(servers), establishesLease: true)
     }
 
-    func clearDNS(force: Bool = false, timeoutSeconds: Double = 10) async throws {
+    func clearDNS(timeoutSeconds: Double = 10) async throws {
         _ = try await send(
-            .clearDNS(force: force),
+            .clearDNS,
             establishesLease: false,
             allowRetryWhenLeased: true,
             timeoutSeconds: timeoutSeconds)
@@ -83,7 +93,7 @@ actor HelperClient {
     func openTun(plan: HelperTunNetworkPlan, timeoutSeconds: Double = 15) async throws -> (
         HelperTunSessionInfo, FileHandle
     ) {
-        let data = try HelperXPC.encode(plan)
+        let data = try HelperXPC.encodeRequest(plan)
         return try await requestGate.withLock {
             try await self.executeWithRetry(
                 establishesLease: true,
@@ -157,17 +167,6 @@ actor HelperClient {
         connectionHoldsLease = false
     }
 
-    func recoverNetwork(id: UUID, proxyOnly: Bool, sweepProxy: Bool, sweepDNS: Bool, timeoutSeconds: Double)
-        async throws
-    {
-        _ = try await send(
-            .recoverNetwork(id: id, proxyOnly: proxyOnly, sweepProxy: sweepProxy, sweepDNS: sweepDNS),
-            establishesLease: false,
-            allowRetryWhenLeased: true,
-            timeoutSeconds: timeoutSeconds)
-        if !proxyOnly { connectionHoldsLease = false }
-    }
-
     /// Intentional disconnect when no active System Proxy / TUN / DNS / Core lease needs to remain bound to XPC.
     func disconnect() async {
         await requestGate.withLockUncancellable {
@@ -181,10 +180,10 @@ actor HelperClient {
         allowRetryWhenLeased: Bool = false,
         timeoutSeconds: Double = 15
     ) async throws -> HelperReply {
-        let requestData = try HelperXPC.encode(command)
+        let requestData = try HelperXPC.encodeRequest(command)
         let preserveConnectionOnReplyFailure: Bool =
             switch command {
-            case .ping, .setSystemProxy, .clearSystemProxy, .setDNS, .clearDNS, .recoverNetwork: true
+            case .ping, .setSystemProxy, .clearSystemProxy, .setDNS, .clearDNS: true
             default: false
             }
         return try await requestGate.withLock {

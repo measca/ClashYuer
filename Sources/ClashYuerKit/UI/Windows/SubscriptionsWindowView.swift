@@ -98,13 +98,13 @@ private enum SubscriptionsSurface {
     @MainActor
     static func activeGlobalOverrideCount(in state: AppState) -> Int {
         let valid = Set(state.overrides.map(\.id))
-        return state.resolvedGlobalOverrideIDs.filter { valid.contains($0) }.count
+        return state.globalOverrideIDs.filter { valid.contains($0) }.count
     }
 
     @MainActor
     static func customOverrideNames(for sub: Subscription, state: AppState) -> [String] {
         let nameByID = Dictionary(uniqueKeysWithValues: state.overrides.map { ($0.id, $0.name) })
-        var seen = Set(state.resolvedGlobalOverrideIDs)
+        var seen = Set(state.globalOverrideIDs)
         var names = sub.enabledOverrideIDs.compactMap { seen.insert($0).inserted ? nameByID[$0] : nil }
         if !sub.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             names.append(state.tr("行内覆写", "Inline YAML"))
@@ -222,7 +222,7 @@ struct SubscriptionsWindowView: View {
     @State private var editingSub: Subscription?
     @State private var previewingSub: Subscription?
     @State private var pendingDeleteSub: Subscription?
-    @State private var presentedError: String?
+    @State private var errorWindow = WeakWindowBox()
 
     var body: some View {
         let refreshedAll = refreshedAllFeedback.isActive
@@ -240,17 +240,12 @@ struct SubscriptionsWindowView: View {
                 if !state.subscriptions.isEmpty {
                     Button {
                         Task {
-                            let beforeStamps = Dictionary(
-                                uniqueKeysWithValues: state.subscriptions.map { ($0.id, $0.updatedAt) })
-                            if let err = await state.refreshAllSubscriptions(
-                                notifyError: true, showErrorToast: false, showSuccessToast: false),
-                                !err.isEmpty
-                            {
-                                presentLocalError(err)
-                            } else if state.subscriptions.contains(where: {
-                                beforeStamps[$0.id] != $0.updatedAt
-                            }) {
-                                refreshedAllFeedback.trigger()
+                            await NativeErrorContext.$window.withValue(errorWindow) {
+                                switch await state.refreshAllSubscriptions() {
+                                case .updated: refreshedAllFeedback.trigger()
+                                case .failed(let message): presentLocalError(message)
+                                case .skipped, .cancelled: break
+                                }
                             }
                         }
                     } label: {
@@ -323,10 +318,10 @@ struct SubscriptionsWindowView: View {
                 if let target = pendingDeleteSub {
                     pendingDeleteSub = nil
                     Task {
-                        if let err = await state.deleteSubscription(target.id, showErrorToast: false),
-                            !err.isEmpty
-                        {
-                            presentLocalError(err)
+                        await NativeErrorContext.$window.withValue(errorWindow) {
+                            if let error = await state.deleteSubscription(target.id, showErrorToast: false) {
+                                presentLocalError(error)
+                            }
                         }
                     }
                 }
@@ -337,7 +332,7 @@ struct SubscriptionsWindowView: View {
                 Text(deleteDialogMessage(for: sub))
             }
         }
-        .localErrorAlert(state: state, presentedError: $presentedError)
+        .background(HostWindowReader(box: errorWindow))
     }
 
     private func deleteDialogMessage(for sub: Subscription) -> String {
@@ -454,20 +449,21 @@ struct SubscriptionsWindowView: View {
             onActivate: {
                 guard state.selectedSubscriptionID != id, !state.isCoreLifecycleBusy else { return }
                 Task {
-                    if let err = await state.selectSubscription(id, showErrorToast: false), !err.isEmpty {
-                        presentLocalError(err)
+                    await NativeErrorContext.$window.withValue(errorWindow) {
+                        if let error = await state.selectSubscription(id, showErrorToast: false) {
+                            presentLocalError(error)
+                        }
                     }
                 }
             },
             onRefresh: {
                 Task {
-                    let beforeStamp = state.subscriptions.first { $0.id == id }?.updatedAt
-                    if let err = await state.refreshSubscription(
-                        id, notifyError: true, showErrorToast: false, showSuccessToast: false), !err.isEmpty
-                    {
-                        presentLocalError(err)
-                    } else if state.subscriptions.first(where: { $0.id == id })?.updatedAt != beforeStamp {
-                        refreshedSubs.trigger(id)
+                    await NativeErrorContext.$window.withValue(errorWindow) {
+                        switch await state.refreshSubscription(id) {
+                        case .updated: refreshedSubs.trigger(id)
+                        case .failed(let message): presentLocalError(message)
+                        case .skipped, .cancelled: break
+                        }
                     }
                 }
             },
@@ -545,7 +541,11 @@ struct SubscriptionsWindowView: View {
     }
 
     private func presentLocalError(_ message: String) {
-        if !message.isEmpty { presentedError = message }
+        guard message != CoreOperationCoordinator.abortedSyncError, !state.isPresentedCoreFailure(message)
+        else {
+            return
+        }
+        NativeErrorContext.$window.withValue(errorWindow) { state.presentNativeError(message) }
     }
 }
 

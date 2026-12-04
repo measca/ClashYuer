@@ -271,124 +271,49 @@ struct ValidatedCompileCache {
     let compiled: CompiledCoreConfig
 }
 
-/// Identifies the service to resume after a failed change, including user stops that have already finished.
-@MainActor
-struct CoreRecoveryPoint {
-    private let subscriptionID: UUID?
-    private let installationID: UUID?
-    private let compiledSHA256: String?
-    private let observedConfig: CoreObservedConfig?
-    private let stopGeneration: UInt64
-    private let completedStopGeneration: UInt64
-
-    init(state: AppState) {
-        subscriptionID = state.coreState.runningInfo?.subscriptionID
-        installationID = state.coreState.runningInfo?.installationID
-        compiledSHA256 = state.coreState.runningInfo?.compiledSHA256
-        observedConfig = state.coreState.runningInfo?.observedConfig
-        stopGeneration = state.coreOps.stopGeneration
-        completedStopGeneration = state.coreOps.completedStopGeneration
-    }
-
-    func canRestoreRunningService(in state: AppState) -> Bool {
-        guard let info = state.coreState.runningInfo else { return false }
-        return info.subscriptionID == subscriptionID && state.selectedSubscriptionID == subscriptionID
-            && info.installationID == installationID && state.selectedInstallationID == installationID
-            && completedStopGeneration == state.coreOps.completedStopGeneration
-            && !state.coreOps.stopRequested && !state.isShuttingDown && !Task.isCancelled
-    }
-
-    func recover(after failure: String, in state: AppState, restoreChangedConfig: Bool = false) async
-        -> String
-    {
-        switch state.coreState {
-        case .failed where stopGeneration == state.coreOps.stopGeneration: break
-        case .running(let info)
-        where restoreChangedConfig && completedStopGeneration == state.coreOps.completedStopGeneration
-            && (info.compiledSHA256 != compiledSHA256 || info.subscriptionID != subscriptionID
-                || info.installationID != installationID || info.observedConfig.mode != observedConfig?.mode
-                || info.observedConfig.logLevel != observedConfig?.logLevel):
-            break
-        default: return failure
-        }
-        guard let subscriptionID, let installationID,
-            state.selectedSubscriptionID == subscriptionID, state.selectedInstallationID == installationID,
-            !state.coreOps.isLocked, !state.coreOps.stopRequested,
-            !state.isShuttingDown, !Task.isCancelled,
-            (failure != CoreOperationCoordinator.abortedSyncError || restoreChangedConfig)
-        else { return failure }
-        if let error = await state.performCoreStartOrSync(
-            skipIfUnchanged: restoreChangedConfig && state.coreState.isRunning,
-            allowHotReload: state.settings.general.hotReloadOnSubscriptionSwitch,
-            silent: true, showErrorToast: false),
-            error != CoreOperationCoordinator.abortedSyncError
-        {
-            let detail = state.tr(
-                "恢复原代理服务失败：\(error)", "Failed to restore the previous proxy service: \(error)")
-            return state.reportError(AppError.coreProcessFailed(failure + "\n" + detail), showToast: false)
-        }
-        return failure
-    }
-}
-
 /// A lifecycle change can arrive during either the Helper write or disk confirmation.
 @MainActor
 final class SettingsProxyTransaction {
     var needsSync = false
-    var attemptedDNSSync = false
-    private(set) var attemptedWrite = false
+    private(set) var bindingSequence: UInt64?
+    private(set) var bindingSession: CoreRunState.SessionIdentity?
+    var appliedCoreSession: CoreRunState.SessionIdentity?
+    private(set) var confirmedStateWrite = false
+    var invalidatedCoreSequence: UInt64?
+    var restoredOverridesNeedSave = false
 
     func commit(
-        in state: AppState, forceBinding: Bool, restoring: Bool = false,
-        checkCommit: () throws -> Void = {}
-    ) async throws -> Bool {
+        in state: AppState, forceBinding: Bool, checkCommit: () throws -> Void = {}
+    ) async throws {
         let requested = state.settings.systemProxy
         var force = forceBinding
-        var errors: [String] = []
         repeat {
             try checkCommit()
             let info = state.coreState.runningInfo
             let listeners = info?.listeners ?? state.settings.proxy.listeners
-            var target = requested
-            if !listeners.hasProxyListener && (!restoring || info != nil) { target.enabled = false }
-            let shouldApply = force || needsSync || target != requested
+            let shouldApply = force || needsSync
             needsSync = false
             force = false
-            let canApply =
-                restoring
-                ? info != nil && !state.isShuttingDown && !state.coreOps.stopRequested
-                : info != nil || !target.enabled
-            if restoring, attemptedDNSSync, canApply, let info {
-                do {
-                    try await state.networkManager.applyAutoDNSIfNeeded(
-                        enabled: state.settings.tun.autoDNS, allowed: info.autoDNSAllowed,
-                        dnsServers: info.tunDNSServers)
-                } catch { errors.append(error.localizedDescription) }
-            }
-            if shouldApply && canApply {
-                attemptedWrite = true
-                do {
-                    try await state.networkManager.applySystemProxy(
-                        settings: target, listeners: listeners, restoringAfterFailedWrite: restoring)
-                } catch {
-                    guard restoring else { throw error }
-                    errors.append(
-                        state.tr("恢复原系统代理失败：", "Failed to restore the previous system proxy: ")
-                            + error.localizedDescription)
+            if shouldApply {
+                if info != nil { bindingSequence = state.coreOps.lastStateSequence }
+                if requested.enabled, !listeners.hasProxyListener {
+                    throw AppError.invalidInput(
+                        state.tr(
+                            "启用系统代理前，请至少开启一个代理监听端口。",
+                            "Enable at least one proxy listener before enabling System Proxy."))
+                }
+                if info != nil || !requested.enabled {
+                    bindingSession = state.coreState.sessionIdentity
+                    try await state.networkManager.applySystemProxy(settings: requested, listeners: listeners)
                 }
             }
             try checkCommit()
             if needsSync { continue }
-            state.settings.systemProxy = target
-            do { try await state.confirmSettingsSave() } catch {
-                guard restoring else { throw error }
-                errors.append(error.localizedDescription)
-            }
+            try await state.confirmSettingsSave()
+            confirmedStateWrite = true
             try checkCommit()
         } while needsSync
         state.coreOps.settingsProxyTransaction = nil
-        if !errors.isEmpty { throw AppError.coreProcessFailed(errors.joined(separator: "\n")) }
-        return requested.enabled && !state.settings.systemProxy.enabled
     }
 }
 
@@ -400,7 +325,6 @@ final class CoreOperationCoordinator {
 
     struct PendingSync {
         var skipIfUnchanged: Bool
-        var stopCurrentOnFailure: Bool
         var allowHotReload: Bool
         var closeConnectionsOnHotReload: Bool
         var silent: Bool
@@ -411,7 +335,6 @@ final class CoreOperationCoordinator {
     private(set) var isLocked = false
     private var activeStopRequestCount = 0
     private(set) var stopGeneration: UInt64 = 0
-    var completedStopGeneration: UInt64 = 0
     var stopRequested: Bool { activeStopRequestCount > 0 }
     var isTunToggleInFlight = false
     var isSystemProxyInFlight = false
@@ -424,6 +347,7 @@ final class CoreOperationCoordinator {
     var settingsProxyTransaction: SettingsProxyTransaction?
     private(set) var isShuttingDown = false
     var lastStateSequence: UInt64 = 0
+    var lastPresentedFailureSequence: UInt64?
     var modePatchGeneration: UInt64 = 0
     var pendingValidatedCompile: ValidatedCompileCache?
     var lastSyncedSettings: AppSettings = .init()
@@ -514,9 +438,6 @@ final class CoreOperationCoordinator {
     func cancelActiveBatchWaiter(_ id: UUID) {
         guard let cont = activeBatchWaiters.removeValue(forKey: id) else { return }
         cont.resume(returning: Self.abortedSyncError)
-        if activeBatchWaiters.isEmpty && pendingSync == nil {
-            activeRunnerTask?.cancel()
-        }
     }
 
     private func failAndDrainPendingSync(with result: String?) {
@@ -535,7 +456,6 @@ final class CoreOperationCoordinator {
 
     func enqueueAndAwaitSync(
         skipIfUnchanged: Bool,
-        stopCurrentOnFailure: Bool,
         allowHotReload: Bool = false,
         closeConnectionsOnHotReload: Bool = false,
         silent: Bool,
@@ -551,7 +471,6 @@ final class CoreOperationCoordinator {
                 }
                 if var existing = self.pendingSync {
                     existing.skipIfUnchanged = existing.skipIfUnchanged && skipIfUnchanged
-                    existing.stopCurrentOnFailure = existing.stopCurrentOnFailure || stopCurrentOnFailure
                     existing.allowHotReload = existing.allowHotReload && allowHotReload
                     existing.closeConnectionsOnHotReload =
                         existing.closeConnectionsOnHotReload || closeConnectionsOnHotReload
@@ -564,7 +483,6 @@ final class CoreOperationCoordinator {
                 } else {
                     var fresh = PendingSync(
                         skipIfUnchanged: skipIfUnchanged,
-                        stopCurrentOnFailure: stopCurrentOnFailure,
                         allowHotReload: allowHotReload,
                         closeConnectionsOnHotReload: closeConnectionsOnHotReload,
                         silent: silent,
@@ -575,8 +493,12 @@ final class CoreOperationCoordinator {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                if let cont = self?.pendingSync?.completionWaiters.removeValue(forKey: waiterID) {
+                guard let self else { return }
+                if let cont = pendingSync?.completionWaiters.removeValue(forKey: waiterID) {
+                    if pendingSync?.completionWaiters.isEmpty == true { pendingSync = nil }
                     cont.resume(returning: Self.abortedSyncError)
+                } else {
+                    cancelActiveBatchWaiter(waiterID)
                 }
             }
         }

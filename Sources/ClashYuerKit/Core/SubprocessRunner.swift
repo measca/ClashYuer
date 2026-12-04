@@ -103,19 +103,26 @@ enum POSIXSpawn {
         return pid
     }
 
-    /// Event-driven `NOTE_EXIT` kqueue process termination with zero `usleep` polling or blocked GCD threads.
+    /// A tracked child that is no longer our child has already been reaped. A recycled PID must not be signaled.
+    static func hasExited(pid: pid_t, trackedChild: Bool) -> Bool {
+        var status: Int32 = 0
+        let reaped = waitpidNoEINTR(pid, &status, WNOHANG)
+        if reaped == pid || (trackedChild && reaped == -1 && errno == ECHILD) { return true }
+        return kill(pid, 0) == -1 && errno == ESRCH
+    }
+
+    /// Watches the process while waiting for proof of exit, including after the final SIGKILL deadline.
     static func terminateEventDriven(
         pid: pid_t,
         termTimeoutSeconds: Double = 3.0,
         killTimeoutSeconds: Double = 1.0,
-        reverifyBeforeKill: (@Sendable () -> Bool)? = nil
-    ) async {
-        guard pid > 1 else { return }
-        var initialStatus: Int32 = 0
-        if waitpidNoEINTR(pid, &initialStatus, WNOHANG) == pid { return }
-        if kill(pid, 0) != 0 && (errno == ESRCH || errno == EPERM) { return }
+        verifyOwnership: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard pid > 1 else { return false }
+        let trackedChild = verifyOwnership == nil
+        if hasExited(pid: pid, trackedChild: trackedChild) { return true }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let queue = DispatchQueue(label: "com.clashyuer.core.reap.\(pid)", qos: .userInitiated)
             final class ReapState: Sendable {
                 struct Inner {
@@ -124,9 +131,9 @@ enum POSIXSpawn {
                     var timers: [DispatchSourceTimer] = []
                 }
                 let inner = Mutex(Inner())
-                let continuation: CheckedContinuation<Void, Never>
-                init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
-                func complete() {
+                let continuation: CheckedContinuation<Bool, Never>
+                init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+                func complete(_ exited: Bool) {
                     let shouldResume = inner.withLock { s -> Bool in
                         guard !s.finished else { return false }
                         s.finished = true
@@ -136,47 +143,43 @@ enum POSIXSpawn {
                         s.timers.removeAll()
                         return true
                     }
-                    if shouldResume { continuation.resume() }
+                    if shouldResume { continuation.resume(returning: exited) }
                 }
             }
 
             let reapState = ReapState(continuation)
-            @Sendable func checkExited() -> Bool {
-                var st: Int32 = 0
-                if POSIXSpawn.waitpidNoEINTR(pid, &st, WNOHANG) == pid { return true }
-                return kill(pid, 0) != 0 && (errno == ESRCH || errno == EPERM)
+            @Sendable func checkExited() -> Bool { hasExited(pid: pid, trackedChild: trackedChild) }
+            @Sendable func signalOwnedProcess(_ signal: Int32) {
+                if checkExited() {
+                    reapState.complete(true)
+                } else if verifyOwnership?() == false {
+                    reapState.complete(checkExited())
+                } else {
+                    let target = getpgid(pid) == pid ? -pid : pid
+                    _ = Darwin.kill(target, signal)
+                }
             }
 
             queue.async {
                 if checkExited() {
-                    reapState.complete()
+                    reapState.complete(true)
                     return
                 }
                 let procSource = DispatchSource.makeProcessSource(
                     identifier: pid, eventMask: .exit, queue: queue)
-                procSource.setEventHandler { if checkExited() { reapState.complete() } }
+                procSource.setEventHandler { if checkExited() { reapState.complete(true) } }
 
                 let pollTimer = DispatchSource.makeTimerSource(queue: queue)
                 pollTimer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25))
-                pollTimer.setEventHandler { if checkExited() { reapState.complete() } }
+                pollTimer.setEventHandler { if checkExited() { reapState.complete(true) } }
 
                 let killTimer = DispatchSource.makeTimerSource(queue: queue)
                 killTimer.schedule(deadline: .now() + termTimeoutSeconds)
-                killTimer.setEventHandler {
-                    if checkExited() || (reverifyBeforeKill != nil && reverifyBeforeKill?() == false) {
-                        reapState.complete()
-                        return
-                    }
-                    if getpgid(pid) == pid { _ = Darwin.kill(-pid, SIGKILL) }
-                    _ = Darwin.kill(pid, SIGKILL)
-                }
+                killTimer.setEventHandler { signalOwnedProcess(SIGKILL) }
 
                 let finalTimer = DispatchSource.makeTimerSource(queue: queue)
                 finalTimer.schedule(deadline: .now() + termTimeoutSeconds + killTimeoutSeconds)
-                finalTimer.setEventHandler {
-                    _ = checkExited()
-                    reapState.complete()
-                }
+                finalTimer.setEventHandler { reapState.complete(checkExited()) }
 
                 reapState.inner.withLock { s in
                     s.procSource = procSource
@@ -187,9 +190,8 @@ enum POSIXSpawn {
                 killTimer.resume()
                 finalTimer.resume()
 
-                if getpgid(pid) == pid { _ = Darwin.kill(-pid, SIGTERM) }
-                _ = Darwin.kill(pid, SIGTERM)
-                if checkExited() { reapState.complete() }
+                signalOwnedProcess(SIGTERM)
+                if checkExited() { reapState.complete(true) }
             }
         }
     }

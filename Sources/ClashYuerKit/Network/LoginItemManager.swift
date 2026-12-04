@@ -237,30 +237,21 @@ enum SystemServices {
         hasInstalledLocal: Bool
     ) {
         await Task.detached(priority: .utility) {
-            let signedReq = helperServerSigningRequirement()
+            let signed = helperServerSigningRequirement() != nil
             let hasInstalledLocal = hasInstalledLocalHelperFiles()
-            let hasLegacyLocal = signedReq != nil && hasInstalledLocal
-            let status: HelperAuthorizationStatus
-            if signedReq != nil {
-                let plist = HelperProductIdentity.serviceIdentifier + ".plist"
-                switch SMAppService.daemon(plistName: plist).status {
-                case .enabled: status = .enabled
-                case .requiresApproval: status = .needsApproval
-                case .notRegistered, .notFound: status = .notInstalled
-                @unknown default: status = .error("Unknown helper registration status.")
-                }
-            } else if isLocalHelperInstalledAndMatching() {
-                status = .enabled
-            } else {
-                status = canInstallLocalHelper() ? .notInstalled : .notConfigured
-            }
+            let hasLegacyLocal = signed && hasInstalledLocal
+            let status = helperRegistrationStatus(signed: signed)
             return (status, hasLegacyLocal, hasInstalledLocal)
         }.value
     }
 
     @MainActor
     static func helperDaemonStatus() -> HelperAuthorizationStatus {
-        if helperServerSigningRequirement() != nil {
+        helperRegistrationStatus(signed: helperServerSigningRequirement() != nil)
+    }
+
+    private static func helperRegistrationStatus(signed: Bool) -> HelperAuthorizationStatus {
+        if signed {
             let plist = HelperProductIdentity.serviceIdentifier + ".plist"
             switch SMAppService.daemon(plistName: plist).status {
             case .enabled: return .enabled
@@ -352,65 +343,44 @@ enum SystemServices {
             }
             let previous = state.coreState.runningInfo
             state.coreOps.pushStopRequest()
-            let resumeGeneration = state.coreOps.stopGeneration &+ (previous?.tunEnabled == true ? 1 : 0)
-            @MainActor func removeAfterCleanup() async throws -> Bool {
-                defer { state.coreOps.popStopRequest() }
-                if previous?.tunEnabled == true, let failure = await state.stopCore() {
-                    throw AppError.helper(failure)
+            defer { state.coreOps.popStopRequest() }
+
+            do {
+                if previous?.tunEnabled == true {
+                    if let failure = await state.stopCore() { throw AppError.helper(failure) }
+                } else {
+                    try await state.networkManager.restoreAll()
                 }
-                if let failure = await state.networkManager.cleanupAll() { throw AppError.helper(failure) }
-                if SystemNetworkManager.hasResidualBaseline {
-                    try await state.networkManager.restoreResidualOnLaunch(timeoutSeconds: 5)
-                }
-                guard !state.isShuttingDown, !Task.isCancelled else { return false }
+                guard !state.isShuttingDown, !Task.isCancelled else { return nil }
                 let result = await remove(state.language == .english)
                 state.helperState.applyUpdatedStatus(result.status)
-                if let error = result.error { throw AppError.helper(error) }
-                return !result.cancelled
-            }
-            var failures: [String] = []
-            do {
-                if try await removeAfterCleanup() {
-                    state.settings.systemProxy.enabled = false
-                    state.settings.tunEnabled = false
-                    state.coreOps.lastSyncedSettings.systemProxy.enabled = false
-                    state.coreOps.lastSyncedSettings.tunEnabled = false
-                    do { try await state.storage.saveStateConfirmed(state.persistableData) } catch {
-                        state.saveData()
-                        return state.reportError(error, showToast: false)
-                    }
-                    state.appendLog(.info, "Privileged Helper uninstalled.", source: "helper")
-                    state.showToast(state.tr("特权助手已卸载", "Privileged Helper uninstalled."))
-                    return nil
-                }
-            } catch { failures.append(error.localizedDescription) }
-            if let previous, state.coreOps.stopGeneration == resumeGeneration,
-                !state.isShuttingDown, !state.coreOps.stopRequested, !Task.isCancelled,
-                state.selectedInstallationID == previous.installationID,
-                state.selectedSubscriptionID == previous.subscriptionID
-            {
-                if let running = state.coreState.runningInfo {
-                    do { try await state.syncNetworkBindings(for: running) } catch {
-                        failures.append(error.localizedDescription)
-                    }
-                } else if previous.tunEnabled {
-                    let ready = await state.ensureHelperReady(
-                        featureZh: "TUN", featureEn: "TUN", interactive: false)
-                    if !ready {
-                        failures.append(
-                            state.tr(
-                                "特权助手不可用，未能恢复 TUN。", "The helper is unavailable. TUN could not be restored."))
-                    } else if state.coreOps.stopGeneration == resumeGeneration, !state.coreOps.isLocked,
-                        state.selectedInstallationID == previous.installationID,
-                        state.selectedSubscriptionID == previous.subscriptionID, !state.coreState.isRunning,
-                        let error = await state.startCore(showErrorToast: false)
+                if result.cancelled || result.error != nil {
+                    var failures = [result.error].compactMap { $0 }
+                    if result.status == .enabled, !state.isShuttingDown, !Task.isCancelled,
+                        let previous, !previous.tunEnabled,
+                        let running = state.coreState.runningInfo, running.pid == previous.pid,
+                        running.subscriptionID == previous.subscriptionID,
+                        running.endpoint == previous.endpoint
                     {
-                        failures.append(error)
+                        do { try await state.syncNetworkBindings(for: running) } catch {
+                            failures.append(error.localizedDescription)
+                        }
                     }
+                    if failures.isEmpty { return nil }
+                    throw AppError.helper(failures.joined(separator: "\n"))
                 }
+
+                state.settings.systemProxy.enabled = false
+                state.settings.tunEnabled = false
+                state.coreOps.lastSyncedSettings.systemProxy.enabled = false
+                state.coreOps.lastSyncedSettings.tunEnabled = false
+                try await state.storage.saveStateConfirmed(state.persistableData)
+                state.appendLog(.info, "Privileged Helper uninstalled.", source: "helper")
+                state.showToast(state.tr("特权助手已卸载", "Privileged Helper uninstalled."))
+                return nil
+            } catch {
+                return state.reportError(error, showToast: false)
             }
-            guard !failures.isEmpty else { return nil }
-            return state.reportError(AppError.helper(failures.joined(separator: "\n")), showToast: false)
         }
     }
 
@@ -479,7 +449,7 @@ enum SystemServices {
         let scriptBody = """
             set -eu
             umask 022
-            for p in /Library/PrivilegedHelperTools /Library/LaunchDaemons '\(localHelperSupportDir)' '\(localHelperBinaryPath)' '\(localLaunchDaemonPlistPath)' '\(localClientCDHashPath)' '\(localHelperSHA256Path)' '\(localHelperSupportDir)/baseline.json'; do
+            for p in /Library/PrivilegedHelperTools /Library/LaunchDaemons '\(localHelperSupportDir)' '\(localHelperBinaryPath)' '\(localLaunchDaemonPlistPath)' '\(localClientCDHashPath)' '\(localHelperSHA256Path)' '\(HelperProductIdentity.networkBaselinePath)'; do
               if [ -L "$p" ]; then
                 echo "Refusing symlink at privileged path: $p" >&2
                 exit 1
@@ -580,9 +550,7 @@ enum SystemServices {
             done
             /bin/launchctl bootout system/\(HelperProductIdentity.serviceIdentifier) >/dev/null 2>&1 || true
             /bin/rm -f '\(localLaunchDaemonPlistPath)' '\(localHelperBinaryPath)' '\(localClientCDHashPath)' '\(localHelperSHA256Path)'
-            if [ ! -f '\(localHelperSupportDir)/baseline.json' ]; then
-              /bin/rm -rf '\(localHelperSupportDir)'
-            fi
+            /bin/rmdir '\(localHelperSupportDir)' 2>/dev/null || true
             """
 
         let result = await runAdminShellScript(scriptBody, prompt: prompt)

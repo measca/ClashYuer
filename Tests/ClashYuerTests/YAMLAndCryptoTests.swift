@@ -175,10 +175,23 @@ final class YAMLAndCryptoTests: XCTestCase {
         XCTAssertEqual(
             cors["allow-origins"], .sequence([.scalar(.string("https://clashyuer.invalid"))]))
 
-        // Sandboxed provider path & URL namespacing
-        let escapedRel = try XCTUnwrap(compiled.providerPaths["rule-providers|escaped"])
-        XCTAssertFalse(escapedRel.contains(".."))
-        XCTAssertTrue(escapedRel.hasPrefix("providers/"))
+        XCTAssertEqual(compiled.providerPaths["rule-providers|local"], "rules/local.yaml")
+        let remotePath = try XCTUnwrap(compiled.providerPaths["rule-providers|remoteA"])
+        XCTAssertTrue(remotePath.hasPrefix("providers/rule-providers/"))
+        for path in ["../../state.json", "/etc/passwd", "~/rules.yaml"] {
+            let override = "rule-providers: {local: {path: '\(path)'}}"
+            XCTAssertThrowsError(
+                try driver.compile(
+                    .init(
+                        subscriptionYAML: subYAML, overrideYAMLs: [override], settings: settings,
+                        ipv6Available: true))
+            ) { error in
+                guard case AppError.invalidInput(let detail)? = error as? AppError else {
+                    return XCTFail("Unexpected provider path error: \(error)")
+                }
+                XCTAssertTrue(detail.contains("provider 'local'"))
+            }
+        }
 
         // FakeIP 172.19.0.0/16 pinned against broader 172.16.0.0/12 exclude & overrides conflicting tun.inet4-address
         let plan = try XCTUnwrap(compiled.tunPlan)
@@ -313,98 +326,7 @@ final class YAMLAndCryptoTests: XCTestCase {
             try AgeDecryptor.decryptIfNeeded(Data(mixedScrypt.utf8), identityKey: identity))
     }
 
-    @MainActor
-    func testPACTemplateSizeLimitAndLegacyFile() async throws {
-        let storage = makeTempStorage()
-        let network = SystemNetworkManager(storage: storage)
-        let prefix = "function FindProxyForURL(url, host) { return 'DIRECT'; }\n// 端口 %mixed-port%"
-        let limit = 1_048_576
-        let exact = prefix + String(repeating: " ", count: limit - prefix.utf8.count)
-        struct Cases: Decodable {
-            let valid: [String]
-            let invalid: [String]
-        }
-        let casesURL = try XCTUnwrap(
-            Bundle.module.url(forResource: "Fixtures/PACValidation", withExtension: "json"))
-        let cases = try JSONDecoder().decode(Cases.self, from: Data(contentsOf: casesURL))
-        for valid in cases.valid + [exact] {
-            try await network.savePACScript(valid, listeners: .init(), applyLive: false)
-            XCTAssertTrue(try storage.readPACScript() == valid)
-        }
-        let oversized = exact + " "
-        XCTAssertLessThan(PACServer.render(template: oversized, listeners: .init()).utf8.count, limit)
-        for invalid in cases.invalid + [oversized] {
-            do {
-                try await network.savePACScript(invalid, listeners: .init(), applyLive: false)
-                XCTFail("Invalid PAC replaced the saved script: \(invalid.prefix(80))")
-            } catch { XCTAssertTrue(error is AppError) }
-            XCTAssertTrue(try storage.readPACScript() == exact)
-        }
-        try Data(oversized.utf8).write(to: storage.pacFileURL)
-        XCTAssertThrowsError(try storage.readPACScript())
-        let draft = PACScriptDraftModel()
-        draft.loadIfNeeded(from: storage)
-        XCTAssertNotNil(draft.loadError)
-        XCTAssertFalse(draft.isDirty)
-        XCTAssertTrue(try Data(contentsOf: storage.pacFileURL) == Data(oversized.utf8))
-        try Data(exact.utf8).write(to: storage.pacFileURL)
-        draft.loadIfNeeded(from: storage)
-        XCTAssertNil(draft.loadError)
-        XCTAssertTrue(draft.currentScript == exact)
-    }
-
-    func testSupersededPACValidationCannotPublish() async throws {
-        enum Action: CaseIterable { case stop, replace, cancel }
-        let template = AppStorage.defaultPACScript()
-        for action in Action.allCases {
-            let entered = expectation(description: "Validating PAC")
-            let gate = AsyncStream<Void>.makeStream()
-            let server = PACServer { _ in
-                entered.fulfill()
-                for await _ in gate.stream {}
-            }
-            let pending = Task {
-                if action == .replace { return try await server.update(template: "old", listeners: .init()) }
-                return try await server.start(template: "old", listeners: .init())
-            }
-            await fulfillment(of: [entered], timeout: 2)
-            var expected: URL?
-            switch action {
-            case .stop: await server.stop()
-            case .replace:
-                let url = try await server.start(template: template, listeners: .init())
-                let same = try await server.update(
-                    template: template, listeners: .init(), forceCacheBust: false)
-                XCTAssertEqual(url, same)
-                expected = try await server.update(template: template, listeners: .init())
-                XCTAssertNotEqual(url, expected)
-            case .cancel: pending.cancel()
-            }
-            gate.continuation.finish()
-            guard case .failure(let error) = await pending.result else {
-                return XCTFail("Stale PAC: \(action)")
-            }
-            XCTAssertEqual(error as? AppError, .cancelled)
-            let current = await server.currentURL
-            XCTAssertEqual(current, expected)
-            await server.stop()
-        }
-    }
-
-    func testPACServerRenderClassificationAndValidation() async throws {
-        let mixed = ListenerSettings(mixed: .init(number: 7895, enabled: true))
-        let socks = ListenerSettings(
-            mixed: .init(number: 7890, enabled: false), socks: .init(number: 7892, enabled: true))
-        for (template, ports, required, excluded) in [
-            (AppStorage.defaultPACScript(), mixed, "127.0.0.1:7895", "7895; DIRECT;"),
-            (try fixtureText("Example.pac"), socks, "SOCKS5 127.0.0.1:7892", "PROXY "),
-        ] {
-            let rendered = PACServer.render(template: template, listeners: ports)
-            XCTAssertTrue(rendered.contains(required))
-            XCTAssertFalse(rendered.contains(excluded))
-            try PACServer.validate(script: rendered)
-        }
-
+    func testLoopbackWebSocketConnectionBoundaries() async throws {
         // Mid-handshake `MihomoSession.close()` / `LoopbackWebSocketClient.close()` must abort immediately (not hang until timeout)
         let stalled = try TestNet.openStalledLoopbackListener()
         defer { Darwin.close(stalled.fd) }
@@ -457,16 +379,6 @@ final class YAMLAndCryptoTests: XCTestCase {
             XCTFail("Expected HTTP 200 non-upgrade response to throw coreAPIError(200)")
         } catch {
             XCTAssertEqual((error as? AppError)?.httpStatusCode, 200)
-        }
-
-        let requestLines: [(String, PACServer.RequestClassification)] = [
-            ("GET /proxy.pac?v=2", .pac(isHead: false)), ("HEAD /proxy.pac", .pac(isHead: true)),
-            ("POST /proxy.pac", .methodNotAllowed), ("GET /proxy.pac.bak", .notFound),
-        ]
-        for (line, expected) in requestLines {
-            XCTAssertEqual(
-                PACServer.classifyHTTPRequestLine(from: Data("\(line) HTTP/1.1\r\n\r\n".utf8)), expected, line
-            )
         }
 
     }
@@ -540,22 +452,12 @@ final class YAMLAndCryptoTests: XCTestCase {
             texts(.key, in: yamlEdge, spans: yamlEdgeSpans),
             ["url", "cidr", "escaped", "typing", "plainBrace"])
 
-        let examplePAC = try fixtureText("Example.pac")
-        let mlSpans = SyntaxHighlighter.tokenize(examplePAC, language: .javascript)
-        XCTAssertEqual(mlSpans.filter { $0.kind == .comment }.count, 1)
-        XCTAssertEqual(mlSpans.filter { $0.kind == .overrideModifier }.count, 2)
-        XCTAssertTrue(texts(.keyword, in: examplePAC, spans: mlSpans).contains("if"))
-
         let flowYAML = "- { name: \"🇺🇸 US #1\", port: 443, udp: true } # proxy\n"
         let flowSpans = SyntaxHighlighter.tokenize(flowYAML, language: .yaml)
         XCTAssertEqual(texts(.key, in: flowYAML, spans: flowSpans), ["name", "port", "udp"])
         XCTAssertEqual(flowSpans.filter { $0.kind == .comment }.count, 1)
 
         let bannerYAML = String(repeating: "# comment banner\n", count: 30) + "payload:\n  - '+.apple.com'\n"
-        let jsKinds: Set<SyntaxTokenKind> = [
-            .comment, .keyword, .function, .number, .string, .overrideModifier,
-        ]
-        XCTAssertEqual(jsKinds.subtracting(mlSpans.map(\.kind)), [])
 
         let ruleSetSample = "# Header\n+.google.com\nIP-CIDR,192.168.0.0/16\n"
         let rsKinds = Set(SyntaxHighlighter.tokenize(ruleSetSample, language: .ruleSet).map(\.kind))

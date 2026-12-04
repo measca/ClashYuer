@@ -20,7 +20,6 @@ struct CoreCompileInput: Sendable {
     var preparsedSubscription: YAMLMapping? = nil
     var overrideYAMLs: [String] = []
     let settings: AppSettings
-    var modeOverride: CoreMode? = nil
     var ipv6Available: Bool? = nil
 }
 
@@ -184,7 +183,7 @@ struct MihomoDriver: Sendable {
         mapping["ipv6"] = .scalar(.boolean(s.proxy.ipv6))
         mapping["tcp-concurrent"] = .scalar(.boolean(s.proxy.tcpConcurrent))
         mapping["log-level"] = .scalar(.string(s.proxy.logLevel.rawValue))
-        mapping["mode"] = .scalar(.string((input.modeOverride ?? s.mode).rawValue))
+        mapping["mode"] = .scalar(.string(s.mode.rawValue))
 
         let tunEnabled = s.tunEnabled
         var baseTun: YAMLMapping = if case .mapping(let m) = mapping["tun"] { m } else { [:] }
@@ -230,16 +229,13 @@ struct MihomoDriver: Sendable {
         if !parsedOverlays.isEmpty {
             mapping = YAMLCodec.merge(mapping, overlays: parsedOverlays)
         }
-        if let modeOverride = input.modeOverride {
-            mapping["mode"] = .scalar(.string(modeOverride.rawValue))
-        }
 
         let effectiveMode: CoreMode =
             if case .scalar(.string(let raw)) = mapping["mode"], let p = CoreMode(rawValue: raw.lowercased())
             {
                 p
             } else {
-                input.modeOverride ?? s.mode
+                s.mode
             }
         let effectiveLogLevel: LogLevel =
             if case .scalar(.string(let raw)) = mapping["log-level"],
@@ -364,9 +360,11 @@ struct MihomoDriver: Sendable {
                     providers[name] = .mapping(provider)
                     providerPaths["\(section)|\(name)"] = relPath
                 } else if case .scalar(.string(let rawPath)) = provider["path"], !rawPath.isEmpty {
-                    let resolvedRel =
-                        Self.sanitizedRelativeProviderPath(rawPath)
-                        ?? "providers/\(section)/sandboxed-\(AppStorage.sha256Hex(Data("file|\(rawPath)|\(name)".utf8))).\(ext)"
+                    guard let resolvedRel = Self.sanitizedRelativeProviderPath(rawPath) else {
+                        throw AppError.invalidInput(
+                            "Invalid path for provider '\(name)' in '\(section)'. Use a relative path inside the runtime directory."
+                        )
+                    }
                     provider["path"] = .scalar(.string(resolvedRel))
                     providers[name] = .mapping(provider)
                     providerPaths["\(section)|\(name)"] = resolvedRel

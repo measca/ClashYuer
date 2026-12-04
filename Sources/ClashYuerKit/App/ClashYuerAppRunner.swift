@@ -8,12 +8,6 @@ public enum ClashYuerAppRunner {
     public static func main() {
         signal(SIGPIPE, SIG_IGN)
         let args = Array(CommandLine.arguments.dropFirst())
-        if args == ["--validate-pac"] {
-            // Bound the worker's lifetime even if its supervising app terminates mid-validation.
-            signal(SIGALRM, SIG_DFL)
-            alarm(4)
-            exit(PACServer.evaluateStandardInput() ? 0 : 1)
-        }
         NativeTextInputSanitizer.registerProcessDefaults()
         if args == ["--version"] {
             print("\(ProductInfo.name) \(ProductInfo.version)")
@@ -94,9 +88,6 @@ public enum ClashYuerAppRunner {
     }
 
     private static func verifyBundledResources() throws -> String {
-        let pac = AppStorage.defaultPACScript()
-        try PACServer.validate(script: PACServer.render(template: pac, listeners: ListenerSettings()))
-
         for locale in ["en", "zh-Hans"] {
             let found = [locale, locale.lowercased()].contains { candidate in
                 guard let lproj = AppResources.bundle.path(forResource: candidate, ofType: "lproj"),
@@ -128,7 +119,6 @@ public enum ClashYuerAppRunner {
             "ageEngine": "native-cryptokit",
             "localizations": "en,zh-Hans",
             "statusBarIcons": "\(requiredIcons.count)",
-            "pac": "ok",
         ]
         let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
         return String(data: data, encoding: .utf8) ?? "{}"

@@ -36,8 +36,8 @@ features:
     title: 进程级连接洞察与并发测速
     details: 实时识别连接所属的 macOS 应用图标，配合网络概览仪表盘、24 路并发延迟测速与实时日志流定位分流行为。
   - icon: 🌐
-    title: 系统代理与本地校验 PAC
-    details: 支持 HTTP / SOCKS 系统代理与内置语法校验的本地回环 PAC 服务，一键复制 zsh / bash / fish / PowerShell 代理命令。
+    title: 系统代理
+    details: 支持 HTTP / SOCKS 系统代理与绕过列表，一键复制 zsh / bash / fish / PowerShell 代理命令。
 ---
 
 <div class="cy-install-box">

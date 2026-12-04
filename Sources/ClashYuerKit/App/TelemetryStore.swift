@@ -319,8 +319,15 @@ final class TelemetryStore {
         return configuredLevel
     }
 
-    nonisolated private static func isPermanentAuthFailure(_ error: Error) -> Bool {
-        (error as? AppError)?.httpStatusCode == 401
+    private struct StreamRetry {
+        private var failures = 0
+
+        mutating func receivedData() { failures = 0 }
+
+        mutating func recordEnd(error: Error? = nil) -> Bool {
+            failures += 1
+            return !Task.isCancelled && (error as? AppError)?.httpStatusCode != 401 && failures < 10
+        }
     }
 
     func updateStreams(
@@ -352,13 +359,13 @@ final class TelemetryStore {
                             }
                         }
                     }
-                    var consecutiveErrors = 0
+                    var retry = StreamRetry()
                     while !Task.isCancelled {
                         guard let session = await coreManager.session() else { return }
                         do {
                             for try await sample in session.streamTraffic() {
                                 if Task.isCancelled { break }
-                                consecutiveErrors = 0
+                                retry.receivedData()
                                 let keepGoing = await MainActor.run { [weak self] () -> Bool in
                                     guard let self else { return false }
                                     self.ingestTrafficSample(sample)
@@ -366,9 +373,10 @@ final class TelemetryStore {
                                 }
                                 if !keepGoing { return }
                             }
+                            guard retry.recordEnd() else { return }
                         } catch {
-                            consecutiveErrors += 1
-                            if Self.isPermanentAuthFailure(error) || consecutiveErrors >= 10 {
+                            if !retry.recordEnd(error: error) {
+                                guard !Task.isCancelled else { return }
                                 let desc = error.localizedDescription
                                 await MainActor.run { [weak self] in
                                     self?.appendLog(
@@ -407,14 +415,14 @@ final class TelemetryStore {
                             }
                         }
                     }
-                    var consecutiveErrors = 0
+                    var retry = StreamRetry()
                     while !Task.isCancelled {
                         guard let session = await coreManager.session() else { return }
                         var receivedFreshNonZeroSample = false
                         do {
                             for try await sample in session.streamMemory() {
                                 if Task.isCancelled { break }
-                                consecutiveErrors = 0
+                                retry.receivedData()
                                 let isFirstNonZero = sample.inUseBytes > 0 && !receivedFreshNonZeroSample
                                 if isFirstNonZero {
                                     receivedFreshNonZeroSample = true
@@ -432,9 +440,10 @@ final class TelemetryStore {
                                 }
                                 if !keepGoing { return }
                             }
+                            guard retry.recordEnd() else { return }
                         } catch {
-                            consecutiveErrors += 1
-                            if Self.isPermanentAuthFailure(error) || consecutiveErrors >= 10 {
+                            if !retry.recordEnd(error: error) {
+                                guard !Task.isCancelled else { return }
                                 await MainActor.run { [weak self] in
                                     self?.memoryWarmupAttempted = true
                                 }
@@ -511,13 +520,13 @@ final class TelemetryStore {
                 }
             }
 
-            var consecutiveErrors = 0
+            var retry = StreamRetry()
             while !Task.isCancelled {
                 guard let session = await coreManager.session() else { return }
                 do {
                     for try await entry in session.streamLogs(level: desiredLevel) {
                         if Task.isCancelled { break }
-                        consecutiveErrors = 0
+                        retry.receivedData()
                         if entry.level == .warning || entry.level == .error {
                             let formatted =
                                 "[\(Self.formatUTCISO8601(entry.timestamp))] [core] [\(entry.level.rawValue.uppercased())] \(entry.message)"
@@ -527,11 +536,9 @@ final class TelemetryStore {
                             self?.startUnifiedLogFlushLoop()
                         }
                     }
+                    guard retry.recordEnd() else { return }
                 } catch {
-                    consecutiveErrors += 1
-                    if Self.isPermanentAuthFailure(error) || consecutiveErrors >= 10 {
-                        return
-                    }
+                    guard retry.recordEnd(error: error) else { return }
                 }
                 guard !Task.isCancelled, await coreManager.currentState().isRunning else { return }
                 try? await Task.sleep(for: .seconds(1))

@@ -19,9 +19,8 @@ final class ClashYuerHelperTests: XCTestCase {
         var hasProxyBackup = false
         var hasDNSBackup: Bool { dnsServers != nil }
         var dnsServers: [String]?
-        var proxySweeps = 0
-        var dnsSweeps = 0
         var proxyClearCount = 0
+        var proxySetCount = 0
         var dnsClearCount = 0
         var failClearAttemptsRemaining = 0
         var onNextClear: (() -> Void)?
@@ -32,12 +31,12 @@ final class ClashYuerHelperTests: XCTestCase {
         func setSystemProxy(_ fields: HelperProxyFields) throws {
             if failSet { throw HelperFault(code: .resourceOccupied, stage: "test", message: "Busy") }
             hasProxyBackup = true
+            proxySetCount += 1
             lastProxyFields = fields
             if let applyError { throw applyError }
         }
 
-        func clearSystemProxy(force: Bool, sweep: Bool) throws {
-            if sweep { proxySweeps += 1 }
+        func clearSystemProxy() throws {
             proxyClearCount += 1
             onNextClear?()
             onNextClear = nil
@@ -51,22 +50,21 @@ final class ClashYuerHelperTests: XCTestCase {
             if let applyError { throw applyError }
         }
 
-        func clearDNS(force: Bool, sweep: Bool) throws {
-            if sweep { dnsSweeps += 1 }
+        func clearDNS() throws {
             dnsClearCount += 1
             try checkClearFailure()
             dnsServers = nil
         }
 
-        func clearSystemProxy(force: Bool, timeoutSeconds: Double) throws {
-            try clearSystemProxy(force: force)
+        func clearSystemProxy(timeoutSeconds: Double) throws {
+            try clearSystemProxy()
         }
 
         func cleanupShutdown(
             corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool, timeoutSeconds: Double
         ) throws {
-            if clearProxy { try clearSystemProxy(force: false) }
-            if clearDNS { try self.clearDNS(force: false) }
+            if clearProxy { try clearSystemProxy() }
+            if clearDNS { try self.clearDNS() }
         }
 
         private func checkClearFailure() throws {
@@ -312,47 +310,66 @@ final class ClashYuerHelperTests: XCTestCase {
         XCTAssertNil(cleared.activeTunDevice)
         XCTAssertEqual(routes.activeCount, 0)
         XCTAssertFalse(cleared.hasActiveDNSOverride || cleared.hasActiveProxyOverride)
-        let manager = SystemNetworkManager(helper: client, storage: makeTempStorage())
+        let manager = SystemNetworkManager(helper: client)
         try await manager.applySystemProxy(settings: .init(enabled: true), listeners: .init())
         try await client.setDNS(["198.18.0.2"])
         let clears = sc.proxyClearCount
-        try await manager.clearSystemProxyBeforeStoppingCore(forNetworkRecovery: true)
-        // Disconnect clears DNS before the second phase; its restored ULA must survive.
+        try await manager.clearSystemProxyBeforeStoppingCore()
         await client.disconnect()
         try await manager.restoreAll()
+        try await manager.restoreAll()
+        var statusAfterDisconnect = try await client.ping()
+        for _ in 0..<100 {
+            if !statusAfterDisconnect.hasActiveDNSOverride && !statusAfterDisconnect.hasActiveProxyOverride {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+            statusAfterDisconnect = try await client.ping()
+        }
         XCTAssertEqual(sc.proxyClearCount, clears + 1)
-        XCTAssertEqual(sc.proxySweeps + sc.dnsSweeps, 0)
-        try await manager.restoreAll()
-        XCTAssertEqual(sc.proxySweeps, 1)
-        XCTAssertEqual(sc.dnsSweeps, 1)
+        XCTAssertFalse(
+            statusAfterDisconnect.hasActiveDNSOverride || statusAfterDisconnect.hasActiveProxyOverride)
         await client.disconnect()
     }
 
     @MainActor
-    private func runningApp(_ service: AnonymousHelper, tun: Bool, proxy: Bool) async throws -> AppState {
-        let app = AppState(storage: makeTempStorage(), helper: service.client)
-        try await app.installMockCoreOnFreePorts()
-        app.helperState.testingReadyOverride = true
-        app.settings.tunEnabled = tun
-        app.settings.systemProxy.enabled = proxy
-        try await app.addLocalSubscription(name: "A", yaml: "rules: ['MATCH,DIRECT']")
-        return app
-    }
-
-    @MainActor
-    func testHelperUninstallCancellationRestoresRunningBindingsAndSuccessCommitsPreferences() async throws {
+    func testHelperUninstallCancellationKeepsExistingManualCoreAndDoesNotRestartTun() async throws {
         for tun in [false, true] {
             let sc = MockSCNetwork()
             let routes = MockIPv4RoutingSystem()
             let service = AnonymousHelper(makeHelperState(sc: sc, network: routes))
             defer { withExtendedLifetime(service) {} }
-            let app = try await runningApp(service, tun: tun, proxy: true)
-            let initial = try XCTUnwrap(app.coreState.runningInfo)
+            let helper = service.client
+            let app = AppState(storage: makeTempStorage(), helper: helper)
+            try await app.installMockCoreOnFreePorts(useNativeLauncher: tun)
+            app.helperState.testingReadyOverride = true
+            app.settings.tunEnabled = tun
+            app.settings.systemProxy.enabled = true
+            try await app.addLocalSubscription(name: "A", yaml: "rules: ['MATCH,DIRECT']")
+            if tun {
+                let epoch = await helper.activeConnectionEpoch()
+                let interruption = try await app.coreOps.settingsGate.withLock {
+                    let task = Task { await app.handleInterruptedHelperLease(epoch: epoch) }
+                    try await assertEventually(app.coreOps.settingsGate.hasWaitersForTesting)
+                    let sequence = app.coreOps.lastStateSequence
+                    let patched = try await app.applyHotPatch(.mode(.global), expectedSequence: sequence)
+                    XCTAssertGreaterThan(patched, sequence)
+                    return task
+                }
+                await interruption.value
+                guard case .failed = app.coreState else { return XCTFail("Expected TUN to stop") }
+                expectEqual(await app.startCore(), nil)
+                let replacement = try XCTUnwrap(app.coreState.runningInfo)
+                await app.handleInterruptedHelperLease(epoch: epoch)
+                XCTAssertEqual(app.coreState.runningInfo?.pid, replacement.pid)
+                XCTAssertGreaterThan(routes.activeCount, 0)
+            }
+            let initial = try XCTUnwrap(app.coreState.runningInfo, app.lastError ?? "Core did not start")
             let port = try XCTUnwrap(initial.listeners.effectiveHTTPPort)
             for cancelled in [true, false] {
                 let failure = await SystemServices.uninstallHelper(in: app) { _ in
                     XCTAssertFalse(sc.hasProxyBackup || sc.hasDNSBackup || routes.activeCount > 0)
-                    XCTAssertEqual(app.coreState.isRunning, !tun)
+                    XCTAssertEqual(Darwin.kill(initial.pid, 0) == 0, !tun)
                     return (cancelled ? .enabled : .notInstalled, cancelled, nil)
                 }
                 XCTAssertNil(failure)
@@ -360,68 +377,38 @@ final class ClashYuerHelperTests: XCTestCase {
                     XCTAssertEqual(settings.systemProxy.enabled, cancelled)
                     XCTAssertEqual(settings.tunEnabled, cancelled && tun)
                 }
-                XCTAssertEqual(sc.hasProxyBackup, cancelled)
-                if cancelled { XCTAssertEqual(sc.lastProxyFields?.http.port, port) }
-                XCTAssertEqual(sc.hasDNSBackup && routes.activeCount > 0, cancelled && tun)
-                if tun {
-                    XCTAssertEqual(app.coreState.runningInfo?.tunEnabled == true, cancelled)
-                } else {
-                    XCTAssertEqual(app.coreState.runningInfo?.pid, initial.pid)
-                }
+                XCTAssertEqual(sc.hasProxyBackup, cancelled && !tun)
+                if cancelled && !tun { XCTAssertEqual(sc.lastProxyFields?.http.port, port) }
+                XCTAssertFalse(sc.hasDNSBackup)
+                XCTAssertEqual(routes.activeCount, 0)
+                XCTAssertEqual(app.coreState.runningInfo?.pid, tun ? nil : initial.pid)
             }
             await app.shutdown()
         }
     }
 
-    @MainActor
-    func testAutoDNSRollbackAndRecoverySaveRetry() async throws {
+    func testAutoDNSUsesValidatedServersAndCleansAnUnconfirmedWrite() async throws {
         let sc = MockSCNetwork()
         let service = AnonymousHelper(makeHelperState(sc: sc))
         defer { withExtendedLifetime(service) {} }
-        let app = try await runningApp(service, tun: true, proxy: false)
-        let storage = app.storage
-        let old = try XCTUnwrap(sc.dnsServers)
-        defer { _ = chflags(storage.stateFileURL.path, 0) }
-        for failSave in [false, true] {
-            sc.failClearAttemptsRemaining = failSave ? 0 : 1
-            XCTAssertEqual(chflags(storage.stateFileURL.path, failSave ? UInt32(UF_IMMUTABLE) : 0), 0)
-            expectEqual(await app.saveSettingsAndSyncCore(applying: { $0.tun.autoDNS = false }) != nil, true)
-            XCTAssertTrue(app.settings.tun.autoDNS)
-            XCTAssertEqual(sc.dnsServers, old)
-        }
-        XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
-        let first = app.selectedSubscriptionID
-        try await app.addLocalSubscription(
-            name: "B", yaml: "dns: {fake-ip-range: 198.19.0.1/16}\nrules: ['MATCH,DIRECT']")
+        let manager = SystemNetworkManager(helper: service.client)
+        try await manager.applyAutoDNSIfNeeded(enabled: true, allowed: true, dnsServers: [])
+        XCTAssertNil(sc.dnsServers)
+        try await manager.applyAutoDNSIfNeeded(
+            enabled: true, allowed: true, dnsServers: ["198.18.0.2"])
+        XCTAssertEqual(sc.dnsServers, ["198.18.0.2"])
         sc.applyError = CommittedNetworkSettingsError(
             fault: .init(code: .io, stage: "test", message: "Apply"))
-        let switchError = await app.selectSubscription(try XCTUnwrap(app.subscriptions.last?.id))
-        XCTAssertTrue(switchError?.contains("Apply") == true)
-        XCTAssertEqual(app.coreState.runningInfo?.subscriptionID, first)
-        XCTAssertEqual(sc.dnsServers, old)
-        app.settings.systemProxy.enabled = true
-        try storage.saveState(app.persistableData)
-        XCTAssertEqual(chflags(storage.stateFileURL.path, UInt32(UF_IMMUTABLE)), 0)
-        let failure = await app.restoreSystemNetwork()
-        XCTAssertTrue(failure?.contains(app.tr("系统网络已恢复", "System network restored")) == true)
-        XCTAssertFalse(app.settings.systemProxy.enabled || app.coreState.isRunning || sc.hasDNSBackup)
-        let sweeps = sc.proxySweeps + sc.dnsSweeps
-        expectEqual(await app.restoreSystemNetwork() != nil, true)
-        XCTAssertTrue(storage.loadStateWithNotice().data.settings.systemProxy.enabled)
-        XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
-        expectEqual(await app.saveSettingsAndSyncCore(applying: { $0.tunEnabled = false }), nil)
-        expectEqual(await app.startCore(), nil)
-        XCTAssertEqual(chflags(storage.stateFileURL.path, UInt32(UF_IMMUTABLE)), 0)
-        sc.failClearAttemptsRemaining = 1
-        let failedEnable = await app.saveSettingsAndSyncCore(applying: { $0.systemProxy.enabled = true })
-        XCTAssertNotNil(failedEnable)
-        XCTAssertFalse(app.settings.systemProxy.enabled)
-        XCTAssertTrue(sc.hasProxyBackup)
-        XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
-        expectEqual(await app.restoreSystemNetwork(), nil)
-        XCTAssertFalse(storage.loadStateWithNotice().data.settings.systemProxy.enabled || sc.hasProxyBackup)
-        XCTAssertEqual(sc.proxySweeps + sc.dnsSweeps, sweeps)
-        await app.shutdown()
+        do {
+            try await manager.applyAutoDNSIfNeeded(
+                enabled: true, allowed: true, dnsServers: ["198.19.0.2"])
+            XCTFail("Expected DNS apply error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Apply"))
+        }
+        XCTAssertEqual(sc.dnsServers, ["198.19.0.2"])
+        expectEqual(await manager.cleanupAll(), nil)
+        XCTAssertNil(sc.dnsServers)
     }
 
     private func status(_ state: HelperState, for connection: UUID) -> HelperStatus? {
@@ -433,9 +420,7 @@ final class ClashYuerHelperTests: XCTestCase {
     func testFailedOrphanPreferenceRestoreRetriesAndPreservesNewOwner() async throws {
         let startup = HelperCommand.cleanupShutdown(
             corePID: nil, tunSessionID: nil, clearProxy: true, clearDNS: true)
-        let manual = HelperCommand.recoverNetwork(
-            id: UUID(), proxyOnly: false, sweepProxy: false, sweepDNS: false)
-        for (restarted, command) in [(false, nil), (false, manual), (true, startup)] {
+        for restarted in [false, true] {
             let sc = MockSCNetwork()
             let state = makeHelperState(sc: sc)
             let nextOwner = UUID()
@@ -447,16 +432,15 @@ final class ClashYuerHelperTests: XCTestCase {
                 _ = state.handle(.setDNS(["198.18.0.2"]), connectionID: owners[1])
                 sc.failClearAttemptsRemaining = 2
                 for owner in owners { state.clientDisconnected(connectionID: owner) }
-            }
-            if let command {
+            } else {
                 let recovery = UUID()
                 sc.failClearAttemptsRemaining = 2
-                guard case .failure = state.handle(command, connectionID: recovery) else {
+                guard case .failure = state.handle(startup, connectionID: recovery) else {
                     return XCTFail("Expected both restores to fail")
                 }
                 state.clientDisconnected(connectionID: recovery)
+                _ = state.handle(.setSystemProxy(.init()), connectionID: nextOwner)
             }
-            if restarted { _ = state.handle(.setSystemProxy(.init()), connectionID: nextOwner) }
             try await assertEventually(
                 status(state, for: nextOwner)?.hasActiveDNSOverride == false, intervalMS: 20)
             XCTAssertEqual(status(state, for: nextOwner)?.hasActiveProxyOverride, restarted)
@@ -465,14 +449,21 @@ final class ClashYuerHelperTests: XCTestCase {
         }
     }
 
-    func testHelperStateTunPreValidationFallbackAndOwnershipCheck() {
+    func testHelperStateTunDeviceSelectionAndOwnershipCheck() {
         let opener = MockTunOpener()
         opener.occupiedDevices = ["utun10"]
         let tunNet = MockIPv4RoutingSystem()
         let state = makeHelperState(opener: opener, network: tunNet, index: 15)
         let (connA, connB) = (UUID(), UUID())
 
-        let (openReply, handle) = state.openTun(plan: validPlan(device: "utun10"), connectionID: connA)
+        let (occupiedReply, occupiedHandle) = state.openTun(
+            plan: validPlan(device: "utun10"), connectionID: connA)
+        XCTAssertNil(occupiedHandle)
+        guard case .failure(let occupied) = occupiedReply else { return XCTFail("Expected device conflict") }
+        XCTAssertEqual(occupied.code, .resourceOccupied)
+        XCTAssertNil(status(state, for: connA)?.activeTunDevice)
+
+        let (openReply, handle) = state.openTun(plan: validPlan(device: nil), connectionID: connA)
         XCTAssertNotNil(handle)
         guard case .tunOpened(let sessionInfo) = openReply else { return XCTFail("\(openReply)") }
         XCTAssertEqual(sessionInfo.deviceName, "utun99")
@@ -506,42 +497,52 @@ final class ClashYuerHelperTests: XCTestCase {
         XCTAssertEqual(tunNet.activeCount, 0)
     }
 
-    func testFailedProxyClearKeepsPACAvailableUntilRetry() async throws {
+    func testNetworkBindingRefreshCoalescesOnlyMatchingRequests() async throws {
         let sc = MockSCNetwork()
-        let server = PACServer()
-        let manager = SystemNetworkManager(
-            proxyPreferences: sc, pacServer: server, storage: makeTempStorage())
-        func interruptAndRejectClear(attempts: Int) async throws {
-            await manager.handleHelperSessionInterrupted()
-            sc.failClearAttemptsRemaining = attempts
-            do {
-                try await manager.clearSystemProxyBeforeStoppingCore()
-                XCTFail("An interrupted proxy lease must confirm restoration")
-            } catch let fault as HelperFault { XCTAssertEqual(fault.code, .resourceOccupied) }
-        }
-        try await manager.applySystemProxy(settings: .init(mode: .pac, enabled: true), listeners: .init())
-        let activeURL = await server.currentURL
-        let url = try XCTUnwrap(activeURL)
-        sc.failSet = true
-        do {
-            try await manager.applySystemProxy(settings: .init(enabled: true), listeners: .init())
-            XCTFail("A mixed-ownership service must block the switch")
-        } catch let fault as HelperFault { XCTAssertEqual(fault.code, .resourceOccupied) }
-        sc.failSet = false
-        try await interruptAndRejectClear(attempts: 3)
-        expectEqual(await manager.cleanupAll() != nil, true)
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        let (_, response) = try await session.data(from: url)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let manager = SystemNetworkManager(proxyPreferences: sc)
+        let info = RunningCoreInfo(
+            pid: 9999, engineID: "mihomo", installationID: UUID(), subscriptionID: UUID(),
+            compiledSHA256: "abc", hotPatchBaseSHA256: "abc", version: "1",
+            endpoint: .init(host: "127.0.0.1", port: 9090, secret: ""),
+            listeners: .init(), tunEnabled: false, tunDeviceName: nil,
+            autoDNSAllowed: false, tunDNSServers: [],
+            observedConfig: .init(
+                mode: .rule, tunEnabled: false, allowLAN: false, ipv6: false,
+                logLevel: .info, mixedPort: 7890, httpPort: 0, socksPort: 0))
+        var settings = AppSettings()
+        settings.systemProxy.enabled = true
+        for _ in 0..<2 { await manager.reapplyActiveBindings(for: info, settings: settings) }
+        XCTAssertEqual(sc.proxySetCount, 1)
+
+        settings.systemProxy.bypass.append("*.example")
+        await manager.reapplyActiveBindings(for: info, settings: settings, isCurrent: { false })
+        XCTAssertEqual(sc.proxySetCount, 1)
+        await manager.reapplyActiveBindings(for: info, settings: settings)
+        XCTAssertEqual(sc.proxySetCount, 2)
+        XCTAssertTrue(sc.lastProxyFields?.bypass.contains("*.example") == true)
+
+        await manager.handleHelperSessionInterrupted()
+        await manager.reapplyActiveBindings(for: info, settings: settings)
+        XCTAssertEqual(sc.proxySetCount, 3)
         expectEqual(await manager.cleanupAll(), nil)
-        expectEqual(await server.currentURL, nil)
+    }
+
+    func testUnconfirmedProxyCleanupKeepsLeaseUntilRetry() async throws {
+        let sc = MockSCNetwork()
+        let manager = SystemNetworkManager(proxyPreferences: sc)
+        try await manager.applySystemProxy(settings: .init(enabled: true), listeners: .init())
+        await manager.handleHelperSessionInterrupted()
+        sc.failClearAttemptsRemaining = 3
+        do {
+            try await manager.clearSystemProxyBeforeStoppingCore()
+            XCTFail("An interrupted proxy lease must confirm restoration")
+        } catch let fault as HelperFault { XCTAssertEqual(fault.code, .resourceOccupied) }
+        expectEqual(await manager.cleanupAll() != nil, true)
+        XCTAssertTrue(sc.hasProxyBackup)
+        expectEqual(await manager.cleanupAll(), nil)
+        XCTAssertFalse(sc.hasProxyBackup)
         XCTAssertEqual(sc.proxyClearCount, 4)
         try await manager.applySystemProxy(settings: .init(enabled: true), listeners: .init())
-        try await interruptAndRejectClear(attempts: 1)
-        XCTAssertTrue(sc.hasProxyBackup)
         let firstAttempt = expectation(description: "Stopped-core cleanup began")
         sc.onNextClear = { firstAttempt.fulfill() }
         sc.failClearAttemptsRemaining = 1
@@ -574,44 +575,24 @@ final class ClashYuerHelperTests: XCTestCase {
             XCTAssertEqual(Adapter.shouldIncludeInterface(types: types, bsdName: name), included, name)
         }
 
-        let rawOriginal: [String: Any] = [
-            "ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://corp.local/my proxy.pac",
-            "HTTPEnable": 0, "HTTPProxy": "stale.local", "HTTPPort": 8080,
-            "ProxyAutoDiscoveryEnable": 1, "ExceptionsList": ["*.corp.local"],
-        ]
-        let decoded = Adapter.decodeProxyState(rawOriginal)
-        XCTAssertNil(Adapter.clearingResidualLoopbackProxies(in: rawOriginal))
-        var mixed = rawOriginal
-        mixed.merge(["SOCKSEnable": 1, "SOCKSProxy": "::1", "SOCKSPort": 7890]) { _, new in new }
-        let original = Adapter.SavedProxyState(fields: .init())
-        let last = Adapter.decodeProxyState([
-            "ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://127.0.0.1:4567/proxy.pac?v=1",
-        ])
-        for (path, owned) in [("proxy.pac?v=2", true), ("other.pac?v=1", false)] {
-            let live = Adapter.decodeProxyState([
-                "ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://127.0.0.1:4567/" + path,
-                "ExceptionsList": ["*.corp"],
-            ])
-            let restored = Adapter.restoredProxy(
-                current: live, original: original, applied: last, force: false)
-            XCTAssertEqual(restored.fields.pacEnabled, !owned)
-            XCTAssertEqual(restored.rawPACURLString, owned ? nil : live.rawPACURLString)
-            XCTAssertEqual(restored.fields.bypass, ["*.corp"])
+        for flag in ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] {
+            XCTAssertThrowsError(try Adapter.validateManualProxyAvailability([flag: 1])) {
+                XCTAssertEqual(($0 as? HelperFault)?.code, .resourceOccupied)
+            }
         }
-        let cleaned = try XCTUnwrap(Adapter.clearingResidualLoopbackProxies(in: mixed))
-        XCTAssertEqual(
-            cleaned as NSDictionary, rawOriginal.merging(["SOCKSEnable": 0]) { _, new in new } as NSDictionary
-        )
-        XCTAssertEqual(decoded.rawPACURLString, "http://corp.local/my proxy.pac")
-        XCTAssertEqual(decoded.autoDiscoveryEnabled, true)
-
+        let rawOriginal: [String: Any] = [
+            "ProxyAutoConfigEnable": 0, "ProxyAutoConfigURLString": "http://corp.local/my proxy.pac",
+            "HTTPEnable": 0, "HTTPProxy": "stale.local", "HTTPPort": 8080,
+            "ProxyAutoDiscoveryEnable": 0, "ExceptionsList": ["*.corp.local"],
+        ]
+        XCTAssertNoThrow(try Adapter.validateManualProxyAvailability(rawOriginal))
+        let decoded = Adapter.decodeProxyState(rawOriginal)
         for preserveDisabled in [false, true] {
             let encoded = Adapter.encodeProxy(
-                decoded.fields, rawPACURLOverride: decoded.rawPACURLString,
-                autoDiscoveryOverride: decoded.autoDiscoveryEnabled, preserving: [:],
-                preserveDisabledEndpoints: preserveDisabled)
+                decoded, preserving: rawOriginal, preserveDisabledEndpoints: preserveDisabled)
             XCTAssertEqual(encoded["ProxyAutoConfigURLString"] as? String, "http://corp.local/my proxy.pac")
-            XCTAssertEqual(encoded["ProxyAutoDiscoveryEnable"] as? Int, 1)
+            XCTAssertEqual(encoded["ProxyAutoConfigEnable"] as? Int, 0)
+            XCTAssertEqual(encoded["ProxyAutoDiscoveryEnable"] as? Int, 0)
             XCTAssertEqual(encoded["HTTPProxy"] as? String, preserveDisabled ? "stale.local" : nil)
             XCTAssertEqual(encoded["HTTPPort"] as? Int, preserveDisabled ? 8080 : nil)
         }
@@ -729,27 +710,27 @@ final class ClashYuerHelperTests: XCTestCase {
         XCTAssertTrue(syscalls.routeMessages.contains(vpn))
         for route in external { XCTAssertEqual(try applier.observe(route, on: syscalls.iface), .matches) }
 
-        let original = Adapter.SavedProxyState(fields: .init())
+        let original = HelperProxyFields()
         let endpoint = HelperProxyEndpoint(enabled: true, host: "127.0.0.1", port: 7890)
-        let previous = Adapter.SavedProxyState(
-            fields: .init(http: endpoint, https: endpoint, socks: endpoint, bypass: ["localhost"]))
+        let previous = HelperProxyFields(
+            http: endpoint, https: endpoint, socks: endpoint, bypass: ["localhost"])
         var candidate = previous
-        candidate.fields.https.port = 8000
+        candidate.https.port = 8000
         var current = previous
-        current.fields.http = .init(enabled: true, host: "corp.example", port: 8888)
+        current.http = .init(enabled: true, host: "corp.example", port: 8888)
         func needsUpdate(_ target: HelperProxyFields) -> Bool {
             Adapter.skippedProxyNeedsUpdate(current, target: target, last: previous, previous: nil)
         }
-        var bypass = previous.fields
+        var bypass = previous
         bypass.bypass.append("*.internal")
         XCTAssertTrue(needsUpdate(bypass))
-        current.fields.bypass.append("*.corp.internal")
+        current.bypass.append("*.corp.internal")
         XCTAssertFalse(needsUpdate(bypass))
-        XCTAssertTrue(needsUpdate(candidate.fields))
-        XCTAssertFalse(needsUpdate(previous.fields))
+        XCTAssertTrue(needsUpdate(candidate))
+        XCTAssertFalse(needsUpdate(previous))
         var expected = original
-        expected.fields.http = current.fields.http
-        expected.fields.bypass = current.fields.bypass
+        expected.http = current.http
+        expected.bypass = current.bypass
         let url = makeTempStorage().rootURL.appendingPathComponent("baseline.json")
         let journal = Adapter.Baseline(
             proxiesByService: ["wifi": original], appliedProxiesByService: ["wifi": candidate],
@@ -769,14 +750,11 @@ final class ClashYuerHelperTests: XCTestCase {
         for live in [current, candidate] {
             let restored = Adapter.restoredProxy(
                 current: live, original: original, applied: disk.appliedProxiesByService?["wifi"],
-                previous: disk.previousProxiesByService?["wifi"], force: false)
+                previous: disk.previousProxiesByService?["wifi"])
             XCTAssertEqual(restored, live == current ? expected : original)
         }
         XCTAssertEqual(
-            Adapter.restoredProxy(current: current, original: original, applied: candidate, force: true),
-            original)
-        XCTAssertEqual(
-            Adapter.restoredProxy(current: current, original: original, applied: nil, force: false), original)
+            Adapter.restoredProxy(current: current, original: original, applied: nil), current)
         for (live, expected) in [
             (["fd12::53"], false), (["new", "fd12::53"], false), (["old"], true), (["new"], true),
         ] {
@@ -785,31 +763,29 @@ final class ClashYuerHelperTests: XCTestCase {
                 expected)
             XCTAssertFalse(Adapter.shouldRestoreDNS(current: live, original: [], applied: nil))
         }
+    }
 
-        // Idle and TUN ownership across simultaneous connections.
-        let helperState = makeHelperState()
-        let (cid, foreignCID) = (UUID(), UUID())
-        helperState.clientConnected(connectionID: cid)
-        helperState.clientConnected(connectionID: foreignCID)
-        XCTAssertFalse(helperState.isIdle)
-        _ = helperState.handle(.setDNS(["198.18.0.2"]), connectionID: cid)
-        let (tunReply, _) = helperState.openTun(plan: validPlan(device: "utun11"), connectionID: cid)
-        guard case .tunOpened = tunReply else { return XCTFail("Expected .tunOpened") }
-        let (foreignTunReply, _) = helperState.openTun(
-            plan: validPlan(device: "utun12"), connectionID: foreignCID)
-        guard case .failure(let fault) = foreignTunReply else { return XCTFail("Foreign TUN clobbered") }
-        XCTAssertEqual(fault.code, .resourceOccupied)
-
-        helperState.clientDisconnected(connectionID: foreignCID)
-        helperState.clientDisconnected(connectionID: cid)
-        XCTAssertTrue(helperState.isIdle)
+    func testHelperRejectsUnversionedOrWrongVersionProxyCommands() throws {
+        let fields = HelperProxyFields(http: .init(enabled: true, host: "127.0.0.1", port: 7890))
+        let command = HelperCommand.setSystemProxy(fields)
+        XCTAssertThrowsError(
+            try HelperXPC.decodeRequest(HelperCommand.self, from: HelperXPC.encode(command)))
+        let request = try HelperXPC.encodeRequest(command)
+        var otherVersion = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
+        otherVersion["version"] = HelperProductIdentity.protocolVersion - 1
+        XCTAssertThrowsError(
+            try HelperXPC.decodeRequest(
+                HelperCommand.self, from: JSONSerialization.data(withJSONObject: otherVersion)))
+        guard
+            case .setSystemProxy(let received) = try HelperXPC.decodeRequest(
+                HelperCommand.self, from: request)
+        else { return XCTFail("Expected a versioned proxy command") }
+        XCTAssertEqual(received, fields)
     }
 
     func testProxyEndpointAndDNSValidation() throws {
         let badHost = HelperProxyFields(http: .init(enabled: true, host: "192.168.1.50", port: 7890))
-        let badPAC = HelperProxyFields(
-            pacEnabled: true, pacURL: URL(string: "http://evil.example:8080/proxy.pac"))
-        for invalid in [badHost, badPAC] { XCTAssertThrowsError(try Adapter.validateProxyFields(invalid)) }
+        XCTAssertThrowsError(try Adapter.validateProxyFields(badHost))
         let local = HelperProxyEndpoint(enabled: true, host: "127.0.0.1", port: 7890)
         XCTAssertNoThrow(try Adapter.validateProxyFields(.init(http: local, socks: local)))
         let invalid = [

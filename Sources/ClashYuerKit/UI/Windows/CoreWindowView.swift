@@ -6,13 +6,17 @@ import SwiftUI
 @MainActor
 struct CoreWindowView: View {
     let state: AppState
-    @State private var presentedError: String?
 
     var body: some View {
         ZStack(alignment: .top) {
             CoreMaintenancePage(
                 state: state,
-                onError: { if !$0.isEmpty { presentedError = $0 } }
+                onError: { message in
+                    guard message != CoreOperationCoordinator.abortedSyncError,
+                        !state.isPresentedCoreFailure(message)
+                    else { return }
+                    state.presentNativeError(message)
+                }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -31,7 +35,6 @@ struct CoreWindowView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .localErrorAlert(state: state, presentedError: $presentedError)
     }
 }
 
@@ -236,7 +239,6 @@ struct CoreMaintenancePage: View {
             upToDateFeedback.cancel()
             inspectedProvider = nil
             refreshingProviderIDs.removeAll(keepingCapacity: false)
-            ConfigPreviewReader.clearCachedProviderPaths()
         }
         .sheet(isPresented: $showingRecovery) { NetworkRecoverySheet(state: state) }
         .sheet(item: $inspectedProvider) { provider in
@@ -298,6 +300,7 @@ struct CoreMaintenancePage: View {
 
     private var coreStatusRow: some View {
         let isRunning = state.coreState.isRunning
+        let stopUnconfirmed = state.coreState.isStopUnconfirmed
         let isTransitioning =
             state.isCoreLifecycleBusy || state.coreState == .starting || state.coreState == .stopping
         let inst = state.selectedInstallation
@@ -316,22 +319,33 @@ struct CoreMaintenancePage: View {
             Spacer(minLength: 8)
             Button {
                 Task {
-                    let err =
-                        isRunning
-                        ? await state.restartCore(showErrorToast: false)
-                        : await state.startCore(showErrorToast: false)
-                    if let err, !err.isEmpty { onError?(err) }
+                    await NativeErrorContext.$window.withValue(hostWindow) {
+                        let error: String?
+                        if stopUnconfirmed {
+                            error = await state.stopCore(showErrorToast: false)
+                        } else if isRunning {
+                            error = await state.restartCore(showErrorToast: false)
+                        } else {
+                            error = await state.startCore(showErrorToast: false)
+                        }
+                        if let error { onError?(error) }
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
                     if isTransitioning {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Circle().fill(isRunning ? Color.green : .secondary).frame(width: 5, height: 5)
+                        Circle().fill(stopUnconfirmed ? Color.orange : (isRunning ? .green : .secondary))
+                            .frame(width: 5, height: 5)
                     }
-                    Text(isRunning ? state.tr("运行中", "Running") : state.tr("已停止", "Stopped"))
+                    if stopUnconfirmed {
+                        Text(state.tr("重试停止", "Retry Stop"))
+                    } else {
+                        Text(isRunning ? state.tr("运行中", "Running") : state.tr("已停止", "Stopped"))
+                    }
                     if !isTransitioning {
-                        Image(systemName: isRunning ? "arrow.clockwise" : "play")
+                        Image(systemName: stopUnconfirmed ? "stop" : (isRunning ? "arrow.clockwise" : "play"))
                             .font(.system(size: 10, weight: .medium))
                     }
                 }
@@ -339,12 +353,15 @@ struct CoreMaintenancePage: View {
             }
             .buttonStyle(WindowActionStyle(minWidth: 78, height: 28, inset: 5))
             .disabled(
-                inst == nil || state.selectedSubscription == nil || isTransitioning
+                (!stopUnconfirmed && (inst == nil || state.selectedSubscription == nil)) || isTransitioning
                     || state.helperState.isRecoveryBusy
             )
             .help(
-                isRunning
-                    ? state.tr("点击重启内核", "Click to restart core") : state.tr("点击启动内核", "Click to start core"))
+                stopUnconfirmed
+                    ? state.tr("上次停止未确认，点击重试", "Core exit is unconfirmed. Click to stop it again.")
+                    : (isRunning
+                        ? state.tr("点击重启内核", "Click to restart core")
+                        : state.tr("点击启动内核", "Click to start core")))
         }
         .frame(minHeight: 44)
         .padding(.vertical, 4)
@@ -368,9 +385,9 @@ struct CoreMaintenancePage: View {
                 }
                 .buttonStyle(SettingsActionRowStyle(last: true))
                 .disabled(isChecking || isDownloading)
-            } else if let release = upgrader.availableUpdate, let asset = release.assets.first {
+            } else if let release = upgrader.availableUpdate {
                 Button {
-                    triggerInstallCoreUpdate(release: release, asset: asset)
+                    triggerInstallCoreUpdate(release: release)
                 } label: {
                     updateRowLabel(
                         title: upgrader.damagedInstallationID == state.selectedInstallationID
@@ -415,30 +432,34 @@ struct CoreMaintenancePage: View {
     private func triggerDownloadLatestCore() {
         upToDateFeedback.cancel()
         Task {
-            if let checkErr = await state.coreUpgrader.checkLatestRelease(showErrorToast: false),
-                !checkErr.isEmpty
-            {
-                onError?(checkErr)
-                return
-            }
-            if let release = state.coreUpgrader.latestRelease, let asset = release.assets.first,
-                let installErr = await state.coreUpgrader.installRelease(
-                    release, asset: asset, showErrorToast: false),
-                !installErr.isEmpty
-            {
-                onError?(installErr)
+            await NativeErrorContext.$window.withValue(hostWindow) {
+                if let checkErr = await state.coreUpgrader.checkLatestRelease(showErrorToast: false),
+                    !checkErr.isEmpty
+                {
+                    onError?(checkErr)
+                    return
+                }
+                if let release = state.coreUpgrader.latestRelease,
+                    let installErr = await state.coreUpgrader.installRelease(
+                        release, showErrorToast: false),
+                    !installErr.isEmpty
+                {
+                    onError?(installErr)
+                }
             }
         }
     }
 
-    private func triggerInstallCoreUpdate(release: CoreReleaseInfo, asset: CoreReleaseAsset) {
+    private func triggerInstallCoreUpdate(release: CoreReleaseInfo) {
         upToDateFeedback.cancel()
         Task {
-            if let err = await state.coreUpgrader.installRelease(
-                release, asset: asset, showErrorToast: false),
-                !err.isEmpty
-            {
-                onError?(err)
+            await NativeErrorContext.$window.withValue(hostWindow) {
+                if let err = await state.coreUpgrader.installRelease(
+                    release, showErrorToast: false),
+                    !err.isEmpty
+                {
+                    onError?(err)
+                }
             }
         }
     }
@@ -576,9 +597,11 @@ struct CoreMaintenancePage: View {
                             symbol: "arrow.up.forward.app",
                             title: state.tr("使用默认程序打开资源文件", "Open Resource File"), size: 26
                         ) {
+                            guard let identity = providerList.session else { return }
                             Task {
                                 if let err = await ConfigPreviewReader.openProviderFile(
-                                    provider, state: state, showErrorToast: false), !err.isEmpty
+                                    provider, for: identity, state: state, showErrorToast: false),
+                                    !err.isEmpty
                                 {
                                     onError?(err)
                                 }
@@ -627,6 +650,7 @@ struct CoreMaintenancePage: View {
         else { throw AppError.cancelled }
         providerList.publish(
             loaded, resolvable: validIDs, request: request, liveSession: state.coreState.routingIdentity)
+        if provider?.kind == .proxy { await state.proxySession.retryPendingSelections() }
         return loaded
     }
 

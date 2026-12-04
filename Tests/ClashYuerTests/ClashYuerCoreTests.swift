@@ -237,6 +237,9 @@ final class ClashYuerCoreTests: XCTestCase {
         let file = storage.overrideFileURL(id: item.id)
         XCTAssertEqual(state.overrides.map(\.id), [item.id])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertThrowsError(try draft.yamlForEditing(id: item.id, storage: storage)) { error in
+            guard case AppError.notFound? = error as? AppError else { return XCTFail("\(error)") }
+        }
 
         draft.reset(from: state)
         draft.upsertOverride(id: item.id, name: item.name, yaml: "mode: direct")
@@ -248,8 +251,13 @@ final class ClashYuerCoreTests: XCTestCase {
             XCTAssertEqual(try? storage.readRequiredOverrideBody(id: item.id), original)
             XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), original != nil)
         }
+        let reader = OverridesDraftModel()
+        XCTAssertEqual(try reader.yamlForEditing(id: item.id, storage: storage), "")
         let corrupt = Data([0xff])
         try corrupt.write(to: file)
+        XCTAssertThrowsError(try reader.yamlForEditing(id: item.id, storage: storage)) { error in
+            guard case AppError.storage? = error as? AppError else { return XCTFail("\(error)") }
+        }
         do {
             _ = try await draft.stage(into: state)
             XCTFail("A body that cannot be backed up must be preserved")
@@ -316,6 +324,7 @@ final class ClashYuerCoreTests: XCTestCase {
             try await state.updateSubscription(edit)
             let saved = AppStorage(rootURL: storage.rootURL).loadStateWithNotice().data
             XCTAssertEqual(saved.subscriptions.first?.enabledOverrideIDs, edit.enabledOverrideIDs)
+            if end == .discard { state.saveData() }
             var close: Task<Void, Never>?
             if end != .failure {
                 close = Task {
@@ -333,20 +342,30 @@ final class ClashYuerCoreTests: XCTestCase {
             resume?.resume()
             await fulfillment(of: [finished], timeout: 10)
             await close?.value
+            storage.flushPendingSavesSync()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let restored = try decoder.decode(
+                PersistedData.self, from: Data(contentsOf: storage.stateFileURL))
+            let expectedRefs = end == .discard ? [ids[0], ids[3]] : [ids[3], ids[1], ids[0]]
+            XCTAssertEqual(restored.subscriptions.first?.enabledOverrideIDs, expectedRefs)
+            XCTAssertEqual(restored.globalOverrideIDs, [ids[0]])
+            XCTAssertEqual(restored.overrides.map(\.name), library.map(\.name))
+            XCTAssertTrue(try storage.readRequiredOverrideBody(id: ids[0]).contains("restored.test"))
+            XCTAssertEqual(restored.settings, oldSettings)
             if end != .shutdown {
+                guard case .failed = state.coreState else {
+                    XCTFail("The core loaded a staged override that was not committed")
+                    await state.shutdown()
+                    continue
+                }
+                expectEqual(await state.coreManager.session() == nil, true)
+                expectEqual(await state.startCore(showErrorToast: false), nil)
                 let runtime = try String(contentsOf: storage.runtimeConfigURL, encoding: .utf8)
-                XCTAssertNotNil(state.coreState.runningInfo)
                 XCTAssertTrue(runtime.contains("restored.test") && runtime.contains("added.test"))
                 XCTAssertFalse(runtime.contains("unbound.test"))
                 await state.shutdown()
             }
-            let reopened = AppState(storage: AppStorage(rootURL: storage.rootURL))
-            let expectedRefs = end == .discard ? [ids[0], ids[3]] : [ids[3], ids[1], ids[0]]
-            XCTAssertEqual(reopened.selectedSubscription?.enabledOverrideIDs, expectedRefs)
-            XCTAssertEqual(reopened.resolvedGlobalOverrideIDs, [ids[0]])
-            XCTAssertEqual(reopened.overrides.map(\.name), library.map(\.name))
-            XCTAssertTrue(try reopened.storage.readRequiredOverrideBody(id: ids[0]).contains("restored.test"))
-            XCTAssertEqual(reopened.settings, oldSettings)
         }
     }
 
@@ -366,6 +385,46 @@ final class ClashYuerCoreTests: XCTestCase {
         try await state.updateSubscription(form, originalBindingIDs: originalBindings)
         let disk = AppStorage(rootURL: state.storage.rootURL).loadStateWithNotice().data
         XCTAssertEqual(disk.subscriptions.first?.enabledOverrideIDs, [ids[0], ids[3]])
+    }
+
+    func testStandardSystemProxyUsesItsOwnPersistedSettings() throws {
+        let storage = makeTempStorage()
+        let oldScript = storage.rootURL.appendingPathComponent("proxy.pac")
+        var initial = storage.loadStateWithNotice().data
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldScript.path))
+        let existingScript = Data("// existing user script".utf8)
+        try existingScript.write(to: oldScript)
+
+        let sub = Subscription(name: "Preserved", kind: .local)
+        initial.subscriptions = [sub]
+        initial.selectedSubscriptionID = sub.id
+        initial.settings.general.appearance = .dark
+        try storage.saveState(initial)
+        var document = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: storage.stateFileURL)) as? [String: Any])
+        var settings = try XCTUnwrap(document["settings"] as? [String: Any])
+        settings.removeValue(forKey: "standardSystemProxy")
+
+        for mode in ["pac", "manual"] {
+            settings["systemProxy"] = ["mode": mode, "enabled": true, "bypass": ["legacy.example"]]
+            document["settings"] = settings
+            try JSONSerialization.data(withJSONObject: document).write(to: storage.stateFileURL)
+            let loaded = storage.loadStateWithNotice().data
+            XCTAssertEqual(loaded.settings.systemProxy, SystemProxySettings())
+            XCTAssertEqual(loaded.settings.general.appearance, .dark)
+            XCTAssertEqual(loaded.subscriptions.map(\.id), [sub.id])
+            XCTAssertEqual(loaded.selectedSubscriptionID, sub.id)
+        }
+
+        initial.settings.systemProxy = .init(enabled: true, bypass: ["current.example"])
+        try storage.saveState(initial)
+        let persisted = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: storage.stateFileURL)) as? [String: Any])
+        let persistedSettings = try XCTUnwrap(persisted["settings"] as? [String: Any])
+        XCTAssertNil(persistedSettings["systemProxy"])
+        XCTAssertNotNil(persistedSettings["standardSystemProxy"])
+        XCTAssertEqual(storage.loadStateWithNotice().data.settings.systemProxy, initial.settings.systemProxy)
+        XCTAssertEqual(try Data(contentsOf: oldScript), existingScript)
     }
 
     func testLegacyJSONUpgradeAndLossyDecode() throws {
@@ -424,10 +483,10 @@ final class ClashYuerCoreTests: XCTestCase {
             http: .init(number: 7891, enabled: false),
             socks: .init(number: 7892, enabled: false))
         let storage = makeTempStorage()
-        let netManager = SystemNetworkManager(storage: storage)
+        let netManager = SystemNetworkManager()
         do {
             try await netManager.applySystemProxy(
-                settings: SystemProxySettings(mode: .manual, enabled: true), listeners: none)
+                settings: SystemProxySettings(enabled: true), listeners: none)
             XCTFail("Expected manual system proxy to fail without listeners")
         } catch {}
 
@@ -534,7 +593,7 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertTrue(coordinator.tryAcquire())
         let waiter = Task { @MainActor in
             await coordinator.enqueueAndAwaitSync(
-                skipIfUnchanged: true, stopCurrentOnFailure: false, silent: false, showErrorToast: false)
+                skipIfUnchanged: true, silent: false, showErrorToast: false)
         }
         await Task.yield()
         coordinator.release()
@@ -561,7 +620,8 @@ final class ClashYuerCoreTests: XCTestCase {
         let coreStateFlag = observe { state.coreState }
         state.proxySession.groups = [ProxyGroup(name: "Proxy", type: "Selector", nodes: [])]
         state.coreUpgrader.latestRelease = CoreReleaseInfo(
-            engineID: "mihomo", version: "v1.20.0", repository: "MetaCubeX/mihomo", assets: [])
+            version: "v1.20.0",
+            asset: .init(downloadURL: URL(fileURLWithPath: "/unused"), expectedSize: 0, expectedSHA256: nil))
         XCTAssertFalse(coreStateFlag.fired)
 
         for _ in 0..<40 { state.telemetry.ingestTrafficSample(.zero) }
@@ -608,7 +668,6 @@ final class ClashYuerCoreTests: XCTestCase {
             name: "PreviewSub",
             yaml: "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n")
         let subID = try XCTUnwrap(state.subscriptions.first?.id)
-        let draftGlobalID = UUID()
         var draftSettings = state.settings
         draftSettings.controller.secret = "draft-secret-999"
         let livePreview = await ConfigPreviewReader.readSubscriptionPreview(
@@ -616,8 +675,6 @@ final class ClashYuerCoreTests: XCTestCase {
             state: state,
             context: SubscriptionPreviewContext(
                 inlineOverrideYAML: "+rules:\n  - DOMAIN,inline.example,DIRECT\n",
-                overrideLibrary: [draftGlobalID: "dns:\n  enable: true\n"],
-                globalOverrideIDs: [draftGlobalID],
                 settings: draftSettings))
         XCTAssertTrue(livePreview.compiledText.contains("draft-secret-999"))
         XCTAssertTrue(livePreview.compiledText.contains("DOMAIN,inline.example,DIRECT"))
@@ -701,13 +758,11 @@ final class ClashYuerCoreTests: XCTestCase {
         sched.stop()
 
         // 8. ConfigPreviewReader rejects path-traversal provider paths & handles missing subscription IDs
-        try "rule-providers:\n  escape:\n    path: ../../etc/passwd\n".write(
-            to: storage.runtimeConfigURL, atomically: true, encoding: .utf8)
-        let traversalProvider = ProviderInfo(
-            name: "escape", kind: .rule, vehicleType: "File", format: "yaml", count: 1, updatedAt: nil)
-        let hasEscaped = await ConfigPreviewReader.hasProviderFile(
-            for: traversalProvider, storage: storage, runningInfo: nil)
-        XCTAssertFalse(hasEscaped)
+        XCTAssertNotNil(
+            ConfigPreviewReader.resolveSandboxedProviderURL("sample.bin", runtimeDir: storage.runtimeDir))
+        XCTAssertNil(
+            ConfigPreviewReader.resolveSandboxedProviderURL(
+                "../../etc/passwd", runtimeDir: storage.runtimeDir))
         let missingSubPreview = await ConfigPreviewReader.readSubscriptionPreview(id: UUID(), state: state)
         XCTAssertTrue(
             missingSubPreview.compiledText.contains("not found")
@@ -715,17 +770,12 @@ final class ClashYuerCoreTests: XCTestCase {
     }
 
     @MainActor
-    func testStandaloneNativeNSAlertLifecycleAndZeroToastFlashOnTunFailure() async throws {
+    func testTunFailureStopsCoreAndPublishesErrorWithoutToast() async throws {
         let state = AppState(storage: makeTempStorage())
-        state.settings.general.language = .simplifiedChinese
         state.helperState.testingReadyOverride = true
-
-        let promptCtrl = HelperPromptController(state: state)
-        promptCtrl.install()
-        defer {
-            promptCtrl.shutdown()
-            Task { @MainActor in await state.shutdown() }
-        }
+        var presentedErrors: [String] = []
+        state.onNativeError = { _, message, _ in presentedErrors.append(message) }
+        defer { Task { @MainActor in await state.shutdown() } }
 
         try await state.installMockCoreOnFreePorts(options: .init(failTunValidateWithConflict: true))
         try await state.addLocalSubscription(name: "TunSub", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
@@ -737,12 +787,75 @@ final class ClashYuerCoreTests: XCTestCase {
         await state.setTunEnabled(true)
         XCTAssertEqual(state.activeToast?.id, toastIDBeforeTun)
         XCTAssertFalse(state.settings.tunEnabled)
-        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        XCTAssertFalse(state.coreState.isRunning)
+        XCTAssertNotEqual(Darwin.kill(initialPID, 0), 0)
 
-        try await waitUntil(promptCtrl.panelWindow != nil, attempts: 20, intervalMS: 15)
-        let alert = try XCTUnwrap(promptCtrl.presentedAlertForTesting)
-        alert.buttons.first?.performClick(nil)
-        XCTAssertNil(promptCtrl.panelWindow)
+        XCTAssertEqual(presentedErrors, [try XCTUnwrap(state.lastError)])
+    }
+
+    @MainActor
+    func testCopyableNativeErrorReleasesStandaloneAndSheetAlerts() async throws {
+        let activationPolicy = NSApplication.shared.activationPolicy()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let state = AppState(storage: makeTempStorage())
+        state.settings.general.language = .english
+        let controller = HelperPromptController(state: state, pasteboard: pasteboard)
+        let host = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 240), styleMask: [.titled, .closable],
+            backing: .buffered, defer: false)
+        host.isReleasedWhenClosed = false
+        controller.install()
+        defer {
+            controller.shutdown()
+            host.close()
+            pasteboard.releaseGlobally()
+        }
+
+        for attached in [false, true] {
+            if attached { host.orderFront(nil) }
+            let source = WeakWindowBox(attached ? host : nil)
+            let message =
+                attached
+                ? String(repeating: "Validation failed at line 2.\n", count: 50) + "保留原始细节。"
+                : "Core start failed.\n端口已被占用。"
+
+            for copy in [false, true] {
+                pasteboard.clearContents()
+                XCTAssertTrue(pasteboard.setString("previous contents", forType: .string))
+                let changeCount = pasteboard.changeCount
+                NativeErrorContext.$window.withValue(source) { state.presentNativeError(message) }
+                try await assertEventually(controller.panelWindow?.isVisible == true)
+
+                weak var closedAlert: NSAlert?
+                try autoreleasepool {
+                    let alert = try XCTUnwrap(controller.presentedAlertForTesting)
+                    closedAlert = alert
+                    XCTAssertEqual(alert.window.sheetParent === host, attached)
+                    XCTAssertEqual(alert.accessoryView is NSScrollView, attached)
+                    let copyButton = try XCTUnwrap(alert.buttons.first { $0.title == "Copy Error" })
+                    XCTAssertTrue(copyButton.keyEquivalent.isEmpty)
+                    if copy {
+                        copyButton.performClick(nil)
+                    } else if attached {
+                        host.endSheet(alert.window, returnCode: .cancel)
+                    } else {
+                        alert.window.close()
+                    }
+                }
+                try await assertEventually(controller.panelWindow == nil && closedAlert == nil)
+                XCTAssertNil(host.attachedSheet)
+                XCTAssertEqual(pasteboard.string(forType: .string), copy ? message : "previous contents")
+                if !copy { XCTAssertEqual(pasteboard.changeCount, changeCount) }
+                XCTAssertEqual(NSApp.activationPolicy(), activationPolicy)
+            }
+        }
+        let queuedErrors = ["Open alert", "Core failed", "Subscription refresh failed"]
+        for message in queuedErrors { state.presentNativeError(message) }
+        for message in queuedErrors {
+            try XCTUnwrap(controller.presentedAlertForTesting).buttons[1].performClick(nil)
+            XCTAssertEqual(pasteboard.string(forType: .string), message)
+        }
+        await state.shutdown()
     }
 
     @MainActor
@@ -780,8 +893,7 @@ final class ClashYuerCoreTests: XCTestCase {
             busyChanged.withLock { $0 = true }
         }
         func refresh() async -> String? {
-            await state.refreshSubscription(
-                subID, notifyError: false, showErrorToast: false, showSuccessToast: false)
+            await state.refreshSubscription(subID).error
         }
         expectEqual(await refresh(), nil)
         await Task.yield()

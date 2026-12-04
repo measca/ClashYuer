@@ -18,6 +18,7 @@ final class AppStorage: @unchecked Sendable {
         var workItem: DispatchWorkItem?
         var isWriting = false
         var generation: UInt64 = 0
+        var revision: UInt64 = 0
     }
 
     private struct LogBufferState: Sendable {
@@ -29,6 +30,7 @@ final class AppStorage: @unchecked Sendable {
     private let dirInitMutex = Mutex(false)
     private let pendingSaveMutex = Mutex(PendingSaveState())
     var confirmedSaveGenerationForTesting: UInt64 { pendingSaveMutex.withLock { $0.generation } }
+    var stateSaveRevision: UInt64 { pendingSaveMutex.withLock { $0.revision } }
     private let suppressStateWrites = Mutex(false)
     private let saveQueue: DispatchQueue
     private enum InlineFileState: Equatable {
@@ -55,7 +57,6 @@ final class AppStorage: @unchecked Sendable {
     var overridesDir: URL { rootURL.appendingPathComponent("overrides", isDirectory: true) }
     var coresDir: URL { rootURL.appendingPathComponent("cores", isDirectory: true) }
     var runtimeDir: URL { rootURL.appendingPathComponent("runtime", isDirectory: true) }
-    var pacFileURL: URL { rootURL.appendingPathComponent("proxy.pac") }
     var logsDir: URL { rootURL.appendingPathComponent("logs", isDirectory: true) }
 
     var runtimeConfigURL: URL { runtimeDir.appendingPathComponent("config.yaml") }
@@ -79,9 +80,7 @@ final class AppStorage: @unchecked Sendable {
 
     func ensureDirectories() throws {
         try dirInitMutex.withLock { directoriesReady in
-            if directoriesReady, Darwin.access(rootURL.path, F_OK) == 0,
-                Darwin.access(pacFileURL.path, F_OK) == 0
-            {
+            if directoriesReady, Darwin.access(rootURL.path, F_OK) == 0 {
                 return
             }
             let fm = FileManager.default
@@ -91,10 +90,6 @@ final class AppStorage: @unchecked Sendable {
                     withIntermediateDirectories: true,
                     attributes: [.posixPermissions: 0o700])
                 _ = Darwin.chmod(dir.path, 0o700)
-            }
-            if Darwin.access(pacFileURL.path, F_OK) != 0 {
-                let defaultPAC = Self.defaultPACScript()
-                try Self.writePrivateAtomically(Data(defaultPAC.utf8), to: pacFileURL)
             }
             directoriesReady = true
         }
@@ -294,6 +289,7 @@ final class AppStorage: @unchecked Sendable {
         pendingSaveMutex.withLock { s in
             // A drain already writing an older snapshot must leave later edits behind this commit.
             s.generation &+= 1
+            s.revision &+= 1
             s.workItem?.cancel()
             s.workItem = nil
             s.state = nil
@@ -306,6 +302,7 @@ final class AppStorage: @unchecked Sendable {
     /// Coalesces rapid state mutations (e.g. proxy selection / usage metadata) over a 150ms window.
     func saveStateAsync(_ state: PersistedData, onError: (@Sendable (Error) -> Void)? = nil) {
         pendingSaveMutex.withLock { s in
+            s.revision &+= 1
             s.state = state
             if let onError { s.errorHandlers.append(onError) }
             guard s.workItem == nil else { return }
@@ -675,10 +672,6 @@ final class AppStorage: @unchecked Sendable {
         overridesDir.appendingPathComponent("\(id.uuidString).yaml")
     }
 
-    func readOverrideBody(id: UUID) -> String {
-        (try? readRequiredOverrideBody(id: id)) ?? ""
-    }
-
     func readRequiredOverrideBody(id: UUID) throws -> String {
         try readTextFile(overrideFileURL(id: id), maxBytes: YAMLCodec.maxBytes)
     }
@@ -779,28 +772,10 @@ final class AppStorage: @unchecked Sendable {
         if let firstError { throw firstError }
     }
 
-    // MARK: - Core Binaries & PAC
+    // MARK: - Core Binaries
 
     func coreBinaryURL(engineID: String, id: UUID) -> URL {
         coresDir.appendingPathComponent("\(engineID)-\(id.uuidString)")
-    }
-
-    func readPACScript() throws -> String {
-        do { return try readTextFile(pacFileURL, maxBytes: PACServer.maxScriptUTF8Bytes) } catch AppError
-            .notFound
-        { return Self.defaultPACScript() }
-    }
-
-    private func writePACScript(_ text: String) throws {
-        try PACServer.validateSize(text)
-        try ensureDirectories()
-        try Self.writePrivateStringAtomically(text, to: pacFileURL)
-    }
-
-    func writePACScriptAsync(_ text: String) async throws {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            try self.writePACScript(text)
-        }.value
     }
 
     // MARK: - Rotating Persistent Logs (`logs/app.log` & `logs/core-stderr.log`)
@@ -924,50 +899,6 @@ final class AppStorage: @unchecked Sendable {
         }
         try? fm.moveItem(at: url, to: archive1)
         return true
-    }
-
-    private static let cachedDefaultPACScript: String = {
-        if let url = AppResources.bundle.url(forResource: "DefaultPAC", withExtension: "pac"),
-            let text = try? String(contentsOf: url, encoding: .utf8)
-        {
-            return text
-        }
-        return """
-            function FindProxyForURL(url, host) {
-              if (isPlainHostName(host)
-                  || host === "localhost"
-                  || host === "::1"
-                  || host === "[::1]"
-                  || dnsDomainIs(host, ".local")
-                  || dnsDomainIs(host, ".localhost")) {
-                return "DIRECT";
-              }
-              var cleanHost = host.charAt(0) === "[" && host.charAt(host.length - 1) === "]"
-                  ? host.slice(1, -1)
-                  : host;
-              if (cleanHost.indexOf(":") !== -1) {
-                if (cleanHost === "::1"
-                    || /^f[cd][0-9a-f]{0,2}:/i.test(cleanHost)
-                    || /^fe[89ab][0-9a-f]:/i.test(cleanHost)) {
-                  return "DIRECT";
-                }
-              }
-              if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {
-                if (isInNet(host, "127.0.0.0", "255.0.0.0")
-                    || isInNet(host, "10.0.0.0", "255.0.0.0")
-                    || isInNet(host, "172.16.0.0", "255.240.0.0")
-                    || isInNet(host, "192.168.0.0", "255.255.0.0")
-                    || isInNet(host, "169.254.0.0", "255.255.0.0")) {
-                  return "DIRECT";
-                }
-              }
-              return "%proxy-chain%";
-            }
-            """
-    }()
-
-    static func defaultPACScript() -> String {
-        cachedDefaultPACScript
     }
 
     static func sha256Hex(_ data: Data) -> String {

@@ -14,7 +14,7 @@ ClashYuer 包含与 macOS 系统网络配置和虚拟网卡交互的特权辅助
 
 - `ClashYuerHelper` 调用方签名/CDHash 校验与 MachService 通信边界
 - `AgeDecryptor` 流式解密与订阅拉取边界限制
-- 本地 PAC 服务与 YAML 解析器（`CYaml`）输入处理
+- YAML 解析器（`CYaml`）的输入处理
 - 本地存储权限（`~/Library/Application Support/ClashYuer` 的 `0700` / `0600` 隔离）
 
 请优先通过 GitHub 仓库的 **Security → Report a vulnerability（私密安全通告）** 提交复现步骤与影响范围说明，我们会尽快响应并在修复版本发布后致谢。

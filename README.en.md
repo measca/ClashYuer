@@ -30,7 +30,7 @@ Most desktop proxy managers rely on Electron or heavy cross-platform web contain
 - **Native Streaming `age` Subscription Decryption**: Built-in `age-encryption.org/v1` (X25519 + ChaCha20-Poly1305) streaming decryptor (`AgeDecryptor`) that unlocks encrypted subscriptions directly into atomic `0600` private files.
 - **4-Stage YAML Override Pipeline**: Built-in syntax-highlighted YAML editor and diff preview supporting `key` (deep merge), `key!` (replace from blank base), `+key` (prepend sequence items), and `key+` (append sequence items).
 - **Isolated Privileged Helper for TUN**: Dedicated `ClashYuerHelper` MachService managing `utun` interfaces with caller signature/CDHash verification, route-table snapshots, ownership-aware DNS/proxy restoration, and idle auto-exit.
-- **System Proxy & Validated Local PAC Server**: HTTP/SOCKS system proxy control (default mixed port `7890`), loopback PAC server (`http://127.0.0.1:<port>/proxy.pac`), and one-click terminal export (`zsh/bash`, `fish`, `cmd`, `PowerShell`).
+- **System Proxy**: Configure the HTTP/SOCKS system proxy (default mixed port `7890`) and bypass list, and copy terminal proxy commands for `zsh/bash`, `fish`, `cmd`, and `PowerShell`.
 - **Diagnostics & Core Maintenance**: Network dashboard card, 24-way concurrent latency testing, live connection inspector with macOS app icons, real-time logs, DNS/FakeIP cache flush, and one-click `meta-rules-dat` updates.
 
 ## Download & Installation

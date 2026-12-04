@@ -34,8 +34,7 @@ struct SavedTextSheet: View {
         return en ? "Configuration build preview · \(resolvedName)" : "配置构建预览 · \(resolvedName)"
     }
 
-    /// Lightweight 64-byte SHA-256 fingerprint for `.task(id:)`, avoiding storing up to 22 MB
-    /// `SubscriptionPreviewContext` buffers inside SwiftUI's AttributeGraph (`[3.3]`) and avoiding
+    /// Keep only the SHA-256 fingerprint in `.task(id:)`, avoiding large draft copies in SwiftUI and
     /// synchronous disk `stat` calls during view body evaluation.
     private var previewFingerprint: String {
         var hasher = SHA256()
@@ -53,40 +52,19 @@ struct SavedTextSheet: View {
         for ov in state.overrides {
             feed("\(ov.id.uuidString):\(ov.updatedAt.timeIntervalSince1970)")
         }
-        for gid in state.resolvedGlobalOverrideIDs {
+        for gid in state.globalOverrideIDs {
             feed(gid.uuidString)
         }
         if previewContext?.settings == nil {
             feed("liveSettings:\(String(describing: state.settings))")
         }
         if let ctx = previewContext {
-            if let repData = ctx.replacementData {
-                feed("repData:\(repData.count)")
-                hasher.update(data: repData.prefix(4096))
-                if repData.count > 4096 {
-                    hasher.update(data: repData.suffix(4096))
-                }
-            }
-            if let repYAML = ctx.replacementYAML {
-                feed("repYAML:\(repYAML)")
-            }
-            if let age = ctx.ageIdentityKey {
-                feed("age:\(age)")
-            }
             if let edits = ctx.bindingEdits {
                 feed("originalIDs:\(edits.original.map(\.uuidString).joined(separator: ","))")
                 feed("editedIDs:\(edits.edited.map(\.uuidString).joined(separator: ","))")
             }
             if let inline = ctx.inlineOverrideYAML {
                 feed("inline:\(inline)")
-            }
-            if let lib = ctx.overrideLibrary {
-                for key in lib.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
-                    feed("lib:\(key.uuidString):\(lib[key] ?? "")")
-                }
-            }
-            if let globals = ctx.globalOverrideIDs {
-                feed("globals:\(globals.map(\.uuidString).joined(separator: ","))")
             }
             if let s = ctx.settings {
                 feed("settings:\(String(describing: s))")
