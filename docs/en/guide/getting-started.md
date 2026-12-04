@@ -27,7 +27,7 @@ ClashYuer decouples its GUI from the proxy engine and ships without bundled core
 
 1. **Install Mihomo Core**: Click the menu bar icon → **Core → Core & Maintenance**, then download the latest `MetaCubeX/mihomo` binary directly or import an existing local executable.
 2. **Add a Subscription**: Open **Subscriptions**, add a remote URL (optionally supplying an `AGE-SECRET-KEY-1...` private key for `age`-encrypted configs) or local YAML file, and mark it active.
-3. **Start Routing**: Start the core from the menu bar and toggle **System Proxy** (default mixed port `7890`) or **TUN** (first activation prompts administrator permission to register `com.clashyuer.helper`).
+3. **Start Routing**: The core starts automatically once you install it and select a subscription. Enable **System Proxy** (default mixed port `7890`) or **TUN** from the menu bar. Both use the privileged helper. ClashYuer requests macOS authorization when needed and continues after approval.
 
 ---
 
