@@ -241,6 +241,8 @@ final class ClashYuerAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         windows?.takeRequestedFocusWindow()?.makeKeyAndOrderFront(nil)
+        guard let state, state.helperState.isAwaitingSystemApproval else { return }
+        Task { @MainActor [weak state] in await state?.recheckHelperApprovalOnActivation() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

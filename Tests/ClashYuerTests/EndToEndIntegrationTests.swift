@@ -164,29 +164,20 @@ final class EndToEndIntegrationTests: XCTestCase {
 
     @MainActor
     func testNetworkBindingFailureStopsSyncAndRetainsConfirmedSelection() async throws {
-        let writes = DispatchQueue(label: "test.settings-confirmation")
-        let storage = makeTempStorage(writes: writes)
+        let storage = makeTempStorage()
         let preferences = GatedProxyPreferences()
         let state = AppState(storage: storage, proxyPreferences: preferences)
+        state.helperState.testingReadyOverride = true
         var failureMessages: [String] = []
         state.onNativeError = { _, message, _ in failureMessages.append(message) }
         try await state.addLocalSubscription(name: "A", yaml: "rules: ['MATCH,DIRECT']")
         try await state.installMockCoreOnFreePorts()
         expectEqual(
-            await state.saveSettingsAndSyncCore(applying: {
+            await state.saveSettings(applying: {
                 $0.systemProxy.enabled = true
                 $0.general.hotReloadOnSubscriptionSwitch = true
             }), nil)
-        writes.suspend()
-        let appearanceSave = Task {
-            await state.saveSettingsAndSyncCore(applying: { $0.general.appearance = .dark })
-        }
-        try? await assertEventually(
-            state.coreOps.settingsForBackgroundSaves?.general.appearance == .dark, attempts: 200,
-            intervalMS: 5)
-        expectEqual(await state.startCore(), nil)
-        writes.resume()
-        expectEqual(await appearanceSave.value, nil)
+        try await assertCoreActivation(state, state.coreState.isRunning)
         let initial = try XCTUnwrap(state.coreState.runningInfo)
         let applied = await preferences.appliedFields
         XCTAssertEqual(applied?.http.port, initial.listeners.mixed.number)
@@ -210,21 +201,21 @@ final class EndToEndIntegrationTests: XCTestCase {
         for committed in [false, true] {
             let priorPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
             let priorAlertCount = failureMessages.count
-            let failedSwitch = try await withRejectedProxyWrite(committed: committed) {
+            let saved = try await withRejectedProxyWrite(committed: committed) {
                 await state.selectSubscription(other.id)
             }
-            XCTAssertNotNil(failedSwitch)
-            XCTAssertEqual(failureMessages.count, priorAlertCount + 1)
-            XCTAssertEqual(failureMessages.last, failedSwitch)
+            XCTAssertNil(saved)
+            try await assertEventually(failureMessages.count == priorAlertCount + 1, attempts: 500)
+            XCTAssertEqual(failureMessages.last, state.lastError)
             let failedSequence = state.coreOps.lastStateSequence
             state.handleSequencedUnexpectedExit(sequence: failedSequence, status: 1, stderrTail: "")
             XCTAssertEqual(failureMessages.count, priorAlertCount + 1)
             XCTAssertEqual(state.selectedSubscriptionID, other.id)
-            XCTAssertFalse(state.coreState.isRunning)
             XCTAssertNotEqual(Darwin.kill(priorPID, 0), 0)
             expectEqual(await state.coreManager.session() == nil, true)
             expectEqual(await preferences.appliedFields, nil)
             expectEqual(await state.selectSubscription(initial.subscriptionID), nil)
+            try await assertCoreActivation(state, state.coreState.isRunning)
             state.handleSequencedUnexpectedExit(sequence: failedSequence, status: 1, stderrTail: "")
             XCTAssertTrue(state.coreState.isRunning)
         }
@@ -237,17 +228,17 @@ final class EndToEndIntegrationTests: XCTestCase {
         expectEqual(await state.stopCore(), nil)
         try FileManager.default.removeItem(at: waiting)
         expectEqual(try await reload.value, nil)
-        XCTAssertFalse(state.coreState.isRunning)
+        XCTAssertEqual(state.coreState, .stopped)
         XCTAssertNotEqual(Darwin.kill(reloadingPID, 0), 0)
         expectEqual(await preferences.appliedFields, nil)
         expectEqual(await state.selectSubscription(initial.subscriptionID), nil)
+        try await assertCoreActivation(state, state.coreState.isRunning)
 
         var edit = try XCTUnwrap(state.selectedSubscription)
         edit.inlineOverrideYAML = "mode: global"
-        do {
-            try await withRejectedProxyWrite(committed: true) { try await state.updateSubscription(edit) }
-            XCTFail("Expected binding rejection")
-        } catch {}
+        let alertsBeforeEdit = failureMessages.count
+        try await withRejectedProxyWrite(committed: true) { try await state.updateSubscription(edit) }
+        try await assertEventually(failureMessages.count == alertsBeforeEdit + 1, attempts: 500)
         XCTAssertEqual(state.selectedSubscription?.inlineOverrideYAML, edit.inlineOverrideYAML)
         XCTAssertFalse(state.coreState.isRunning)
         expectEqual(await state.startCore(), nil)
@@ -256,11 +247,12 @@ final class EndToEndIntegrationTests: XCTestCase {
         defer { hosted.stop() }
         let binary = storage.rootURL.appendingPathComponent("candidate")
         try MockMihomoBinary.write(to: binary, options: .init(version: "v2"))
-        let failedUpgrade = try await withRejectedProxyWrite {
+        let alertsBeforeUpgrade = failureMessages.count
+        let savedUpgrade = try await withRejectedProxyWrite {
             try await state.installTestRelease(binary, version: "v2", server: hosted)
         }
-        XCTAssertNotNil(failedUpgrade)
-        XCTAssertFalse(state.coreState.isRunning)
+        XCTAssertNil(savedUpgrade)
+        try await assertEventually(failureMessages.count == alertsBeforeUpgrade + 1, attempts: 500)
         let persisted = storage.loadStateWithNotice().data
         XCTAssertNotEqual(persisted.selectedInstallationID, initial.installationID)
         XCTAssertEqual(persisted.selectedInstallationID, state.selectedInstallationID)
@@ -281,31 +273,59 @@ final class EndToEndIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testPortSaveAndLastSubscriptionDeletionRespectStopOutcome() async throws {
+    func testWakeRebindAndConcurrentSubscriptionDeletesRespectStop() async throws {
+        let writes = DispatchQueue(label: "test.concurrent-subscription-deletes")
         let preferences = GatedProxyPreferences()
-        let state = AppState(storage: makeTempStorage(), proxyPreferences: preferences)
+        let state = AppState(storage: makeTempStorage(writes: writes), proxyPreferences: preferences)
+        state.helperState.testingReadyOverride = true
         try await state.installMockCoreOnFreePorts()
-        try await state.addLocalSubscription(name: "Only subscription", yaml: "rules: ['MATCH,DIRECT']")
-        let subscriptionID = try XCTUnwrap(state.selectedSubscriptionID)
-        expectEqual(await state.saveSettingsAndSyncCore(applying: { $0.systemProxy.enabled = true }), nil)
-        let original = state.settings
-        let candidate = try TestNet.freeLoopbackPort()
-        await preferences.holdNextSet()
-        let save = Task {
-            await state.saveSettingsAndSyncCore(
-                applying: { $0.proxy.listeners.mixed.number = candidate }, fromSettingsWindow: true)
+        for name in ["A", "B"] { try await state.addLocalSubscription(name: name, yaml: "rules: []") }
+        let ids = state.subscriptions.map(\.id)
+        expectEqual(await state.saveSettings(applying: { $0.systemProxy.enabled = true }), nil)
+        try await assertCoreActivation(state, state.coreState.isRunning)
+        try await preferences.clearSystemProxy(timeoutSeconds: 1)
+        XCTAssertTrue(state.coreOps.tryAcquire())
+        let wake = Task { await state.reapplyCurrentNetworkBindings() }
+        try? await assertEventually(state.coreOps.hasIdleWaitersForTesting)
+        state.coreOps.release()
+        await wake.value
+        expectEqual(
+            await preferences.appliedFields?.http.port,
+            state.coreState.runningInfo?.listeners.effectiveHTTPPort)
+
+        func suspendDeletion(_ id: UUID) async -> Task<String?, Never> {
+            let generation = state.storage.confirmedSaveGenerationForTesting
+            writes.suspend()
+            let deletion = Task { await state.deleteSubscription(id) }
+            try? await assertEventually(state.storage.confirmedSaveGenerationForTesting > generation)
+            return deletion
         }
-        try await preferences.waitForHeldSet()
-        let deletion = Task { await state.deleteSubscription(subscriptionID) }
-        try await assertEventually(state.coreOps.stopRequested, attempts: 200, intervalMS: 5)
-        await preferences.releaseSet(failing: true, failNextClear: true)
-        expectEqual(await save.value != nil, true)
-        expectEqual(await deletion.value, nil)
-        XCTAssertEqual(state.settings, original)
-        XCTAssertEqual(state.storage.loadStateWithNotice().data.settings, original)
+        XCTAssertTrue(state.coreOps.tryAcquire())
+        let stop = Task { await state.stopCore() }
+        try? await assertEventually(state.coreOps.stopRequested)
+        let duringStop = await suspendDeletion(ids[0])
+        state.coreOps.release()
+        expectEqual(await stop.value, nil)
+        writes.resume()
+        expectEqual(await duringStop.value, nil)
+        try await assertCoreActivation(state, state.coreState == .stopped)
+        XCTAssertEqual(state.storage.loadStateWithNotice().data.selectedSubscriptionID, ids[1])
+        expectEqual(await preferences.appliedFields, nil)
+
+        try await state.addLocalSubscription(name: "C", yaml: "rules: []")
+        expectEqual(await state.startCore(), nil)
+        let lastPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        let lastID = try XCTUnwrap(state.subscriptions.last?.id)
+        let first = await suspendDeletion(ids[1])
+        let second = Task { await state.deleteSubscription(lastID) }
+        try? await assertEventually(state.coreOps.settingsGate.hasWaitersForTesting)
+        writes.resume()
+        expectEqual(await first.value, nil)
+        expectEqual(await second.value, nil)
+        XCTAssertTrue(state.storage.loadStateWithNotice().data.subscriptions.isEmpty)
         XCTAssertNil(state.selectedSubscriptionID)
-        XCTAssertFalse(state.coreState.isRunning)
-        expectEqual(await state.coreManager.session() == nil, true)
+        XCTAssertNotEqual(Darwin.kill(lastPID, 0), 0)
+        XCTAssertEqual(state.coreState, .stopped)
         expectEqual(await preferences.appliedFields, nil)
         await state.shutdown()
     }
@@ -323,16 +343,17 @@ final class EndToEndIntegrationTests: XCTestCase {
 
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
-        XCTAssertEqual(proxies.groups.first?.selected, "HK-01")
         await proxies.selectProxy(group: "Proxy", proxy: "JP-02")
         XCTAssertEqual(state.selectedSubscription?.selectedNodes["Proxy"], "JP-02")
         XCTAssertEqual(proxies.groups.first?.selected, "JP-02")
 
-        await state.saveSettingsAndSyncCore()
+        await state.saveSettings()
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        state.settings.proxy.allowLAN = true
-        await state.saveSettingsAndSyncCore()
+        let newControllerPort = try TestNet.freeLoopbackPort()
+        await state.saveSettings(applying: { $0.controller.port = newControllerPort })
+        try await assertCoreActivation(
+            state, state.coreState.isRunning && state.coreState.runningInfo?.pid != initialPID)
         XCTAssertNotEqual(try XCTUnwrap(state.coreState.runningInfo?.pid), initialPID)
         XCTAssertEqual(proxies.groups.first?.selected, "JP-02")
 
@@ -376,11 +397,16 @@ final class EndToEndIntegrationTests: XCTestCase {
         var overridden = try XCTUnwrap(state.selectedSubscription)
         overridden.inlineOverrideYAML = "mode: rule"
         try await state.updateSubscription(overridden)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.observedConfig.mode == .rule)
         expectEqual(try await state.coreManager.session()?.config().mode, .rule)
 
         state.telemetry.clearDisplayedLogs()
         state.isLogsWindowOpen = true
-        await state.updateLogLevel(.debug)
+        let logPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        expectEqual(
+            await state.saveSettings(applying: { $0.proxy.logLevel = .debug }, showSavedToast: false), nil)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.observedConfig.logLevel == .debug)
+        XCTAssertEqual(state.coreState.runningInfo?.pid, logPID)
         try await assertEventually(
             state.telemetry.logs.contains {
                 $0.source == "core" && $0.level == .debug && $0.message.contains("debug-stream-ok")
@@ -403,7 +429,7 @@ final class EndToEndIntegrationTests: XCTestCase {
         let provider = try XCTUnwrap(providers.first)
         try Data("error".utf8).write(to: placeholder)
         expectEqual(await state.selectSubscription(backupSubID), nil)
-        XCTAssertTrue(proxies.groups.isEmpty)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.subscriptionID == backupSubID)
         func expectStale(_ operation: () async throws -> Void) async {
             do {
                 try await operation()
@@ -440,7 +466,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertTrue(state.data.subscriptions.isEmpty)
         XCTAssertFalse(state.coreState.isRunning)
 
-        // Optimistic triggerSelectProxy rolls back cleanly if core session is unavailable
         let nodes = ["HK-01", "JP-02"].map { ProxyNode(name: $0, type: "Shadowsocks") }
         proxies.groups = [ProxyGroup(name: "Proxy", type: "Selector", selected: "JP-02", nodes: nodes)]
         proxies.triggerSelectProxy(group: "Proxy", proxy: "HK-01")
@@ -514,6 +539,7 @@ final class EndToEndIntegrationTests: XCTestCase {
             """
 
         try await state.addLocalSubscription(name: "Real Mihomo Test", yaml: realYAML)
+        try await assertCoreActivation(state, state.coreState.isRunning, attempts: 1000)
         let initial = try XCTUnwrap(state.coreState.runningInfo)
         let pid = initial.pid
         XCTAssertEqual(kill(pid, 0), 0)
@@ -530,13 +556,16 @@ final class EndToEndIntegrationTests: XCTestCase {
         let occupied = try TestNet.openStalledLoopbackListener()
         defer { Darwin.close(occupied.fd) }
         await state.proxySession.selectProxy(group: "Block", proxy: "Dummy-Direct")
-        let failed = await state.saveSettingsAndSyncCore(applying: {
+        let savedPort = await state.saveSettings(applying: {
             $0.proxy.listeners.mixed.number = occupied.port
         })
-        XCTAssertTrue(failed?.contains("listeners") == true)
-        XCTAssertFalse(state.coreState.isRunning)
+        XCTAssertNil(savedPort)
+        try await assertEventually(state.lastError?.contains("listeners") == true, attempts: 1000)
         XCTAssertNotEqual(Darwin.kill(pid, 0), 0)
-        expectEqual(await state.startCore(), nil)
+        XCTAssertEqual(
+            state.storage.loadStateWithNotice().data.settings.proxy.listeners.mixed.number, occupied.port)
+        expectEqual(await state.saveSettings(applying: { $0.proxy.listeners.mixed.number = mixedPort }), nil)
+        try await assertCoreActivation(state, state.coreState.isRunning)
         let restartedSession = await state.coreManager.session()
         let resumedSession = try XCTUnwrap(restartedSession)
         expectEqual(try await resumedSession.config().mixedPort, mixedPort)
@@ -601,7 +630,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         state.isPopoverVisible = true
         try await state.installMockCoreOnFreePorts()
 
-        // 1. Add Remote Sub A (Content-Disposition, Usage, Profile-Update-Interval) & `age` Sub B
         try await state.addRemoteSubscription(name: "", url: subServer.url(for: "/subA"), proxyRoute: .direct)
         let subA = try XCTUnwrap(state.data.subscriptions.first)
         XCTAssertEqual(subA.name, "Airport-A")
@@ -614,7 +642,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         let subB = try XCTUnwrap(state.data.subscriptions.first { $0.name == "Encrypted-B" })
         XCTAssertEqual(try storage.readSubscriptionBody(id: subB.id), expectedAgePlain)
 
-        // 2. Start on Sub A, select JP-02, refresh v2 -> restarts & replays JP-02
         await state.startCore()
         let pidA1 = try XCTUnwrap(state.coreState.runningInfo?.pid)
         await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
@@ -631,25 +658,20 @@ final class EndToEndIntegrationTests: XCTestCase {
                 (try? String(contentsOf: gate, encoding: .utf8)) == "ready", attempts: 500, intervalMS: 10)
             var invalid = subA
             invalid.url = subServer.url(for: "/missing-edit")
-            let edit = Task { try await state.updateSubscription(invalid) }
-            try await assertEventually(
-                state.subscriptionScheduler.hasQueuedTransactionForTesting(subA.id), attempts: 1000,
-                intervalMS: 5)
-            try FileManager.default.removeItem(at: gate)
             do {
-                try await edit.value
+                try await state.updateSubscription(invalid)
                 XCTFail("Expected URL edit to fail")
             } catch { XCTAssertTrue(error.localizedDescription.contains("404")) }
             XCTAssertEqual(state.selectedSubscription?.url, subA.url)
             return await refresh.value
         }
         expectEqual(try await refreshWhileEditFails(subAYamlV2), .updated)
+        try await assertCoreActivation(state, state.coreState.isRunning)
         XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), subAYamlV2)
         let pidA2 = try XCTUnwrap(state.coreState.runningInfo?.pid)
         XCTAssertNotEqual(pidA2, pidA1)
         XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
 
-        // 3. HTTP 500 & `-t` invalid remote refreshes preserve running core and disk YAML
         for (status, payload) in [(500, "server error"), (200, invalidCoreYAML)] {
             subServer.setRoute("/subA", status: status, body: Data(payload.utf8))
             expectEqual(await state.refreshSubscription(subA.id).error != nil, true)
@@ -657,27 +679,22 @@ final class EndToEndIntegrationTests: XCTestCase {
             XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), subAYamlV2)
         }
 
-        // 4. Failed activation keeps the selected subscription and stops the core.
         try await state.addLocalSubscription(name: "Broken-C", yaml: invalidCoreYAML)
         let subC = try XCTUnwrap(state.data.subscriptions.first { $0.name == "Broken-C" })
-        expectEqual(await state.selectSubscription(subC.id) != nil, true)
+        expectEqual(await state.selectSubscription(subC.id), nil)
+        try await assertCoreActivation(state, state.lastError?.contains("invalid-trigger") == true)
         XCTAssertEqual(state.data.selectedSubscriptionID, subC.id)
-        XCTAssertFalse(state.coreState.isRunning)
         XCTAssertNotEqual(Darwin.kill(pidA2, 0), 0)
         let firstFailure = state.coreOps.lastPresentedFailureSequence
         expectEqual(await state.startCore() != nil, true)
         XCTAssertNotEqual(state.coreOps.lastPresentedFailureSequence, firstFailure)
         expectEqual(await state.selectSubscription(subA.id), nil)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.subscriptionID == subA.id)
 
         let failedCandidate = subAYamlV2 + "\nruntime-fail-trigger: true\n"
-        let runtimeFailure = try await refreshWhileEditFails(failedCandidate)
-        XCTAssertNotNil(runtimeFailure.error)
-        XCTAssertFalse(state.coreState.isRunning)
+        expectEqual(try await refreshWhileEditFails(failedCandidate), .updated)
+        try await assertCoreActivation(state, state.lastError?.contains("runtime bind failed") == true)
         XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), failedCandidate)
-        var overdue = subA
-        overdue.updatedAt = .distantPast
-        let retry = try XCTUnwrap(state.subscriptionScheduler.nextDueDate(for: overdue))
-        XCTAssertGreaterThan(retry.timeIntervalSinceNow, 59 * 60)
 
         try Data(subAYamlV2.utf8).write(to: storage.subscriptionFileURL(id: subA.id), options: .atomic)
         expectEqual(await state.startCore(), nil)
@@ -685,13 +702,11 @@ final class EndToEndIntegrationTests: XCTestCase {
         subServer.setRoute("/subA", body: Data(stoppedCandidate.utf8))
         let interrupted = Task { await state.refreshSubscription(subA.id) }
         try await assertEventually(state.isCoreLifecycleBusy, attempts: 300, intervalMS: 10)
+        expectEqual(await interrupted.value, .updated)
         await state.stopCore()
-        expectEqual(await interrupted.value, .cancelled)
         XCTAssertFalse(state.coreState.isRunning)
         XCTAssertEqual(try storage.readSubscriptionBody(id: subA.id), stoppedCandidate)
-        XCTAssertEqual(state.subscriptionScheduler.nextDueDate(for: overdue), retry)
 
-        // 5. Concurrent double-click refresh dedupe + deleting sibling subscription mid-download
         subServer.setRoute("/subD", body: Data(subAYamlV1.utf8))
         try await state.addRemoteSubscription(
             name: "Slow-D", url: subServer.url(for: "/subD"), proxyRoute: .direct)
@@ -724,7 +739,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         _ = await scheduled.value
         XCTAssertEqual(subServer.requestCount(for: "/subD"), 1)
 
-        // 6. Meta User-Agent negotiation & HTTP 422 JSON error detail extraction + param edit refetch
         subServer.setDynamicRoute("/v2board-sub") { headers in
             let ua = (headers["user-agent"] ?? "").lowercased()
             guard ua.contains("clash.meta") else {
@@ -763,22 +777,23 @@ final class EndToEndIntegrationTests: XCTestCase {
         try await state.updateSubscription(validDraft)
         XCTAssertEqual(state.subscriptions.first { $0.id == subD.id }?.usage?.uploadBytes, 333)
 
-        // 7. External edit to `.local` subscription reloads cleanly via `refreshSubscription`
         try await state.addLocalSubscription(name: "ExtLocal", yaml: subAYamlV1)
         let extLocal = try XCTUnwrap(state.subscriptions.first { $0.name == "ExtLocal" })
         _ = await state.selectSubscription(extLocal.id, showErrorToast: false)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.subscriptionID == extLocal.id)
         try Data(subAYamlV2.utf8).write(
             to: storage.subscriptionFileURL(id: extLocal.id), options: .atomic)
         expectEqual(await state.refreshSubscription(extLocal.id), .updated)
-        XCTAssertTrue(
-            state.proxySession.groups.first { $0.name == "Proxy" }?.nodes.map(\.name).contains("SG-03")
-                == true)
+        try await assertCoreActivation(
+            state,
+            state.proxySession.groups.first { $0.name == "Proxy" }?
+                .nodes.contains { $0.name == "SG-03" } == true)
 
         let localPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         try Data("rules: [".utf8).write(
             to: storage.subscriptionFileURL(id: extLocal.id), options: .atomic)
-        expectEqual(await state.refreshSubscription(extLocal.id).error != nil, true)
-        XCTAssertFalse(state.coreState.isRunning)
+        expectEqual(await state.refreshSubscription(extLocal.id), .updated)
+        try await assertCoreActivation(state, state.coreState.failureMessage != nil)
         XCTAssertNotEqual(Darwin.kill(localPID, 0), 0)
         expectEqual(await state.coreManager.session() == nil, true)
     }
@@ -827,11 +842,10 @@ final class EndToEndIntegrationTests: XCTestCase {
         await state.startCore()
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
 
-        // 1. Custom latency URL/timeout/concurrency saves without restarting core; caps concurrency to 2
         state.settings.general.latencyConcurrency = 2
         state.settings.general.latencyTestURL = "http://cp.cloudflare.com/generate_204?holdMs=100"
         state.settings.general.latencyTimeoutMs = 3600
-        expectEqual(await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false), nil)
+        expectEqual(await state.saveSettings(showErrorToast: false, showSavedToast: false), nil)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
         let groupA = try XCTUnwrap(state.proxySession.groups.first { $0.name == "Proxy" })
@@ -842,7 +856,6 @@ final class EndToEndIntegrationTests: XCTestCase {
         XCTAssertEqual(cappedStats["delayCount"] as? Int, 6)
         XCTAssertEqual(cappedStats["peakDelayInFlight"] as? Int, 2)
 
-        // 2. Anti-starvation: 24 parallel 250ms delay checks with 4 active WebSockets run concurrently
         try await mockAPI(["reset": true])
         let active = await state.coreManager.session()
         let session = try XCTUnwrap(active)
@@ -871,14 +884,14 @@ final class EndToEndIntegrationTests: XCTestCase {
         let parallelStats = try await mockAPI()
         XCTAssertGreaterThanOrEqual((parallelStats["peakDelayInFlight"] as? Int) ?? 0, 16)
 
-        // Switch in each direction with both connection-closing policies.
         state.settings.general.hotReloadOnSubscriptionSwitch = true
         for (target, close) in [(subBID, false), (subAID, true)] {
             try await mockAPI(["reset": true])
             state.settings.general.closeConnectionsOnHotReload = close
             expectEqual(
-                await state.saveSettingsAndSyncCore(showErrorToast: false, showSavedToast: false), nil)
+                await state.saveSettings(showErrorToast: false, showSavedToast: false), nil)
             expectEqual(await state.selectSubscription(target, showErrorToast: false), nil)
+            try await assertCoreActivation(state, state.coreState.runningInfo?.subscriptionID == target)
             XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
             if target == subBID {
                 XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "SG-02")
@@ -895,17 +908,16 @@ final class EndToEndIntegrationTests: XCTestCase {
             into: state, library: [OverrideDraftItem(id: ovID, name: "IPv6On")],
             editedYAMLByID: [ovID: "ipv6: true\n"], globalIDs: [ovID], candidateSettings: state.settings)
         XCTAssertTrue(staged.activeOverridesChanged)
-        let syncErr = await state.saveSettingsAndSyncCore(
+        let syncErr = await state.saveSettings(
             forceCoreSync: staged.activeOverridesChanged, showErrorToast: false, showSavedToast: false)
-        state.coreOps.pendingValidatedCompile = nil
         XCTAssertNil(syncErr)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.observedConfig.ipv6 == true)
         try FileManager.default.removeItem(at: held)
         try await measurement.value
         XCTAssertEqual(state.proxySession.groups.flatMap(\.nodes).first { $0.name == "Node-1" }?.delayMs, 38)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
         try await expectHotReload(closeConnections: 0)
 
-        // 4. Scoped connection closing (global vs group-only vs disabled)
         try await mockAPI(["reset": true])
         state.settings.general.autoCloseConnections = true
         state.settings.general.autoCloseGroupConnectionsOnly = false
@@ -927,10 +939,9 @@ final class EndToEndIntegrationTests: XCTestCase {
             Set((statsGroupOnly["deletedIDs"] as? [String]) ?? []),
             Set(["conn-proxy-1", "conn-proxy-2"]))
 
-        // 5. A rejected reload stops the process and leaves the chosen subscription selected.
         try await mockAPI(["failNextReload": true])
-        expectEqual(await state.selectSubscription(subBID, showErrorToast: false) != nil, true)
-        XCTAssertFalse(state.coreState.isRunning)
+        expectEqual(await state.selectSubscription(subBID, showErrorToast: false), nil)
+        try await assertCoreActivation(state, state.coreState.failureMessage != nil)
         XCTAssertEqual(state.selectedSubscriptionID, subBID)
         XCTAssertNotEqual(Darwin.kill(initialPID, 0), 0)
         expectEqual(await state.coreManager.session() == nil, true)

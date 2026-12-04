@@ -24,6 +24,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         try await state.installMockCoreOnFreePorts(options: options)
         try await state.addLocalSubscription(
             name: "Main", yaml: MockMihomoBinary.subscription(nodes: ["HK-01"]))
+        try await assertCoreActivation(state, state.coreState.isRunning)
     }
 
     func testMainMenuShortcutsContextMenuAndWindowActivationPolicy() async throws {
@@ -251,63 +252,97 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let preferences = ClashYuerHelperTests.MockSCNetwork()
         let state = AppState(storage: storage, proxyPreferences: preferences)
         defer { Task { @MainActor in await state.shutdown() } }
-        try await startMockCore(state)
+        let validationLog = storage.rootURL.appendingPathComponent("validation-count")
+        try await startMockCore(state, options: .init(validateLogURL: validationLog))
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
 
-        await state.setSystemProxyEnabled(true)
-        XCTAssertFalse(state.settings.systemProxy.enabled)
-        XCTAssertNotNil(state.helperState.lastPrompt)
-        XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
+        @MainActor final class AuthorizationProbe {
+            var status: HelperAuthorizationStatus = .notInstalled
+            var attempts = 0
+            var openedSettings = 0
+            var holdNextCheck = false
+            var resumeCheck: CheckedContinuation<Void, Never>?
 
-        state.helperState.lastPrompt = nil
+            func pauseIfRequested() async {
+                guard holdNextCheck else { return }
+                holdNextCheck = false
+                await withCheckedContinuation { resumeCheck = $0 }
+            }
+
+            func resume() {
+                resumeCheck?.resume()
+                resumeCheck = nil
+            }
+        }
+        let authorization = AuthorizationProbe()
+        state.helperState.authorizationActions = .init(
+            snapshot: {
+                await authorization.pauseIfRequested()
+                return .init(status: authorization.status, hasLegacyLocal: false, hasInstalledLocal: false)
+            },
+            authorize: { _, _ in
+                authorization.attempts += 1
+                return (.notInstalled, true)
+            }, openSettings: { authorization.openedSettings += 1 },
+            checkConnection: { await authorization.pauseIfRequested() })
+        defer { authorization.resume() }
+        state.onHelperPrompt = { _, _ in XCTFail("Unexpected in-app Helper prompt") }
         await state.setTunEnabled(true)
         XCTAssertFalse(state.settings.tunEnabled)
-        XCTAssertNotNil(state.helperState.lastPrompt)
+        XCTAssertEqual(authorization.attempts, 1)
+        XCTAssertEqual(state.activeToast?.style, .info)
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        expectEqual(await state.saveSettingsAndSyncCore(applying: { $0.systemProxy.enabled = true }), nil)
-        let originalSettings = state.settings
-        let originalProxy = try XCTUnwrap(preferences.lastProxyFields)
-        XCTAssertEqual(originalProxy.http.port, originalSettings.proxy.listeners.mixed.number)
-        var candidate = originalSettings
-        candidate.systemProxy.bypass = ["rejected.invalid"]
-        for port in [originalSettings.proxy.listeners.mixed.number, try TestNet.freeLoopbackPort()] {
-            let pid = try XCTUnwrap(state.coreState.runningInfo?.pid)
-            preferences.failSet = true
-            candidate.proxy.listeners.mixed.number = port
-            var staged: OverridesDraftModel.StagedCommit?
-            if port != originalSettings.proxy.listeners.mixed.number {
-                let id = UUID()
-                staged = try await OverridesDraftModel.stageCommit(
-                    into: state,
-                    library: [.init(id: id, name: "Port")],
-                    editedYAMLByID: [id: "mixed-port: \(try TestNet.freeLoopbackPort())"],
-                    globalIDs: [id], candidateSettings: candidate)
-            }
-            let error = await state.saveSettingsAndSyncCore(
-                applying: { $0 = candidate }, forceCoreSync: staged != nil
-            ) {
-                do {
-                    try await staged?.rollback()
-                    return (nil, "login item rollback failed")
-                } catch { return (error.localizedDescription, nil) }
-            }
-            XCTAssertTrue(error?.contains("login item rollback failed") == true)
-            XCTAssertTrue(state.overrides.isEmpty)
-            XCTAssertEqual(state.settings, originalSettings)
-            XCTAssertFalse(state.coreState.isRunning)
-            XCTAssertNil(state.coreState.runningInfo)
-            XCTAssertNotEqual(Darwin.kill(pid, 0), 0)
-            XCTAssertFalse(preferences.hasProxyBackup)
-            preferences.failSet = false
-            expectEqual(await state.startCore(showErrorToast: false), nil)
-            XCTAssertEqual(state.coreState.runningInfo?.listeners, originalSettings.proxy.listeners)
-            XCTAssertEqual(preferences.lastProxyFields, originalProxy)
+        authorization.status = .needsApproval
+        let enableProxy = Task { await state.setSystemProxyEnabled(true) }
+        defer { enableProxy.cancel() }
+        try await assertEventually(authorization.openedSettings == 1)
+        XCTAssertFalse(state.settings.systemProxy.enabled)
+        authorization.holdNextCheck = true
+        let passive = Task { await state.recheckHelperApprovalOnActivation() }
+        try await assertEventually(authorization.resumeCheck != nil)
+        Task {
+            await Task.yield()
+            authorization.resume()
         }
+        await state.authorizeHelperInteractive()
+        await passive.value
+        XCTAssertEqual(authorization.openedSettings, 2)
+        authorization.status = .enabled
+        await state.recheckHelperApprovalOnActivation()
+        await enableProxy.value
+        if !state.settings.systemProxy.enabled { await state.setSystemProxyEnabled(true) }
+        try await assertCoreActivation(state, preferences.hasProxyBackup)
+        try FileManager.default.removeItem(at: validationLog)
+        var coreFailures: [String] = []
+        state.onNativeError = { _, message, _ in coreFailures.append(message) }
+        let port = try TestNet.freeLoopbackPort()
+        let controllerPort = state.settings.controller.port
+        let occupied = try TestNet.openStalledLoopbackListener()
+        defer { Darwin.close(occupied.fd) }
+        authorization.holdNextCheck = true
+        expectEqual(await state.saveSettings(applying: { $0.proxy.ipv6.toggle() }), nil)
+        try await assertEventually(authorization.resumeCheck != nil)
+        expectEqual(
+            await state.saveSettings(applying: {
+                $0.proxy.listeners.mixed.number = port
+                $0.controller.port = occupied.port
+            }), nil)
+        authorization.resume()
+        try await assertCoreActivation(state, coreFailures.count == 1, attempts: 1000)
+        XCTAssertEqual(try String(contentsOf: validationLog, encoding: .utf8), "1\n")
+        let saved = storage.loadStateWithNotice().data.settings
+        XCTAssertEqual(saved.controller.port, occupied.port)
+        XCTAssertTrue(saved.systemProxy.enabled)
+        XCTAssertNotEqual(Darwin.kill(initialPID, 0), 0)
+        XCTAssertFalse(preferences.hasProxyBackup)
+        expectEqual(await state.saveSettings(applying: { $0.controller.port = controllerPort }), nil)
+        try await assertCoreActivation(state, state.coreState.isRunning)
+        let originalProxy = try XCTUnwrap(preferences.lastProxyFields)
+        XCTAssertEqual(originalProxy.http.port, port)
         let runningPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         let original = try XCTUnwrap(state.selectedSubscription)
-        let oldBody = try storage.readSubscriptionBody(id: original.id)
-        let newBody = oldBody + "\nrules-for-stop-test: true\n"
+        let newBody = try storage.readSubscriptionBody(id: original.id) + "\nrules-for-stop-test: true\n"
         var edited = original
         edited.name = "Edited during stop"
         XCTAssertTrue(state.coreOps.tryAcquire())
@@ -319,7 +354,6 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         state.coreOps.release()
         let failedStop = await stop.value
         try await edit.value
-        XCTAssertEqual(state.selectedSubscription?.name, edited.name)
         XCTAssertEqual(try storage.readSubscriptionBody(id: original.id), newBody)
         XCTAssertEqual(storage.loadStateWithNotice().data.subscriptions.first?.name, edited.name)
         let unconfirmed = state.tr("系统代理恢复待确认", "System proxy restoration is unconfirmed")
@@ -328,29 +362,6 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(Darwin.kill(runningPID, 0), 0)
         XCTAssertTrue(preferences.hasProxyBackup)
         XCTAssertEqual(preferences.lastProxyFields, originalProxy)
-        // Aborting a queued save before it applies leaves the session running and preserves later menu edits.
-        XCTAssertTrue(state.coreOps.tryAcquire())
-        let windowSave = Task {
-            await state.saveSettingsAndSyncCore(
-                applying: { $0.proxy.ipv6.toggle() }, fromSettingsWindow: true)
-        }
-        try await waitUntil(state.coreOps.settingsForBackgroundSaves != nil, attempts: 300, intervalMS: 10)
-        XCTAssertNotEqual(state.settings.proxy.ipv6, originalSettings.proxy.ipv6)
-        let menuToggle = Task { await state.setSystemProxyEnabled(false) }
-        let mode = Task { await state.setMode(.global) }
-        try await assertEventually(state.coreOps.isSystemProxyInFlight, attempts: 300)
-        state.coreOps.release()
-        let failedWindowSave = await windowSave.value
-        await menuToggle.value
-        await mode.value
-        XCTAssertNotNil(failedWindowSave)
-        var expected = originalSettings
-        expected.systemProxy.enabled = false
-        expected.mode = .global
-        XCTAssertEqual(state.settings, expected)
-        XCTAssertEqual(state.coreState.runningInfo?.pid, runningPID)
-        XCTAssertEqual(storage.loadStateWithNotice().data.settings, expected)
-        expectEqual(try await state.coreManager.session()?.config().mode, .global)
         expectEqual(await state.stopCore(), nil)
         XCTAssertFalse(state.coreState.isRunning)
         XCTAssertFalse(preferences.hasProxyBackup)
@@ -359,7 +370,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
     func testRejectedSettingsWritePreservesDraftAndMenuIntentUntilSuccessfulRetry() async throws {
         let storage = makeTempStorage()
         let state = AppState(storage: storage)
-        expectEqual(await state.saveSettingsAndSyncCore(applying: { $0.tunEnabled = true }), nil)
+        expectEqual(await state.saveSettings(applying: { $0.tunEnabled = true }), nil)
         let draft = OverridesDraftModel()
         draft.loadIfNeeded(from: state)
         let id = UUID()
@@ -370,19 +381,19 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(chflags(storage.stateFileURL.path, UInt32(UF_IMMUTABLE)), 0)
         defer { _ = chflags(storage.stateFileURL.path, 0) }
         var menu: Task<Void, Never>?
-        let failure = await state.saveSettingsAndSyncCore(
+        let failure = await state.saveSettings(
             applying: { _ in
                 menu = Task { await state.setTunEnabled(false) }
-            }, fromSettingsWindow: true
-        ) {
-            XCTAssertTrue(state.settings.tunEnabled)
-            XCTAssertEqual(try? Data(contentsOf: storage.stateFileURL), before)
-            XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
-            do {
-                try await staged.rollback()
-                return (nil, nil)
-            } catch { return (error.localizedDescription, nil) }
-        }
+            }, fromSettingsWindow: true,
+            rollbackStagedChanges: {
+                XCTAssertTrue(state.settings.tunEnabled)
+                XCTAssertEqual(try? Data(contentsOf: storage.stateFileURL), before)
+                XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
+                do {
+                    try await staged.rollback()
+                    return (nil, nil)
+                } catch { return (error.localizedDescription, nil) }
+            })
         await menu?.value
         XCTAssertNotNil(failure)
         XCTAssertTrue(draft.isDirty)
@@ -393,6 +404,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
 
         try await startMockCore(state)
         defer { Task { @MainActor in await state.shutdown() } }
+        let oldPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         let oldPort = try XCTUnwrap(state.coreState.runningInfo?.listeners.mixed.number)
         let newPort = try TestNet.freeLoopbackPort()
         var candidate = state.settings
@@ -401,15 +413,15 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         for reject in [true, false] {
             XCTAssertEqual(chflags(storage.stateFileURL.path, reject ? UInt32(UF_IMMUTABLE) : 0), 0)
             let active = try await draft.stage(into: state, candidateSettings: candidate)
-            let result = await state.saveSettingsAndSyncCore(
+            let result = await state.saveSettings(
                 applying: { $0 = candidate }, forceCoreSync: active.activeOverridesChanged,
-                fromSettingsWindow: true
-            ) {
-                do {
-                    try await active.rollback()
-                    return (nil, nil)
-                } catch { return (error.localizedDescription, nil) }
-            }
+                fromSettingsWindow: true,
+                rollbackStagedChanges: {
+                    do {
+                        try await active.rollback()
+                        return (nil, nil)
+                    } catch { return (error.localizedDescription, nil) }
+                })
             if reject {
                 XCTAssertTrue(result?.contains("state.json") == true)
             } else {
@@ -422,10 +434,10 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             XCTAssertEqual(persisted.settings.proxy.listeners.mixed.number, reject ? oldPort : newPort)
             XCTAssertEqual(try? storage.readRequiredOverrideBody(id: id), reject ? nil : "mode: direct")
             if reject {
-                XCTAssertFalse(state.coreState.isRunning)
-                expectEqual(await state.coreManager.session() == nil, true)
-                XCTAssertEqual(chflags(storage.stateFileURL.path, 0), 0)
-                expectEqual(await state.startCore(showErrorToast: false), nil)
+                XCTAssertEqual(state.coreState.runningInfo?.pid, oldPID)
+            } else {
+                try await assertCoreActivation(
+                    state, state.coreState.runningInfo?.listeners.mixed.number == newPort)
             }
             let observed = try await state.coreManager.session()?.config()
             XCTAssertEqual(observed?.mixedPort, persisted.settings.proxy.listeners.mixed.number)
@@ -446,7 +458,6 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let server = try await TestLoopbackHTTPServer.start()
         defer { server.stop() }
         let state = AppState(storage: storage)
-        @discardableResult
         func install(_ binary: URL, version: String, into receiver: AppState? = nil) async throws -> String? {
             try await (receiver ?? state).installTestRelease(binary, version: version, server: server)
         }
@@ -487,17 +498,15 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         state.settings.proxy.listeners.mixed = .init(number: try TestNet.freeLoopbackPort(), enabled: true)
         try await state.addLocalSubscription(name: "Main", yaml: "rules: ['MATCH,DIRECT']")
 
-        let firstInstallStartErr = try await install(goodBin, version: "v1.19.34-v1")
-        XCTAssertNotNil(firstInstallStartErr, "Occupied controller port must fail auto-start")
+        expectEqual(try await install(goodBin, version: "v1.19.34-v1"), nil)
+        try await assertCoreActivation(state, state.coreState.failureMessage != nil, attempts: 1000)
         let v1Install = try XCTUnwrap(state.installations.first)
-        XCTAssertEqual(state.data.selectedInstallationID, v1Install.id)
         XCTAssertTrue(FileManager.default.fileExists(atPath: v1Install.binaryPath))
-        XCTAssertFalse(state.coreState.isRunning)
 
         let blockedBootstrap = AppState(storage: storage)
         await blockedBootstrap.bootstrap()
-        XCTAssertFalse(blockedBootstrap.coreState.isRunning)
-        XCTAssertNotNil(blockedBootstrap.lastError)
+        try await assertCoreActivation(
+            blockedBootstrap, blockedBootstrap.coreState.failureMessage != nil, attempts: 1000)
         XCTAssertEqual(blockedBootstrap.selectedInstallationID, v1Install.id)
         await blockedBootstrap.shutdown()
 
@@ -514,13 +523,14 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             _ = try await install(goodBin, version: "v1.19.34-v1")
             XCTAssertEqual(try Data(contentsOf: local), try Data(contentsOf: goodBin))
             XCTAssertEqual(state.installations.map(\.id), [v1Install.id])
+            try await assertCoreActivation(state, state.coreState.isRunning)
         }
         for alreadyInstalled in [false, true] {
             if alreadyInstalled { try await state.installTestCoreBinary(url: badBin) }
             let priorPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
-            let rejection = try await install(badBin, version: "v1.19.35-bad")
-            XCTAssertTrue(try XCTUnwrap(rejection).contains("configuration validation failed"))
-            XCTAssertFalse(state.coreState.isRunning)
+            expectEqual(try await install(badBin, version: "v1.19.35-bad"), nil)
+            try await assertEventually(
+                state.lastError?.contains("configuration validation failed") == true, attempts: 500)
             XCTAssertNotEqual(Darwin.kill(priorPID, 0), 0)
             let selection = try XCTUnwrap(state.selectedInstallation)
             XCTAssertEqual(selection.version, "v1.19.35-bad")
@@ -528,17 +538,18 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             XCTAssertTrue(FileManager.default.isExecutableFile(atPath: selection.binaryPath))
             XCTAssertTrue(FileManager.default.isExecutableFile(atPath: v1Install.binaryPath))
             expectEqual(try await install(goodBin, version: "v1.19.34-v1"), nil)
-            XCTAssertEqual(state.coreState.runningInfo?.installationID, v1Install.id)
+            try await assertCoreActivation(state, state.coreState.runningInfo?.installationID == v1Install.id)
         }
 
         let priorPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
         try MockMihomoBinary.write(to: badBin, options: .init(version: "v3", failOnStart: true))
-        let error = try await install(badBin, version: "v3")
-        XCTAssertTrue(try XCTUnwrap(error).contains("bind: address already in use"))
-        XCTAssertFalse(state.coreState.isRunning)
+        expectEqual(try await install(badBin, version: "v3"), nil)
+        try await assertEventually(
+            state.lastError?.contains("bind: address already in use") == true, attempts: 500)
         XCTAssertNotEqual(Darwin.kill(priorPID, 0), 0)
         XCTAssertEqual(state.selectedInstallation?.version, "v3")
         expectEqual(try await install(goodBin, version: "v1.19.34-v1"), nil)
+        try await assertCoreActivation(state, state.coreState.runningInfo?.installationID == v1Install.id)
 
         try await state.addLocalSubscription(name: "New target", yaml: "rules: ['MATCH,REJECT']")
         let target = try XCTUnwrap(state.subscriptions.last?.id)
@@ -546,27 +557,27 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let beforeUpgrade = storage.confirmedSaveGenerationForTesting
         writes.suspend()
         let upgrade = Task { try await install(badBin, version: "v4") }
-        do {
-            defer { writes.resume() }
-            try await assertEventually(
-                storage.confirmedSaveGenerationForTesting > beforeUpgrade, attempts: 500)
-            expectEqual(await state.selectSubscription(target), nil)
-            XCTAssertEqual(state.coreState.runningInfo?.installationID, v1Install.id)
-            upgrade.cancel()
-        }
+        try? await assertEventually(storage.confirmedSaveGenerationForTesting > beforeUpgrade, attempts: 500)
+        let switchSubscription = Task { await state.selectSubscription(target) }
+        XCTAssertEqual(state.coreState.runningInfo?.installationID, v1Install.id)
+        upgrade.cancel()
+        writes.resume()
         expectEqual(try await upgrade.value, nil)
-        XCTAssertEqual(state.coreState.runningInfo?.subscriptionID, target)
+        expectEqual(await switchSubscription.value, nil)
+        try await assertCoreActivation(
+            state,
+            state.coreState.runningInfo?.version == "v4"
+                && state.coreState.runningInfo?.subscriptionID == target)
         XCTAssertEqual(state.coreState.runningInfo?.installationID, state.selectedInstallationID)
-        XCTAssertEqual(state.coreState.runningInfo?.version, "v4")
 
-        state.settings.controller.port = try TestNet.freeLoopbackPort()
-        await state.saveSettingsAndSyncCore()
-        XCTAssertEqual(state.coreState.runningInfo?.endpoint.port, state.settings.controller.port)
+        let controllerPort = try TestNet.freeLoopbackPort()
+        await state.saveSettings(applying: { $0.controller.port = controllerPort })
+        try await assertCoreActivation(state, state.coreState.runningInfo?.endpoint.port == controllerPort)
         await state.shutdown()
 
         let state2 = AppState(storage: storage)
         await state2.bootstrap()
-        XCTAssertTrue(state2.coreState.isRunning)
+        try await assertCoreActivation(state2, state2.coreState.isRunning)
         await state2.shutdown()
     }
 
@@ -631,7 +642,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(appliedOrder, ["B", "C", "A", "D"])
     }
 
-    func testOverridesDraftIsolationSaveRollbackAndStopConvergence() async throws {
+    func testOverridesDraftIsolationAndSettingsCommitBeforeActivation() async throws {
         let draftInline = InlineOverrideDraftModel()
         draftInline.load("dns:\n  enable: true\n")
         XCTAssertFalse(draftInline.isDirty)
@@ -644,26 +655,23 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         try await state.installMockCoreOnFreePorts()
 
         let library = ["SavedGlobal", "SavedSubRef", "Added"].map { OverrideDraftItem(id: UUID(), name: $0) }
-        let (savedGlobalID, savedSubRefID, addedID) = (library[0].id, library[1].id, library[2].id)
+        let (savedGlobalID, savedSubRefID) = (library[0].id, library[1].id)
         let bodies = zip(library, ["saved-global", "saved-sub", "added"]).map { item, host in
             (item.id, "+rules:\n  - DOMAIN,\(host).example,DIRECT\n")
         }
         _ = try await OverridesDraftModel.stageCommit(
             into: state, library: library, editedYAMLByID: Dictionary(uniqueKeysWithValues: bodies),
             globalIDs: [savedGlobalID])
-        state.coreOps.pendingValidatedCompile = nil
 
         try await state.addLocalSubscription(
             name: "LocalSub", yaml: MockMihomoBinary.subscription(nodes: ["HK-01"]),
             enabledOverrideIDs: [savedSubRefID])
         let subID = try XCTUnwrap(state.subscriptions.first?.id)
-        await state.startCore()
+        try await assertCoreActivation(state, state.coreState.isRunning)
         let initialPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
 
-        // 1. Draft edits stay isolated until staged
         let draft = OverridesDraftModel()
         draft.loadIfNeeded(from: state)
-        XCTAssertFalse(draft.isDirty)
         func editGlobal(_ name: String, _ yaml: String) {
             draft.upsertOverride(id: savedGlobalID, name: name, yaml: yaml)
         }
@@ -681,7 +689,6 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         editGlobal("SavedGlobal", originalGlobalYAML)
         XCTAssertFalse(draft.isDirty)
 
-        // 2. Pre-validation failure (`-t`) rejects BEFORE touching disk or restarting running core
         editGlobal("BrokenGlobal", "invalid-trigger: true\n+rules:\n  - DOMAIN,broken.example,DIRECT\n")
         do {
             _ = try await draft.stage(into: state)
@@ -691,17 +698,16 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             try storage.readRequiredOverrideBody(id: savedGlobalID).contains("saved-global.example"))
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
 
-        // 3. Combined Settings + Override commit reloads core atomically
         editGlobal("SavedGlobalV2", "+rules:\n  - DOMAIN,committed-v2.example,DIRECT\n")
         var candidateSettings = state.settings
         candidateSettings.general.appearance = .dark
         let staged = try await draft.stage(into: state, candidateSettings: candidateSettings)
         editGlobal("SavedGlobal", originalGlobalYAML)
-        state.settings = candidateSettings
-        let combinedErr = await state.saveSettingsAndSyncCore(
+        let combinedErr = await state.saveSettings(
+            applying: { $0 = candidateSettings },
             forceCoreSync: staged.activeOverridesChanged, showErrorToast: false, showSavedToast: false)
-        state.coreOps.pendingValidatedCompile = nil
         XCTAssertNil(combinedErr)
+        try await assertCoreActivation(state, state.coreState.isRunning)
         draft.markSaved(staged.editedYAML, from: state)
         XCTAssertTrue(draft.isDirty)
         XCTAssertEqual(try draft.yamlForEditing(id: savedGlobalID, storage: storage), originalGlobalYAML)
@@ -711,45 +717,51 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let previewAfterSave = await ConfigPreviewReader.readSubscriptionPreview(id: subID, state: state)
         XCTAssertTrue(previewAfterSave.compiledText.contains("committed-v2.example"))
 
-        // 4. Runtime failure stops the core and restores the uncommitted overrides and references.
+        expectEqual(await state.stopCore(), nil)
+        let gate = storage.runtimeDir.appendingPathComponent("refresh-edit.gate")
+        try Data().write(to: gate)
+        defer { try? FileManager.default.removeItem(at: gate) }
+        var errors: [String] = []
+        state.onNativeError = { _, message, _ in errors.append(message) }
         draft.deleteFromLibrary(savedSubRefID)
-        editGlobal(
-            "RuntimeFailGlobal",
-            "runtime-fail-trigger: true\n+rules:\n  - DOMAIN,fail-runtime.example,DIRECT\n")
-        let runningPID = try XCTUnwrap(state.coreState.runningInfo?.pid)
+        editGlobal("RuntimeFailGlobal", "hold-refresh-edit: true\nruntime-fail-trigger: true\n")
         let runtimeStaged = try await draft.stage(into: state)
-        let editorBase = try XCTUnwrap(state.selectedSubscription).enabledOverrideIDs
-        let runtimeErr = await state.syncRunningCoreIfNeeded(showErrorToast: false)
-        state.coreOps.pendingValidatedCompile = nil
-        let failure = try XCTUnwrap(runtimeErr)
-        try await runtimeStaged.rollback()
-        XCTAssertEqual(state.coreState, .failed(failure))
-        XCTAssertNotEqual(Darwin.kill(runningPID, 0), 0)
-        expectEqual(await state.coreManager.session() == nil, true)
-        XCTAssertEqual(state.overrides.map(\.name), ["SavedGlobalV2", "SavedSubRef", "Added"])
-        let preview = await ConfigPreviewReader.readSubscriptionPreview(
-            id: subID, state: state,
-            context: .init(bindingEdits: .init(original: editorBase, edited: [addedID])))
-        XCTAssertTrue(preview.compiledText.contains("saved-sub.example"))
-        XCTAssertTrue(preview.compiledText.contains("added.example"))
-        XCTAssertEqual(state.subscriptions.first?.enabledOverrideIDs, [savedSubRefID])
-        XCTAssertTrue(
-            try storage.readRequiredOverrideBody(id: savedGlobalID).contains("committed-v2.example"))
-
-        // 5. Stopping during a slow reload preserves pre-validated overrides.
-        expectEqual(await state.startCore(showErrorToast: false), nil)
-        draft.reset(from: state)
-        editGlobal("KeepOnStop", "slow-reload-trigger: true\n+rules:\n  - DOMAIN,keep-stop.example,DIRECT\n")
-        let stopStaged = try await draft.stage(into: state)
-        let syncWhileStopTask = Task { await state.syncRunningCoreIfNeeded(showErrorToast: false) }
-        try await waitUntil(state.isCoreLifecycleBusy, attempts: 100, intervalMS: 15)
-        await state.stopCore()
-        let abortedSyncErr = await syncWhileStopTask.value
-        if let err = abortedSyncErr, !err.isEmpty, err != CoreOperationCoordinator.abortedSyncError {
-            try await stopStaged.rollback()
+        var didSave = false
+        let save = Task {
+            let result = await state.saveSettings(forceCoreSync: runtimeStaged.activeOverridesChanged)
+            didSave = true
+            return result
         }
+        try await assertEventually((try? String(contentsOf: gate, encoding: .utf8)) == "ready", attempts: 300)
+        try await assertEventually(didSave)
+        let savedWhileStarting = CYStorage(rootURL: storage.rootURL).loadStateWithNotice().data
+        XCTAssertEqual(savedWhileStarting.overrides.first?.name, "RuntimeFailGlobal")
+        let pidText = try String(contentsOf: storage.corePIDURL, encoding: .utf8)
+        let startingPID = try XCTUnwrap(pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(Darwin.kill(startingPID, 0), 0)
+        expectEqual(await state.saveSettings(applying: { $0.general.appearance = .light }), nil)
+        XCTAssertEqual(Darwin.kill(startingPID, 0), 0)
+        XCTAssertTrue(errors.isEmpty)
+        try FileManager.default.removeItem(at: gate)
+        expectEqual(await save.value, nil)
+        try await assertEventually(errors.count == 1, attempts: 500)
+        XCTAssertEqual(state.coreState, .failed(try XCTUnwrap(errors.first)))
+        XCTAssertNotEqual(Darwin.kill(startingPID, 0), 0)
+        let persisted = storage.loadStateWithNotice().data
+        XCTAssertEqual(persisted.overrides.map(\.name), ["RuntimeFailGlobal", "Added"])
+        XCTAssertEqual(persisted.settings.general.appearance, .light)
+        XCTAssertEqual(persisted.subscriptions.first?.enabledOverrideIDs, [])
+
+        draft.reset(from: state)
+        try Data().write(to: gate)
+        editGlobal("KeepOnStop", "hold-refresh-edit: true\n+rules:\n  - DOMAIN,keep-stop.example,DIRECT\n")
+        let stopStaged = try await draft.stage(into: state)
+        expectEqual(await state.saveSettings(forceCoreSync: stopStaged.activeOverridesChanged), nil)
+        try await assertEventually((try? String(contentsOf: gate, encoding: .utf8)) == "ready", attempts: 300)
+        expectEqual(await state.stopCore(), nil)
         XCTAssertEqual(state.coreState, .stopped)
-        XCTAssertEqual(state.overrides.first { $0.id == savedGlobalID }?.name, "KeepOnStop")
+        XCTAssertEqual(errors.count, 1)
+        XCTAssertEqual(storage.loadStateWithNotice().data.overrides.first?.name, "KeepOnStop")
         XCTAssertTrue(try storage.readRequiredOverrideBody(id: savedGlobalID).contains("keep-stop.example"))
     }
 

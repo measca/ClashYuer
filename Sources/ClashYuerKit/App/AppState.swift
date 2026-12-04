@@ -5,16 +5,6 @@ import Foundation
 import Observation
 import Synchronization
 
-enum ToastStyle: Equatable, Sendable {
-    case success, info, warning, error
-}
-
-struct StatusToast: Equatable, Sendable {
-    var id = UUID()
-    var message: String
-    var style: ToastStyle = .success
-}
-
 @Observable
 @MainActor
 final class AppState {
@@ -244,7 +234,7 @@ final class AppState {
         installWakeObserver()
 
         if shouldAutoStart, !isShuttingDown, !Task.isCancelled {
-            await startCore()
+            enqueueCoreActivation()
         }
         if !isShuttingDown, !Task.isCancelled {
             startSubscriptionScheduler()
@@ -253,6 +243,7 @@ final class AppState {
 
     func prepareShutdown() -> (CoreManager, SystemNetworkManager) {
         coreOps.abortForShutdown()
+        cancelHelperAuthorization()
         networkManager.reachability.stopAll()
         subscriptionScheduler.stop()
         toastTask?.cancel()
@@ -312,137 +303,152 @@ final class AppState {
     }
 
     @discardableResult
-    func saveSettingsAndSyncCore(
+    func saveSettings(
         applying edit: (@MainActor (inout AppSettings) -> Void)? = nil,
         forceCoreSync: Bool = false, showErrorToast: Bool = true,
         showSavedToast: Bool = true, fromSettingsWindow: Bool = false,
+        startWhenStopped: Bool = true,
+        stageOverrides: (@MainActor () async throws -> Bool)? = nil,
         rollbackStagedChanges: (@MainActor () async -> (overrides: String?, loginItem: String?))? = nil
     ) async -> String? {
         let stopGeneration = coreOps.stopGeneration
-        return await coreOps.settingsGate.withLockUncancellable {
-            let previous = coreOps.lastSyncedSettings
-            edit?(&settings)
-            @MainActor func stillCurrent() -> Bool {
-                !isShuttingDown && !Task.isCancelled && !coreOps.stopRequested
-                    && stopGeneration == coreOps.stopGeneration
-            }
-            @MainActor func checkCommit() throws {
-                guard stillCurrent(), !(fromSettingsWindow && coreOps.discardSettingsWindowSaveRequested)
-                else { throw AppError.cancelled }
-            }
-            var appliedCoreSequence: UInt64?
-            let proxyTransaction = SettingsProxyTransaction()
-            coreOps.settingsProxyTransaction = proxyTransaction
-            coreOps.settingsForBackgroundSaves = previous
-            defer {
-                coreOps.settingsForBackgroundSaves = nil
-                coreOps.settingsProxyTransaction = nil
-            }
-            lastError = nil
+        let wasStopping = coreOps.stopRequested
+        let outcome: Result<Void, Error> = await coreOps.settingsGate.withLockUncancellable {
+            coreOps.deferBackgroundSaves()
+            defer { resumeBackgroundSaves() }
+            let previous = settings
+            var candidate = previous
+            edit?(&candidate)
             do {
-                try checkCommit()
-                try settings.validate()
-                var coreSettings = settings
-                coreSettings.general = previous.general
-                coreSettings.systemProxy = previous.systemProxy
-                let coreChanges = coreSettings != previous || forceCoreSync
-                if coreChanges {
-                    let runningBeforeSync = coreState.runningInfo
-                    let activeOverrides =
-                        selectedSubscription.map {
-                            !orderedEnabledOverrideIDs(for: $0).isEmpty
-                                || !$0.inlineOverrideYAML.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty
-                        } ?? false
-                    let logLevel = coreSettings.proxy.logLevel
-                    coreSettings.proxy.logLevel = previous.proxy.logLevel
-                    let onlyLog =
-                        !forceCoreSync && !activeOverrides && coreState.isRunning && coreSettings == previous
-                    let error =
-                        onlyLog
-                        ? await updateLogLevel(logLevel)
-                        : await syncRunningCoreIfNeeded(showErrorToast: false)
-                    if let error { throw AppError.coreProcessFailed(error) }
-                    if let running = coreState.runningInfo, running != runningBeforeSync {
-                        appliedCoreSequence = coreOps.lastStateSequence
-                        proxyTransaction.appliedCoreSession = coreState.sessionIdentity
-                    }
+                try coreOps.checkSettingsCommit(fromSettingsWindow: fromSettingsWindow)
+                try candidate.validate()
+                if candidate.systemProxy.enabled, !previous.systemProxy.enabled,
+                    !candidate.proxy.listeners.hasProxyListener,
+                    coreState.runningInfo?.listeners.hasProxyListener != true
+                {
+                    throw AppError.invalidInput(
+                        tr(
+                            "启用系统代理前，请至少开启一个代理监听端口。",
+                            "Enable at least one proxy listener before enabling System Proxy."))
                 }
-                try checkCommit()
-                let target = settings.systemProxy
-                try await proxyTransaction.commit(
-                    in: self, forceBinding: target != previous.systemProxy || (target.enabled && coreChanges),
-                    checkCommit: checkCommit)
-                coreOps.lastSyncedSettings = settings
+                let overridesChanged = try await stageOverrides?() ?? false
+                try coreOps.checkSettingsCommit(fromSettingsWindow: fromSettingsWindow)
+                var snapshot = persistableData
+                snapshot.settings = candidate
+                try await storage.saveStateConfirmed(snapshot)
+                settings = candidate
                 applyAppearance()
                 updateTelemetryStreams()
-                if showSavedToast {
-                    showToast(t("state.saved", fallback: "Saved"))
+                if showSavedToast { showToast(t("state.saved", fallback: "Saved")) }
+
+                let proxyChanged =
+                    (candidate.systemProxy.enabled || previous.systemProxy.enabled)
+                    && candidate.systemProxy != previous.systemProxy
+                candidate.general = previous.general
+                candidate.systemProxy = previous.systemProxy
+                if !wasStopping, forceCoreSync || overridesChanged || proxyChanged || candidate != previous {
+                    enqueueCoreActivation(
+                        allowHotReload: settings.general.hotReloadOnSubscriptionSwitch,
+                        expectedStopGeneration: stopGeneration, coldStart: startWhenStopped)
                 }
-                return nil
+                return .success(())
             } catch {
-                settings = previous
-                coreOps.settingsForBackgroundSaves = previous
                 coreOps.pendingValidatedCompile = nil
                 let rollback = await rollbackStagedChanges?()
-                let primary = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                var details = [rollback?.overrides, rollback?.loginItem].compactMap { $0 }
-                if proxyTransaction.confirmedStateWrite || proxyTransaction.restoredOverridesNeedSave {
-                    do { try await confirmSettingsSave() } catch {
-                        details.append(error.localizedDescription)
-                    }
-                }
-                let message = ([primary] + details).joined(separator: "\n")
-                coreOps.lastSyncedSettings = settings
-                applyAppearance()
-                updateTelemetryStreams()
-                if error is CancellationError || primary == CoreOperationCoordinator.abortedSyncError {
-                    let bindingSequence =
-                        proxyTransaction.bindingSession == nil ? nil : proxyTransaction.bindingSequence
-                    if let sequence = proxyTransaction.invalidatedCoreSequence
-                        ?? bindingSequence ?? appliedCoreSequence
-                    {
-                        let reason = tr(
-                            "运行中的内核或系统代理已应用未保存的设置。请重新启动内核。",
-                            "The core or system proxy used unsaved settings. Start the core again to use the saved configuration."
-                        )
-                        return await Task { @MainActor in
-                            await self.failCoreIfCurrent(
-                                AppError.coreProcessFailed(([reason] + details).joined(separator: "\n")),
-                                expectedSequence: sequence)
-                        }.value
-                    }
-                    if details.isEmpty { return CoreOperationCoordinator.abortedSyncError }
-                }
-                if let sequence = proxyTransaction.invalidatedCoreSequence
-                    ?? proxyTransaction.bindingSequence ?? appliedCoreSequence
-                {
-                    return await failCoreIfCurrent(
-                        AppError.coreProcessFailed(message), expectedSequence: sequence)
-                }
-                if isPresentedCoreFailure(primary) { return primary }
-                return reportError(AppError.coreProcessFailed(message), showToast: showErrorToast)
+                let details = [rollback?.overrides, rollback?.loginItem].compactMap { $0 }
+                if details.isEmpty { return .failure(error) }
+                let message = ([error.localizedDescription] + details).joined(separator: "\n")
+                return .failure(AppError.storage(message))
             }
         }
+
+        switch outcome {
+        case .success:
+            return nil
+        case .failure(let error):
+            if error is CancellationError || (error as? AppError) == .cancelled {
+                return CoreOperationCoordinator.abortedSyncError
+            }
+            return reportError(error, showToast: showErrorToast)
+        }
+    }
+
+    func resumeBackgroundSaves() {
+        let needsSave = coreOps.backgroundSaveState == .requested
+        coreOps.backgroundSaveState = .idle
+        if needsSave { saveData() }
     }
 
     // MARK: - Privileged Helper, System Proxy & TUN
 
     func refreshHelperStatus() {
+        guard !helperState.isBusy else { return }
+        if helperState.isAwaitingSystemApproval {
+            Task { @MainActor [weak self] in await self?.recheckHelperApprovalOnActivation() }
+            return
+        }
+        helperState.statusGeneration &+= 1
+        let generation = helperState.statusGeneration
         Task { @MainActor [weak self] in
-            let snap = await SystemServices.helperStatusSnapshotAsync()
-            guard let self, !self.isShuttingDown else { return }
-            self.helperState.applySnapshot(snap)
+            guard let self else { return }
+            let snapshot = await self.helperState.readSnapshot()
+            guard !self.isShuttingDown, generation == self.helperState.statusGeneration else { return }
+            self.helperState.applySnapshot(snapshot)
         }
     }
 
     func authorizeHelperInteractive(anchorWindow: NSWindow? = nil) async {
-        guard !helperState.isBusy else { return }
-        _ = await ensureHelperReady(
-            featureZh: "特权助手",
-            featureEn: "Privileged Helper",
-            interactive: true,
-            anchorWindow: anchorWindow)
+        let wasAwaiting = helperState.isAwaitingSystemApproval
+        let result = await requestHelperReadiness(
+            for: tr("特权助手", "Privileged Helper"), allowAuthorization: true,
+            reopenSettings: true, anchorWindow: anchorWindow)
+        if wasAwaiting, result == .ready { resumeCoreActivationAfterHelperApproval() }
+    }
+
+    func prepareHelperForCoreStart(allowAuthorization: Bool = true) async -> CoreHelperReadiness {
+        if allowAuthorization {
+            return await requestHelperReadiness(
+                for: tr("网络接管", "network integration"), allowAuthorization: true)
+        }
+        if let ready = helperState.testingReadyOverride { return ready ? .ready : .failed }
+        let snapshot = await helperState.readSnapshot()
+        guard snapshot.status == .enabled, !snapshot.hasLegacyLocal else { return .failed }
+        return (try? await helperState.checkConnection(using: networkManager)) != nil ? .ready : .failed
+    }
+
+    func recheckHelperApprovalOnActivation() async {
+        guard helperState.isAwaitingSystemApproval, !helperState.isBusy else { return }
+        let shouldRemind = helperState.systemApprovalResult == nil
+        let generation = helperState.statusGeneration
+        let result = await requestHelperReadiness(
+            for: tr("网络接管", "network integration"), allowAuthorization: false)
+        guard !isShuttingDown else { return }
+        switch result {
+        case .ready:
+            resumeCoreActivationAfterHelperApproval()
+        case .waitingForApproval, .failed, .cancelled:
+            // This probe advances the generation once. A newer request owns any remaining waiters.
+            guard helperState.statusGeneration &- generation <= 1 else { return }
+            helperState.finishApprovalWaiters(approved: false)
+            if shouldRemind, result != .cancelled,
+                result == .waitingForApproval || helperState.status == .notInstalled
+            {
+                showToast(
+                    tr(
+                        "特权助手尚未获准，请在系统设置中允许 ClashYuer。",
+                        "Allow ClashYuer in System Settings to approve the Privileged Helper."
+                    ),
+                    style: .info)
+            }
+        }
+    }
+
+    func cancelHelperAuthorization() {
+        helperState.statusGeneration &+= 1
+        helperState.authorizationCancellationGeneration &+= 1
+        helperState.authorizationTask?.cancel()
+        helperState.isAwaitingSystemApproval = false
+        helperState.finishApprovalWaiters(approved: false)
     }
 
     @discardableResult
@@ -452,76 +458,173 @@ final class AppState {
         interactive: Bool = true,
         anchorWindow: NSWindow? = nil
     ) async -> Bool {
-        if let override = helperState.testingReadyOverride { return override }
-        helperState.applySnapshot(await SystemServices.helperStatusSnapshotAsync())
-        let en = language == .english
-        let featureName = en ? featureEn : featureZh
-
-        var needsProtocolUpgradeReinstall = false
-        if helperState.status == .enabled && !helperState.hasLegacyLocal {
-            do {
-                _ = try await networkManager.helperStatus()
-                helperState.lastPrompt = nil
-                return true
-            } catch let error as AppError where error.isHelperProtocolMismatch && interactive {
-                needsProtocolUpgradeReinstall = true
-            } catch {
-                let detail = error.localizedDescription
-                if interactive {
-                    _ = reportError(error, showToast: false)
-                    presentHelperPrompt(
-                        .error(
-                            title: tr("无法连接特权助手", "Could Not Connect to the Privileged Helper"),
-                            message: detail),
-                        anchorWindow: anchorWindow)
-                } else {
-                    lastError = detail
-                }
-                return false
-            }
-        }
-
-        if interactive,
-            helperState.status == .notInstalled || helperState.hasLegacyLocal || needsProtocolUpgradeReinstall
-        {
-            guard !helperState.isBusy else { return false }
-            helperState.isBusy = true
-            defer { helperState.isBusy = false }
-            let (updated, cancelled) = await SystemServices.authorizeHelperInteractive(
-                english: en, forceReinstall: needsProtocolUpgradeReinstall)
-            helperState.applyUpdatedStatus(updated)
-            if cancelled {
-                appendLog(.info, "Privileged Helper authorization cancelled by user.", source: "helper")
-                return false
-            }
-            if updated == .enabled {
-                lastError = nil
-                helperState.lastPrompt = nil
-                appendLog(.info, "Privileged Helper authorized.", source: "helper")
-                showToast(tr("特权助手授权成功", "Privileged Helper authorized."))
-                return true
-            }
-            if case .error(let detail) = updated {
-                appendLog(.error, "Privileged Helper authorization failed: \(detail)", source: "helper")
-            }
-        }
-
-        guard
-            let failure = HelperPrompt.notReadyFailure(
-                status: helperState.status, featureName: featureName, language: language)
-        else {
-            helperState.lastPrompt = nil
+        let wasAwaiting = helperState.isAwaitingSystemApproval
+        let result = await requestHelperReadiness(
+            for: tr(featureZh, featureEn), allowAuthorization: interactive,
+            reopenSettings: interactive, anchorWindow: anchorWindow)
+        guard !isShuttingDown, !Task.isCancelled else { return false }
+        if result == .ready {
+            if wasAwaiting, interactive { resumeCoreActivationAfterHelperApproval() }
             return true
         }
-        lastError = failure.errorMessage
-        if interactive {
-            presentHelperPrompt(failure.prompt, anchorWindow: anchorWindow)
+        guard result == .waitingForApproval, interactive else { return false }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || isShuttingDown {
+                    return continuation.resume(returning: false)
+                }
+                if let result = helperState.systemApprovalResult {
+                    return continuation.resume(returning: result)
+                }
+                helperState.approvalWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.helperState.approvalWaiters.removeValue(forKey: id)?.resume(returning: false)
+            }
         }
-        return false
     }
 
-    func presentHelperPrompt(_ prompt: HelperPrompt, anchorWindow: NSWindow? = nil) {
-        helperState.lastPrompt = prompt
+    private func requestHelperReadiness(
+        for featureName: String, allowAuthorization: Bool,
+        reopenSettings: Bool = false, anchorWindow: NSWindow? = nil
+    ) async -> CoreHelperReadiness {
+        guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+        if let override = helperState.testingReadyOverride { return override ? .ready : .failed }
+        let anchor = WeakWindowBox(anchorWindow)
+        if let task = helperState.authorizationTask {
+            let needsFollowUp = allowAuthorization && !helperState.authorizationTaskIsInteractive
+            let generation = helperState.authorizationCancellationGeneration
+            let result = await task.value
+            guard !Task.isCancelled, generation == helperState.authorizationCancellationGeneration else {
+                return .cancelled
+            }
+            guard needsFollowUp, result == .waitingForApproval || result == .failed else { return result }
+            return await requestHelperReadiness(
+                for: featureName, allowAuthorization: true, reopenSettings: reopenSettings,
+                anchorWindow: anchor.value)
+        }
+        guard !helperState.isBusy else { return .cancelled }
+        helperState.isBusy = true
+        helperState.authorizationTaskIsInteractive = allowAuthorization
+        helperState.statusGeneration &+= 1
+        let task = Task { @MainActor [weak self] () -> CoreHelperReadiness in
+            guard let self else { return .cancelled }
+            defer {
+                self.helperState.authorizationTask = nil
+                self.helperState.isBusy = false
+            }
+            return await self.evaluateHelperReadiness(
+                for: featureName, allowAuthorization: allowAuthorization, reopenSettings: reopenSettings,
+                anchor: anchor)
+        }
+        helperState.authorizationTask = task
+        return await task.value
+    }
+
+    private func evaluateHelperReadiness(
+        for featureName: String, allowAuthorization: Bool, reopenSettings: Bool, anchor: WeakWindowBox
+    ) async -> CoreHelperReadiness {
+        let snapshot = await helperState.readSnapshot()
+        guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+        helperState.applySnapshot(snapshot)
+        let presentFailure =
+            allowAuthorization
+            || (helperState.isAwaitingSystemApproval && helperState.systemApprovalResult == nil)
+        var forceReinstall = false
+        if snapshot.status == .enabled, !snapshot.hasLegacyLocal {
+            do {
+                try await helperState.checkConnection(using: networkManager)
+                return confirmHelperReady()
+            } catch let error as AppError where error.isHelperProtocolMismatch && allowAuthorization {
+                forceReinstall = true
+            } catch {
+                return helperConnectionFailed(error, present: presentFailure, anchor: anchor)
+            }
+        }
+
+        if allowAuthorization, snapshot.status == .notInstalled || snapshot.hasLegacyLocal || forceReinstall {
+            let (updated, cancelled) = await requestSystemHelperAuthorization(forceReinstall: forceReinstall)
+            guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+            if cancelled {
+                appendLog(.info, "Privileged Helper authorization cancelled by user.", source: "helper")
+                showToast(tr("特权助手未授权。", "Privileged Helper authorization was cancelled."), style: .info)
+                return .cancelled
+            }
+            if updated == .enabled {
+                do { try await helperState.checkConnection(using: networkManager) } catch {
+                    return helperConnectionFailed(error, present: true, anchor: anchor)
+                }
+                guard confirmHelperReady() == .ready else { return .cancelled }
+                appendLog(.info, "Privileged Helper authorized.", source: "helper")
+                return .ready
+            }
+        }
+
+        if helperState.status == .needsApproval {
+            if allowAuthorization, reopenSettings || !helperState.isAwaitingSystemApproval {
+                helperState.isAwaitingSystemApproval = true
+                helperState.systemApprovalResult = nil
+                if let actions = helperState.authorizationActions {
+                    actions.openSettings()
+                } else {
+                    SystemServices.openLoginItemsSettings()
+                }
+            }
+            return .waitingForApproval
+        }
+
+        let status = helperState.status
+        if case .error(let detail) = status { appendLog(.error, detail, source: "helper") }
+        if presentFailure, allowAuthorization || status != .notInstalled,
+            let prompt = HelperPrompt.authorizationFailure(
+                status: status, featureName: featureName, language: language)
+        {
+            presentHelperPrompt(prompt, anchorWindow: anchor.value)
+        }
+        return .failed
+    }
+
+    private func requestSystemHelperAuthorization(forceReinstall: Bool) async -> (
+        status: HelperAuthorizationStatus, cancelled: Bool
+    ) {
+        let english = language == .english
+        if let actions = helperState.authorizationActions {
+            let result = await actions.authorize(english, forceReinstall)
+            if !isShuttingDown, !Task.isCancelled { helperState.status = result.status }
+            return result
+        }
+        let result = await SystemServices.authorizeHelperInteractive(
+            english: english, forceReinstall: forceReinstall)
+        if !isShuttingDown, !Task.isCancelled { helperState.applyUpdatedStatus(result.status) }
+        return result
+    }
+
+    private func confirmHelperReady() -> CoreHelperReadiness {
+        guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+        if helperState.isAwaitingSystemApproval {
+            helperState.isAwaitingSystemApproval = false
+            helperState.finishApprovalWaiters(approved: true)
+        }
+        return .ready
+    }
+
+    private func helperConnectionFailed(_ error: Error, present: Bool, anchor: WeakWindowBox)
+        -> CoreHelperReadiness
+    {
+        guard !isShuttingDown, !Task.isCancelled else { return .cancelled }
+        let detail = error.localizedDescription
+        appendLog(.error, detail, source: "helper")
+        if present {
+            presentHelperPrompt(
+                .error(title: tr("无法连接特权助手", "Could Not Connect to the Privileged Helper"), message: detail),
+                anchorWindow: anchor.value)
+        }
+        return .failed
+    }
+
+    private func presentHelperPrompt(_ prompt: HelperPrompt, anchorWindow: NSWindow?) {
         if activeToast?.style == .error { dismissToast() }
         onHelperPrompt?(prompt, anchorWindow)
     }
@@ -576,13 +679,8 @@ final class AppState {
         }
     }
 
-    func syncNetworkBindings(for info: RunningCoreInfo) async throws {
-        if let transaction = coreOps.settingsProxyTransaction {
-            transaction.needsSync = true
-        } else {
-            try await networkManager.applySystemProxy(
-                settings: settings.systemProxy, listeners: info.listeners)
-        }
+    func syncNetworkBindings(for info: RunningCoreInfo, settings: AppSettings) async throws {
+        try await networkManager.applySystemProxy(settings: settings.systemProxy, listeners: info.listeners)
         try await networkManager.applyAutoDNSIfNeeded(
             enabled: settings.tun.autoDNS, allowed: info.autoDNSAllowed, dnsServers: info.tunDNSServers)
     }
@@ -612,14 +710,11 @@ final class AppState {
         guard !isShuttingDown, !coreOps.stopRequested, stopGeneration == coreOps.stopGeneration else {
             return
         }
-        if let error = await saveSettingsAndSyncCore(
-            applying: { $0.systemProxy.enabled = enabled }, showErrorToast: false, showSavedToast: false)
+        if let error = await saveSettings(
+            applying: { $0.systemProxy.enabled = enabled }, showErrorToast: false, showSavedToast: false,
+            startWhenStopped: enabled), error != CoreOperationCoordinator.abortedSyncError
         {
-            if error != CoreOperationCoordinator.abortedSyncError, !isPresentedCoreFailure(error) {
-                presentNativeError(error, title: tr("无法更改系统代理", "System Proxy Failed"))
-            }
-        } else if enabled && !coreState.isRunning {
-            showToast(t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
+            presentNativeError(error, title: tr("无法保存系统代理设置", "Could Not Save System Proxy Settings"))
         }
     }
 
@@ -637,14 +732,11 @@ final class AppState {
         guard !isShuttingDown, !coreOps.stopRequested, stopGeneration == coreOps.stopGeneration else {
             return
         }
-        let error = await saveSettingsAndSyncCore(
-            applying: { $0.tunEnabled = enabled }, showErrorToast: false, showSavedToast: false)
-        if let error {
-            if error != CoreOperationCoordinator.abortedSyncError, !isPresentedCoreFailure(error) {
-                presentNativeError(error, title: tr("无法更改 TUN", "Could Not Change TUN"))
-            }
-        } else if enabled && !coreState.isRunning {
-            showToast(t("ui.savedPendingCore", fallback: "Saved. Will apply when core starts."), style: .info)
+        if let error = await saveSettings(
+            applying: { $0.tunEnabled = enabled }, showErrorToast: false, showSavedToast: false,
+            startWhenStopped: enabled), error != CoreOperationCoordinator.abortedSyncError
+        {
+            presentNativeError(error, title: tr("无法保存 TUN 设置", "Could Not Save TUN Settings"))
         }
     }
 
@@ -663,15 +755,16 @@ final class AppState {
         }
     }
 
-    private func reapplyCurrentNetworkBindings() async {
-        await coreOps.settingsGate.withLockUncancellable {
-            guard !isShuttingDown, !coreOps.stopRequested, let info = coreState.runningInfo,
-                let identity = coreState.sessionIdentity
-            else { return }
+    func reapplyCurrentNetworkBindings() async {
+        guard let identity = coreState.sessionIdentity else { return }
+        let generation = coreOps.stopGeneration
+        await coreOps.withIdleCoreAndSettings(stopGeneration: generation) {
+            guard coreState.sessionIdentity == identity, let info = coreState.runningInfo else { return }
             let sequence = coreOps.lastStateSequence
-            await networkManager.reapplyActiveBindings(for: info, settings: settings) { [weak self] in
+            await networkManager.reapplyActiveBindings(for: info, settings: coreOps.lastSyncedSettings) {
+                [weak self] in
                 self?.coreState.sessionIdentity == identity && self?.coreOps.lastStateSequence == sequence
-                    && self?.coreOps.stopRequested == false
+                    && self?.coreOps.isCurrentActivation(generation) == true
             }
         }
     }

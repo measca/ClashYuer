@@ -65,6 +65,15 @@ func assertEventually(
 }
 
 @MainActor
+func assertCoreActivation(
+    _ state: AppState, _ ready: @autoclosure () -> Bool, attempts: Int = 500,
+    file: StaticString = #filePath, line: UInt = #line
+) async throws {
+    try await assertEventually(
+        state.coreOps.activationTask == nil && ready(), attempts: attempts, file: file, line: line)
+}
+
+@MainActor
 func holdMockRequest<T: Sendable>(
     _ name: String, in storage: AppStorage, _ operation: @escaping @MainActor () async throws -> T
 ) async throws -> (Task<T, Error>, URL) {

@@ -271,64 +271,40 @@ struct ValidatedCompileCache {
     let compiled: CompiledCoreConfig
 }
 
-/// A lifecycle change can arrive during either the Helper write or disk confirmation.
-@MainActor
-final class SettingsProxyTransaction {
-    var needsSync = false
-    private(set) var bindingSequence: UInt64?
-    private(set) var bindingSession: CoreRunState.SessionIdentity?
-    var appliedCoreSession: CoreRunState.SessionIdentity?
-    private(set) var confirmedStateWrite = false
-    var invalidatedCoreSequence: UInt64?
-    var restoredOverridesNeedSave = false
-
-    func commit(
-        in state: AppState, forceBinding: Bool, checkCommit: () throws -> Void = {}
-    ) async throws {
-        let requested = state.settings.systemProxy
-        var force = forceBinding
-        repeat {
-            try checkCommit()
-            let info = state.coreState.runningInfo
-            let listeners = info?.listeners ?? state.settings.proxy.listeners
-            let shouldApply = force || needsSync
-            needsSync = false
-            force = false
-            if shouldApply {
-                if info != nil { bindingSequence = state.coreOps.lastStateSequence }
-                if requested.enabled, !listeners.hasProxyListener {
-                    throw AppError.invalidInput(
-                        state.tr(
-                            "启用系统代理前，请至少开启一个代理监听端口。",
-                            "Enable at least one proxy listener before enabling System Proxy."))
-                }
-                if info != nil || !requested.enabled {
-                    bindingSession = state.coreState.sessionIdentity
-                    try await state.networkManager.applySystemProxy(settings: requested, listeners: listeners)
-                }
-            }
-            try checkCommit()
-            if needsSync { continue }
-            try await state.confirmSettingsSave()
-            confirmedStateWrite = true
-            try checkCommit()
-        } while needsSync
-        state.coreOps.settingsProxyTransaction = nil
-    }
-}
-
 /// Serializes core lifecycle transitions, coalesces concurrent sync/restart requests with real error propagation,
 /// and guarantees `stopRequested` can never leak stuck at `true` on timeout or cancellation.
 @MainActor
 final class CoreOperationCoordinator {
     static let abortedSyncError = AppError.cancelled.localizedDescription
 
-    struct PendingSync {
+    struct SyncOptions {
         var skipIfUnchanged: Bool
-        var allowHotReload: Bool
-        var closeConnectionsOnHotReload: Bool
-        var silent: Bool
-        var showErrorToast: Bool
+        var allowHotReload = false
+        var closeConnectionsOnHotReload = false
+        var silent = false
+        var showErrorToast = true
+        var allowColdStart = true
+        var reportMissingPrerequisites = true
+        var allowInteractiveHelper = true
+        var preparedHelper = false
+
+        mutating func merge(_ other: Self) {
+            skipIfUnchanged = skipIfUnchanged && other.skipIfUnchanged
+            allowHotReload = allowHotReload && other.allowHotReload
+            closeConnectionsOnHotReload = closeConnectionsOnHotReload || other.closeConnectionsOnHotReload
+            allowColdStart = allowColdStart || other.allowColdStart
+            reportMissingPrerequisites = reportMissingPrerequisites || other.reportMissingPrerequisites
+            allowInteractiveHelper = allowInteractiveHelper || other.allowInteractiveHelper
+            preparedHelper = preparedHelper || other.preparedHelper
+            if !other.silent {
+                silent = false
+                showErrorToast = showErrorToast || other.showErrorToast
+            }
+        }
+    }
+
+    struct PendingSync {
+        var options: SyncOptions
         var completionWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
     }
 
@@ -344,7 +320,6 @@ final class CoreOperationCoordinator {
     var settingsForBackgroundSaves: AppSettings?
     enum BackgroundSaveState { case idle, deferred, requested }
     var backgroundSaveState: BackgroundSaveState = .idle
-    var settingsProxyTransaction: SettingsProxyTransaction?
     private(set) var isShuttingDown = false
     var lastStateSequence: UInt64 = 0
     var lastPresentedFailureSequence: UInt64?
@@ -354,9 +329,21 @@ final class CoreOperationCoordinator {
     private var busyDepth = 0
     private var activeBatchWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
     var activeRunnerTask: Task<Void, Never>?
+    var activationTask: Task<Void, Never>?
+    private(set) var pendingActivation: SyncOptions?
     private var pendingSync: PendingSync?
     private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+    var hasIdleWaitersForTesting: Bool { !idleWaiters.isEmpty }
+
+    func deferBackgroundSaves() {
+        backgroundSaveState = .deferred
+    }
+
+    func checkSettingsCommit(fromSettingsWindow: Bool) throws {
+        guard !isShuttingDown, !Task.isCancelled,
+            !fromSettingsWindow || !discardSettingsWindowSaveRequested
+        else { throw AppError.cancelled }
+    }
 
     func startSettingsWindowSave(_ save: @escaping @MainActor () async -> Void) {
         guard settingsWindowSave == nil, !isShuttingDown else { return }
@@ -390,34 +377,84 @@ final class CoreOperationCoordinator {
     func pushStopRequest() {
         stopGeneration &+= 1
         activeStopRequestCount += 1
+        cancelActivation()
         activeRunnerTask?.cancel()
         failAndDrainPendingSync(with: Self.abortedSyncError)
     }
 
     func popStopRequest() {
         activeStopRequestCount = max(0, activeStopRequestCount - 1)
-        if !stopRequested { resumeStopWaiters() }
-    }
-
-    func waitForStopCompletion() async {
-        guard stopRequested, !isShuttingDown else { return }
-        await withCheckedContinuation { stopWaiters.append($0) }
-    }
-
-    private func resumeStopWaiters() {
-        for waiter in stopWaiters { waiter.resume() }
-        stopWaiters.removeAll()
     }
 
     func abortForShutdown() {
         isShuttingDown = true
         activeStopRequestCount += 1
         pendingValidatedCompile = nil
+        cancelActivation()
         activeRunnerTask?.cancel()
         completeActiveBatch(with: Self.abortedSyncError)
         failAndDrainPendingSync(with: Self.abortedSyncError)
         resumeIdleWaiters()
-        resumeStopWaiters()
+    }
+
+    func deferActivation(_ options: SyncOptions) {
+        if pendingActivation == nil {
+            pendingActivation = options
+        } else {
+            pendingActivation?.merge(options)
+        }
+    }
+
+    func takeActivation() -> SyncOptions? {
+        defer { pendingActivation = nil }
+        return pendingActivation
+    }
+
+    func isCurrentActivation(_ generation: UInt64) -> Bool {
+        !isShuttingDown && !stopRequested && stopGeneration == generation
+    }
+
+    func resumeActivation(_ waitForHelper: @escaping @MainActor (SyncOptions, UInt64) async -> Bool) {
+        let generation = stopGeneration
+        guard isCurrentActivation(generation), pendingActivation != nil, activationTask == nil else { return }
+        activationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if stopGeneration == generation { activationTask = nil } }
+            while isCurrentActivation(generation), !Task.isCancelled, let options = takeActivation() {
+                if await waitForHelper(options, generation) { return }
+            }
+        }
+    }
+
+    func requestActivation(_ options: SyncOptions, generation: UInt64) -> Bool {
+        guard isCurrentActivation(generation) else { return false }
+        if !options.allowInteractiveHelper, activationTask == nil,
+            pendingActivation?.allowInteractiveHelper == true
+        {
+            pendingValidatedCompile = nil
+            return false
+        }
+        deferActivation(options)
+        return true
+    }
+
+    // Called at the committed input snapshot, so requests submitted afterwards stay queued.
+    func mergePendingActivation(into options: inout SyncOptions, settings: AppSettings) {
+        guard let pendingActivation else { return }
+        // A background refresh cannot consume an interactive request still waiting for approval.
+        if !options.allowInteractiveHelper, !options.preparedHelper, pendingActivation.allowInteractiveHelper,
+            settings.tunEnabled || settings.systemProxy.enabled
+        {
+            return
+        }
+        options.merge(pendingActivation)
+        self.pendingActivation = nil
+    }
+
+    private func cancelActivation() {
+        activationTask?.cancel()
+        activationTask = nil
+        pendingActivation = nil
     }
 
     func registerInitialBatchWaiter(id: UUID, continuation: CheckedContinuation<String?, Never>) {
@@ -461,6 +498,14 @@ final class CoreOperationCoordinator {
         silent: Bool,
         showErrorToast: Bool
     ) async -> String? {
+        await enqueueAndAwaitSync(
+            SyncOptions(
+                skipIfUnchanged: skipIfUnchanged, allowHotReload: allowHotReload,
+                closeConnectionsOnHotReload: closeConnectionsOnHotReload, silent: silent,
+                showErrorToast: showErrorToast))
+    }
+
+    func enqueueAndAwaitSync(_ options: SyncOptions) async -> String? {
         guard !isShuttingDown, !stopRequested, !Task.isCancelled else { return Self.abortedSyncError }
         let waiterID = UUID()
         return await withTaskCancellationHandler {
@@ -470,25 +515,12 @@ final class CoreOperationCoordinator {
                     return
                 }
                 if var existing = self.pendingSync {
-                    existing.skipIfUnchanged = existing.skipIfUnchanged && skipIfUnchanged
-                    existing.allowHotReload = existing.allowHotReload && allowHotReload
-                    existing.closeConnectionsOnHotReload =
-                        existing.closeConnectionsOnHotReload || closeConnectionsOnHotReload
-                    if !silent {
-                        existing.silent = false
-                        existing.showErrorToast = existing.showErrorToast || showErrorToast
-                    }
+                    existing.options.merge(options)
                     existing.completionWaiters[waiterID] = continuation
                     self.pendingSync = existing
                 } else {
-                    var fresh = PendingSync(
-                        skipIfUnchanged: skipIfUnchanged,
-                        allowHotReload: allowHotReload,
-                        closeConnectionsOnHotReload: closeConnectionsOnHotReload,
-                        silent: silent,
-                        showErrorToast: showErrorToast)
-                    fresh.completionWaiters[waiterID] = continuation
-                    self.pendingSync = fresh
+                    self.pendingSync = PendingSync(
+                        options: options, completionWaiters: [waiterID: continuation])
                 }
             }
         } onCancel: {
@@ -519,6 +551,23 @@ final class CoreOperationCoordinator {
         completeActiveBatch(with: Self.abortedSyncError)
         failAndDrainPendingSync(with: Self.abortedSyncError)
         resumeIdleWaiters()
+    }
+
+    func withIdleCoreAndSettings(
+        stopGeneration: UInt64, _ operation: () async -> Void
+    ) async {
+        while isCurrentActivation(stopGeneration), !Task.isCancelled {
+            await waitUntilIdle()
+            let finished = await settingsGate.withLockUncancellable {
+                guard isCurrentActivation(stopGeneration), !Task.isCancelled else { return true }
+                // A startup may already hold the lifecycle lock and be waiting for settingsGate.
+                guard tryAcquire() else { return false }
+                defer { release() }
+                await operation()
+                return true
+            }
+            if finished { return }
+        }
     }
 
     private func cancelWaiter(_ id: UUID) {

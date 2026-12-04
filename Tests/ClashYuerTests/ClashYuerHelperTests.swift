@@ -346,6 +346,8 @@ final class ClashYuerHelperTests: XCTestCase {
             app.settings.tunEnabled = tun
             app.settings.systemProxy.enabled = true
             try await app.addLocalSubscription(name: "A", yaml: "rules: ['MATCH,DIRECT']")
+            try await assertEventually(
+                app.coreState.isRunning && app.coreOps.activationTask == nil, attempts: 500)
             if tun {
                 let epoch = await helper.activeConnectionEpoch()
                 let interruption = try await app.coreOps.settingsGate.withLock {

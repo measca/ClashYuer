@@ -232,7 +232,6 @@ final class OverridesDraftModel {
 
         let previousOverrides = state.overrides
         let previousGlobals = state.globalOverrideIDs
-        let previousConfigSHA = state.coreState.runningInfo?.compiledSHA256
         let oldIDs = Set(previousOverrides.map(\.id))
         let removedIDs = oldIDs.subtracting(validIDs)
         let orderedWrites: [(UUID, String)] = cleanLibrary.compactMap { entry in
@@ -267,7 +266,6 @@ final class OverridesDraftModel {
             return OverrideItem(id: entry.id, name: entry.name, updatedAt: now)
         }
 
-        let saveRevision = storageRef.stateSaveRevision
         var previousSubRefs: [UUID: [UUID]] = [:]
         if !removedIDs.isEmpty {
             for i in state.subscriptions.indices
@@ -286,30 +284,12 @@ final class OverridesDraftModel {
                 state.coreOps.pendingValidatedCompile = nil
                 var bodyError: Error?
                 do { try await storageRef.rollbackOverrideBodiesAsync(backups) } catch { bodyError = error }
-                let selected = state.selectedSubscription
-                let stagedIDs = selected.map { state.orderedEnabledOverrideIDs(for: $0) } ?? []
                 state.applyNormalizedOverrides(previousOverrides, explicitGlobalIDs: previousGlobals)
                 for (subID, prevRefs) in previousSubRefs {
                     if let idx = state.subscriptions.firstIndex(where: { $0.id == subID }) {
                         state.subscriptions[idx].enabledOverrideIDs = Subscription.insertingMissingBindings(
                             from: prevRefs, to: state.subscriptions[idx].enabledOverrideIDs,
                             including: removedIDs)
-                    }
-                }
-                // Another save may already have queued a snapshot containing the staged metadata.
-                if storageRef.stateSaveRevision != saveRevision {
-                    state.coreOps.settingsProxyTransaction?.restoredOverridesNeedSave = true
-                }
-
-                // An independent subscription edit may have loaded the staged overrides first.
-                if let transaction = state.coreOps.settingsProxyTransaction,
-                    let running = state.coreState.runningInfo,
-                    let restored = state.selectedSubscription, running.subscriptionID == restored.id,
-                    selected?.id == restored.id, running.compiledSHA256 != previousConfigSHA
-                {
-                    let restoredIDs = state.orderedEnabledOverrideIDs(for: restored)
-                    if stagedIDs != restoredIDs || stagedIDs.contains(where: { relevantEdits[$0] != nil }) {
-                        transaction.invalidatedCoreSequence = state.coreOps.lastStateSequence
                     }
                 }
                 if let bodyError { throw bodyError }

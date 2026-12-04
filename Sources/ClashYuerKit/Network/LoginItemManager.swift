@@ -14,6 +14,77 @@ enum HelperAuthorizationStatus: Equatable, Sendable {
     case error(String)
 }
 
+enum CoreHelperReadiness: Equatable, Sendable {
+    case ready
+    case waitingForApproval
+    case cancelled
+    case failed
+}
+
+struct HelperStatusSnapshot: Sendable {
+    let status: HelperAuthorizationStatus
+    let hasLegacyLocal: Bool
+    let hasInstalledLocal: Bool
+}
+
+struct HelperAuthorizationActions: Sendable {
+    let snapshot: @MainActor () async -> HelperStatusSnapshot
+    let authorize: @MainActor (Bool, Bool) async -> (status: HelperAuthorizationStatus, cancelled: Bool)
+    let openSettings: @MainActor () -> Void
+    let checkConnection: @MainActor () async throws -> Void
+}
+
+struct HelperInstallState: Sendable {
+    var status: HelperAuthorizationStatus = .notConfigured
+    var hasLegacyLocal = false
+    var hasInstalledLocal = false
+    var isBusy = false
+    var isRecoveryBusy = false
+    var testingReadyOverride: Bool?
+    var authorizationActions: HelperAuthorizationActions?
+    var authorizationTask: Task<CoreHelperReadiness, Never>?
+    var authorizationTaskIsInteractive = false
+    var authorizationCancellationGeneration: UInt64 = 0
+    var statusGeneration: UInt64 = 0
+    var isAwaitingSystemApproval = false
+    var systemApprovalResult: Bool?
+    var approvalWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+    @MainActor
+    func readSnapshot() async -> HelperStatusSnapshot {
+        if let authorizationActions { return await authorizationActions.snapshot() }
+        return await SystemServices.helperStatusSnapshotAsync()
+    }
+
+    @MainActor
+    func checkConnection(using networkManager: SystemNetworkManager) async throws {
+        if let authorizationActions {
+            try await authorizationActions.checkConnection()
+        } else {
+            _ = try await networkManager.helperStatus()
+        }
+    }
+
+    mutating func applySnapshot(_ snapshot: HelperStatusSnapshot) {
+        status = snapshot.status
+        hasLegacyLocal = snapshot.hasLegacyLocal
+        hasInstalledLocal = snapshot.hasInstalledLocal
+    }
+
+    mutating func applyUpdatedStatus(_ updated: HelperAuthorizationStatus) {
+        status = updated
+        hasLegacyLocal = SystemServices.hasLegacyLocalHelperDaemonForSignedBuild()
+        hasInstalledLocal = SystemServices.hasInstalledLocalHelperFiles()
+    }
+
+    mutating func finishApprovalWaiters(approved: Bool) {
+        systemApprovalResult = approved
+        let waiters = approvalWaiters.values
+        approvalWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: approved) }
+    }
+}
+
 enum SystemServices {
     private static let developerIDLeafOID = "field.1.2.840.113635.100.6.1.13"
     private static let appleDevelopmentLeafOID = "field.1.2.840.113635.100.6.1.2"
@@ -231,17 +302,14 @@ enum SystemServices {
 
     // MARK: - Helper Registration (Dual-Track: SMAppService + Local Admin Prompt)
 
-    static func helperStatusSnapshotAsync() async -> (
-        status: HelperAuthorizationStatus,
-        hasLegacyLocal: Bool,
-        hasInstalledLocal: Bool
-    ) {
+    static func helperStatusSnapshotAsync() async -> HelperStatusSnapshot {
         await Task.detached(priority: .utility) {
             let signed = helperServerSigningRequirement() != nil
             let hasInstalledLocal = hasInstalledLocalHelperFiles()
             let hasLegacyLocal = signed && hasInstalledLocal
             let status = helperRegistrationStatus(signed: signed)
-            return (status, hasLegacyLocal, hasInstalledLocal)
+            return HelperStatusSnapshot(
+                status: status, hasLegacyLocal: hasLegacyLocal, hasInstalledLocal: hasInstalledLocal)
         }.value
     }
 
@@ -282,6 +350,8 @@ enum SystemServices {
             }
             return helperDaemonStatus()
         } catch {
+            let current = helperDaemonStatus()
+            if current == .needsApproval { return current }
             return .error(error.localizedDescription)
         }
     }
@@ -336,11 +406,12 @@ enum SystemServices {
         guard !state.helperState.isBusy else { return nil }
         state.helperState.isBusy = true
         defer { state.helperState.isBusy = false }
+        await state.coreOps.waitUntilIdle()
         return await state.coreOps.settingsGate.withLockUncancellable {
-            await state.coreOps.waitUntilIdle()
             guard !state.coreOps.isLocked, !state.isShuttingDown, !Task.isCancelled else {
                 return CoreOperationCoordinator.abortedSyncError
             }
+            state.cancelHelperAuthorization()
             let previous = state.coreState.runningInfo
             state.coreOps.pushStopRequest()
             defer { state.coreOps.popStopRequest() }
@@ -362,7 +433,9 @@ enum SystemServices {
                         running.subscriptionID == previous.subscriptionID,
                         running.endpoint == previous.endpoint
                     {
-                        do { try await state.syncNetworkBindings(for: running) } catch {
+                        do {
+                            try await state.syncNetworkBindings(for: running, settings: state.settings)
+                        } catch {
                             failures.append(error.localizedDescription)
                         }
                     }

@@ -4,19 +4,100 @@ import Foundation
 extension AppState {
     // MARK: - Core Control & Sync Loop
 
+    func enqueueCoreActivation(
+        allowHotReload: Bool = true,
+        closeConnectionsOnHotReload: Bool = false,
+        expectedStopGeneration: UInt64? = nil,
+        coldStart: Bool = true, allowInteractiveHelper: Bool = true
+    ) {
+        if coreOps.requestActivation(
+            .init(
+                skipIfUnchanged: true, allowHotReload: allowHotReload,
+                closeConnectionsOnHotReload: closeConnectionsOnHotReload,
+                allowColdStart: coldStart, reportMissingPrerequisites: false,
+                allowInteractiveHelper: allowInteractiveHelper),
+            generation: expectedStopGeneration ?? coreOps.stopGeneration)
+        {
+            resumeCoreActivationAfterHelperApproval()
+        }
+    }
+
+    func resumeCoreActivationAfterHelperApproval() {
+        coreOps.resumeActivation { [weak self] options, generation in
+            if case .waiting = await self?.activateCore(options, generation: generation) { return true }
+            return false
+        }
+    }
+
+    private enum CoreActivationOutcome {
+        case finished(String?)
+        case waiting
+    }
+
+    private func activateCore(
+        _ requested: CoreOperationCoordinator.SyncOptions, generation: UInt64
+    ) async -> CoreActivationOutcome {
+        guard coreOps.isCurrentActivation(generation), !Task.isCancelled else {
+            return .finished(CoreOperationCoordinator.abortedSyncError)
+        }
+        guard requested.allowColdStart || coreState.isRunning || coreOps.isLocked else {
+            coreOps.clearValidatedCompileIfMatching(subscriptionID: selectedSubscriptionID)
+            return .finished(nil)
+        }
+        guard selectedInstallation != nil, selectedSubscription != nil else {
+            coreOps.clearValidatedCompileIfMatching(subscriptionID: selectedSubscriptionID)
+            return .finished(missingSyncPrerequisite(requested))
+        }
+        var options = requested
+        options.preparedHelper = false
+        if settings.tunEnabled || settings.systemProxy.enabled {
+            let readiness = await prepareHelperForCoreStart(
+                allowAuthorization: requested.allowInteractiveHelper)
+            guard coreOps.isCurrentActivation(generation), !Task.isCancelled else {
+                return .finished(CoreOperationCoordinator.abortedSyncError)
+            }
+            if settings.tunEnabled || settings.systemProxy.enabled {
+                switch readiness {
+                case .ready:
+                    options.preparedHelper = true
+                case .waitingForApproval:
+                    if !helperState.isAwaitingSystemApproval, helperState.status == .enabled {
+                        options.preparedHelper = true
+                    } else {
+                        coreOps.clearValidatedCompileIfMatching()
+                        if requested.allowInteractiveHelper {
+                            coreOps.deferActivation(requested)
+                            return .waiting
+                        }
+                        return .finished(nil)
+                    }
+                case .cancelled, .failed:
+                    coreOps.clearValidatedCompileIfMatching()
+                    if requested.allowInteractiveHelper { _ = coreOps.takeActivation() }
+                    return .finished(nil)
+                }
+            }
+        }
+        return .finished(await performCoreStartOrSync(options, generation: generation))
+    }
+
     @discardableResult
     func startCore(showErrorToast: Bool = true) async -> String? {
-        await performCoreStartOrSync(skipIfUnchanged: false, showErrorToast: showErrorToast)
+        let options = CoreOperationCoordinator.SyncOptions(
+            skipIfUnchanged: false, showErrorToast: showErrorToast)
+        if case .finished(let error) = await activateCore(options, generation: coreOps.stopGeneration) {
+            return error
+        }
+        return nil
     }
 
     @discardableResult
     func restartCore(showErrorToast: Bool = true) async -> String? {
-        await performCoreStartOrSync(skipIfUnchanged: false, showErrorToast: showErrorToast)
+        await startCore(showErrorToast: showErrorToast)
     }
 
     @discardableResult
     func stopCore(showErrorToast: Bool = true) async -> String? {
-        let settingsTransaction = coreOps.settingsProxyTransaction
         coreOps.pushStopRequest()
         defer { coreOps.popStopRequest() }
         await coreManager.requestPreemptiveStop()
@@ -39,14 +120,7 @@ extension AppState {
 
         var unconfirmedExit: String?
         let error = await runCoreBusy(showErrorToast: showErrorToast) {
-            let session = await self.coreManager.currentState().sessionIdentity
-            // A live candidate may already have replaced the ports from the saved settings.
-            // Even if restoring the proxy fails, that candidate must not survive Stop.
-            if let session,
-                settingsTransaction?.bindingSession != session,
-                settingsTransaction?.appliedCoreSession != session,
-                settingsTransaction?.invalidatedCoreSequence != self.coreOps.lastStateSequence
-            {
+            if await self.coreManager.currentState().sessionIdentity != nil {
                 do {
                     try await self.networkManager.clearSystemProxyBeforeStoppingCore()
                 } catch {
@@ -87,34 +161,31 @@ extension AppState {
 
     @discardableResult
     func syncRunningCoreIfNeeded(silent: Bool = false, showErrorToast: Bool = true) async -> String? {
-        guard !isShuttingDown else { return nil }
-        let allowHotReload = settings.general.hotReloadOnSubscriptionSwitch
-        guard coreOps.isLocked || coreState.isRunning else {
-            coreOps.pendingValidatedCompile = nil
-            return nil
+        let options = CoreOperationCoordinator.SyncOptions(
+            skipIfUnchanged: true, allowHotReload: settings.general.hotReloadOnSubscriptionSwitch,
+            silent: silent,
+            showErrorToast: showErrorToast, allowColdStart: false, allowInteractiveHelper: false)
+        if case .finished(let error) = await activateCore(options, generation: coreOps.stopGeneration) {
+            return error
         }
-        return await performCoreStartOrSync(
-            skipIfUnchanged: true, allowHotReload: allowHotReload,
-            closeConnectionsOnHotReload: false, silent: silent, showErrorToast: showErrorToast)
+        return nil
     }
 
-    @discardableResult
-    func performCoreStartOrSync(
-        skipIfUnchanged: Bool,
-        allowHotReload: Bool = false,
-        closeConnectionsOnHotReload: Bool = false,
-        silent: Bool = false,
-        showErrorToast: Bool = true
+    private func performCoreStartOrSync(
+        _ options: CoreOperationCoordinator.SyncOptions, generation: UInt64
     ) async -> String? {
-        guard !isShuttingDown, !Task.isCancelled else { return CoreOperationCoordinator.abortedSyncError }
+        while coreOps.isLocked, coreOps.activeRunnerTask == nil {
+            guard coreOps.isCurrentActivation(generation), !Task.isCancelled else {
+                return CoreOperationCoordinator.abortedSyncError
+            }
+            await coreOps.waitUntilIdle()
+        }
+        guard coreOps.isCurrentActivation(generation), !Task.isCancelled else {
+            return CoreOperationCoordinator.abortedSyncError
+        }
         if !coreOps.tryAcquire() {
             coreOps.pendingValidatedCompile = nil
-            return await coreOps.enqueueAndAwaitSync(
-                skipIfUnchanged: skipIfUnchanged,
-                allowHotReload: allowHotReload,
-                closeConnectionsOnHotReload: closeConnectionsOnHotReload,
-                silent: silent,
-                showErrorToast: showErrorToast)
+            return await coreOps.enqueueAndAwaitSync(options)
         }
 
         let callerID = UUID()
@@ -127,12 +198,7 @@ extension AppState {
                 }
                 self.coreOps.registerInitialBatchWaiter(id: callerID, continuation: continuation)
                 self.coreOps.activeRunnerTask = Task { @MainActor [weak self] in
-                    await self?.runCoreSyncLoop(
-                        initialSkipIfUnchanged: skipIfUnchanged,
-                        initialAllowHotReload: allowHotReload,
-                        initialCloseConnectionsOnHotReload: closeConnectionsOnHotReload,
-                        initialSilent: silent,
-                        initialShowErrorToast: showErrorToast)
+                    await self?.runCoreSyncLoop(options)
                 }
             }
         } onCancel: {
@@ -141,87 +207,85 @@ extension AppState {
     }
 
     private struct LoadedSyncCandidate {
+        let installation: CoreInstallation
+        let subscription: Subscription
         let subYAML: String
         let overrideYAMLs: [String]
-        let probedIPv6: Bool?
         let loadedSettings: AppSettings
-        let prevalidated: CompiledCoreConfig?
-        let candidateForReuse: CompiledCoreConfig?
+        var probedIPv6: Bool?
+        var prevalidated: CompiledCoreConfig?
+        var candidateForReuse: CompiledCoreConfig?
     }
 
     private func prepareCandidateSyncInputs(
-        subscription: Subscription,
-        installation: CoreInstallation,
-        cached: ValidatedCompileCache?,
-        compileForReuse: Bool
-    ) async throws -> LoadedSyncCandidate {
+        cached: ValidatedCompileCache?, options: inout CoreOperationCoordinator.SyncOptions
+    ) async throws -> LoadedSyncCandidate? {
         let storageRef = storage
-        let subID = subscription.id
-        let orderedOverrideIDs = orderedEnabledOverrideIDs(for: subscription)
-        let inlineYAML = subscription.inlineOverrideYAML
-        let needIPv6Probe = settings.tunEnabled
-        let fallbackIPv6 =
-            settings.tunEnabled ? networkManager.reachability.lastObservedTunIPv6Available : nil
-        let activeSettings = settings
-        let engineDriver = coreManager.driver
-
-        return try await Task.detached(priority: .userInitiated) {
-            try storageRef.requireReadableInlineOverride(for: subID)
-            let body = try storageRef.readSubscriptionBody(id: subID)
-            var yamls = try orderedOverrideIDs.map { try storageRef.readRequiredOverrideBody(id: $0) }
-            if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                yamls.append(inlineYAML)
+        let snapshot = try await coreOps.settingsGate.withLock { () -> LoadedSyncCandidate? in
+            guard let installation = selectedInstallation, let subscription = selectedSubscription else {
+                return nil
             }
-            let ipv6 = needIPv6Probe ? MihomoTunIPv6.available() : nil
-            let effectiveIPv6 = ipv6 ?? fallbackIPv6
+            let subID = subscription.id
+            let orderedOverrideIDs = orderedEnabledOverrideIDs(for: subscription)
+            let inlineYAML = subscription.inlineOverrideYAML
+            let activeSettings = settings
+            coreOps.mergePendingActivation(into: &options, settings: activeSettings)
+            let (body, yamls) = try await Task.detached(priority: .userInitiated) {
+                try storageRef.requireReadableInlineOverride(for: subID)
+                let body = try storageRef.readSubscriptionBody(id: subID)
+                var yamls = try orderedOverrideIDs.map { try storageRef.readRequiredOverrideBody(id: $0) }
+                if !inlineYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    yamls.append(inlineYAML)
+                }
+                return (body, yamls)
+            }.value
+            return LoadedSyncCandidate(
+                installation: installation, subscription: subscription, subYAML: body, overrideYAMLs: yamls,
+                loadedSettings: activeSettings)
+        }
+        guard let snapshot else { return nil }
+        try Task.checkCancellation()
+        let fallbackIPv6 = networkManager.reachability.lastObservedTunIPv6Available
+        let engineDriver = coreManager.driver
+        let compileForReuse = options.skipIfUnchanged && coreState.isRunning
+
+        return await Task.detached(priority: .userInitiated) {
+            var candidate = snapshot
+            let activeSettings = candidate.loadedSettings
+            candidate.probedIPv6 = activeSettings.tunEnabled ? MihomoTunIPv6.available() : nil
+            let effectiveIPv6 = activeSettings.tunEnabled ? candidate.probedIPv6 ?? fallbackIPv6 : nil
             if let cached,
-                cached.installationID == installation.id,
-                cached.subscriptionID == subID,
-                cached.overrideYAMLs == yamls,
+                cached.installationID == candidate.installation.id,
+                cached.subscriptionID == candidate.subscription.id,
+                cached.overrideYAMLs == candidate.overrideYAMLs,
                 cached.settings == activeSettings,
                 cached.ipv6Available == effectiveIPv6,
-                cached.subscriptionYAMLSHA256 == AppStorage.sha256Hex(body)
+                cached.subscriptionYAMLSHA256 == AppStorage.sha256Hex(candidate.subYAML)
             {
-                return LoadedSyncCandidate(
-                    subYAML: body, overrideYAMLs: yamls, probedIPv6: ipv6,
-                    loadedSettings: activeSettings, prevalidated: cached.compiled,
-                    candidateForReuse: cached.compiled)
-            }
-            let reuseCompiled: CompiledCoreConfig? =
-                compileForReuse
-                ? (try? engineDriver.compile(
+                candidate.prevalidated = cached.compiled
+                candidate.candidateForReuse = cached.compiled
+            } else if compileForReuse, (try? activeSettings.validate()) != nil {
+                candidate.candidateForReuse = try? engineDriver.compile(
                     CoreCompileInput(
-                        subscriptionYAML: body, overrideYAMLs: yamls,
-                        settings: activeSettings, ipv6Available: effectiveIPv6)))
-                : nil
-            return LoadedSyncCandidate(
-                subYAML: body, overrideYAMLs: yamls, probedIPv6: ipv6,
-                loadedSettings: activeSettings, prevalidated: nil,
-                candidateForReuse: reuseCompiled)
+                        subscriptionYAML: candidate.subYAML, overrideYAMLs: candidate.overrideYAMLs,
+                        settings: activeSettings, ipv6Available: effectiveIPv6))
+            }
+            return candidate
         }.value
     }
 
-    private func failMissingSyncPrerequisite(
-        key: String, fallback: String, silent: Bool, showToastFlag: Bool
-    ) {
-        coreOps.pendingValidatedCompile = nil
-        guard !silent else {
-            coreOps.completeActiveBatch(with: nil)
-            return
-        }
-        let msg = t(key, fallback: fallback)
+    private func missingSyncPrerequisite(_ options: CoreOperationCoordinator.SyncOptions) -> String? {
+        guard options.reportMissingPrerequisites, !options.silent else { return nil }
+        let msg =
+            selectedInstallation == nil
+            ? t("core.installFirst", fallback: "Please install or import a core binary first.")
+            : t("sources.selectFirst", fallback: "Please add and select a subscription first.")
         lastError = msg
-        if showToastFlag { presentNativeError(msg) }
-        coreOps.completeActiveBatch(with: msg)
+        if options.showErrorToast { presentNativeError(msg) }
+        return msg
     }
 
-    private func runCoreSyncLoop(
-        initialSkipIfUnchanged: Bool,
-        initialAllowHotReload: Bool,
-        initialCloseConnectionsOnHotReload: Bool,
-        initialSilent: Bool,
-        initialShowErrorToast: Bool
-    ) async {
+    private func runCoreSyncLoop(_ initial: CoreOperationCoordinator.SyncOptions) async {
         defer { coreOps.release() }
 
         if let crash = await coreManager.currentUnexpectedExit(),
@@ -232,22 +296,14 @@ extension AppState {
             _ = await finishCoreFailure(crash.message, sequence: crash.sequence)
         }
 
-        var currentSkip = initialSkipIfUnchanged
-        var currentAllowHotReload = initialAllowHotReload
-        var currentCloseOnHotReload = initialCloseConnectionsOnHotReload
-        var currentSilent = initialSilent
-        var currentShowToast = initialShowErrorToast
+        var current = initial
 
         func advanceToNextPending() -> Bool {
             guard !coreOps.stopRequested, !isShuttingDown, let next = coreOps.popPendingSync() else {
                 coreOps.pendingValidatedCompile = nil
                 return false
             }
-            currentSkip = next.skipIfUnchanged
-            currentAllowHotReload = next.allowHotReload
-            currentCloseOnHotReload = next.closeConnectionsOnHotReload
-            currentSilent = next.silent
-            currentShowToast = next.showErrorToast
+            current = next.options
             coreOps.replaceActiveBatchWaiters(next.completionWaiters)
             return true
         }
@@ -260,102 +316,105 @@ extension AppState {
         }
         while true {
             if abortIfRequested() { return }
-            if currentSkip && !coreState.isRunning {
+            if !current.allowColdStart, !coreState.isRunning {
                 coreOps.pendingValidatedCompile = nil
                 coreOps.completeActiveBatch(with: nil)
+                if advanceToNextPending() { continue }
                 return
             }
-            guard let installation = selectedInstallation else {
-                failMissingSyncPrerequisite(
-                    key: "core.installFirst",
-                    fallback: "Please install or import a core binary first.",
-                    silent: currentSilent, showToastFlag: currentShowToast)
-                return
-            }
-            guard let subscription = selectedSubscription else {
-                failMissingSyncPrerequisite(
-                    key: "sources.selectFirst",
-                    fallback: "Please add and select a subscription first.",
-                    silent: currentSilent, showToastFlag: currentShowToast)
-                return
-            }
-
             let cached = coreOps.pendingValidatedCompile
             coreOps.pendingValidatedCompile = nil
-            var preloaded: LoadedSyncCandidate?
-
-            // Fast-path `skipIfUnchanged` BEFORE flipping `isCoreLifecycleBusy = true` so no-op refreshes never flicker.
-            if currentSkip, coreState.isRunning, (try? settings.validate()) != nil,
-                let loaded = try? await prepareCandidateSyncInputs(
-                    subscription: subscription, installation: installation,
-                    cached: cached, compileForReuse: true)
-            {
-                if abortIfRequested() { return }
-                if let candidate = loaded.candidateForReuse,
-                    settings == loaded.loadedSettings,
-                    let reusedInfo = try? await coreManager.reuseRunningIfUnchanged(
-                        compiled: candidate, installation: installation, subscription: subscription)
-                {
+            let candidate: LoadedSyncCandidate
+            do {
+                guard
+                    let loaded = try await prepareCandidateSyncInputs(cached: cached, options: &current)
+                else {
                     if abortIfRequested() { return }
-                    if !currentSilent { lastError = nil }
-                    let settingsChanged = coreOps.lastSyncedSettings != loaded.loadedSettings
-                    coreOps.lastSyncedSettings = loaded.loadedSettings
-                    await networkManager.reachability.updateTunIPv6(reusedInfo, probed: loaded.probedIPv6)
-                    if coreState != .running(reusedInfo) {
-                        let curSeq = await coreManager.currentStateSequence()
-                        guard await coreManager.currentState() == .running(reusedInfo) else {
-                            coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
-                            return
-                        }
-                        handleSequencedCoreStateChange(sequence: curSeq, newState: .running(reusedInfo))
-                    }
-                    var bindingError: String?
-                    if settingsChanged {
-                        if reusedInfo.tunEnabled { await networkManager.reapplyActiveTunRoutesIfNeeded() }
-                        do { try await syncNetworkBindings(for: reusedInfo) } catch {
-                            bindingError = await settleCoreFailure(error)
-                        }
-                    }
-                    coreOps.completeActiveBatch(with: bindingError)
-                    if bindingError != nil { return }
+                    coreOps.completeActiveBatch(with: missingSyncPrerequisite(current))
                     if advanceToNextPending() { continue }
                     return
                 }
-                preloaded = loaded
+                candidate = loaded
+            } catch {
+                coreOps.completeActiveBatch(with: await settleCoreFailure(error))
+                if advanceToNextPending() { continue }
+                return
+            }
+            if abortIfRequested() { return }
+            let installation = candidate.installation
+            let subscription = candidate.subscription
+            let activeSettings = candidate.loadedSettings
+            guard selectedInstallationID == installation.id, selectedSubscriptionID == subscription.id,
+                settings == activeSettings
+            else { continue }
+            if !current.preparedHelper, activeSettings.tunEnabled || activeSettings.systemProxy.enabled {
+                if current.allowInteractiveHelper {
+                    coreOps.deferActivation(current)
+                    resumeCoreActivationAfterHelperApproval()
+                }
+                coreOps.completeActiveBatch(with: nil)
+                if advanceToNextPending() { continue }
+                return
+            }
+
+            if current.skipIfUnchanged, let compiled = candidate.candidateForReuse,
+                let running = coreState.runningInfo,
+                running.installationID == installation.id, running.subscriptionID == subscription.id,
+                running.hotPatchBaseSHA256 == compiled.hotPatchBaseSHA256,
+                running.observedConfig.mode == compiled.effectiveMode,
+                running.observedConfig.logLevel != compiled.effectiveLogLevel,
+                activeSettings.proxy.logLevel != coreOps.lastSyncedSettings.proxy.logLevel
+            {
+                do {
+                    try await applyHotPatch(
+                        .logLevel(compiled.effectiveLogLevel), expectedSequence: coreOps.lastStateSequence)
+                    syncLogStream(forceRestart: true)
+                } catch {
+                    coreOps.completeActiveBatch(with: await settleCoreFailure(error))
+                    if advanceToNextPending() { continue }
+                    return
+                }
+            }
+
+            // Compare effective configuration before showing busy, so no-op refreshes never flicker.
+            if current.skipIfUnchanged, let compiled = candidate.candidateForReuse,
+                let reusedInfo = try? await coreManager.reuseRunningIfUnchanged(
+                    compiled: compiled, installation: installation, subscription: subscription)
+            {
+                if abortIfRequested() { return }
+                if !current.silent { lastError = nil }
+                let settingsChanged = coreOps.lastSyncedSettings != activeSettings
+                await networkManager.reachability.updateTunIPv6(reusedInfo, probed: candidate.probedIPv6)
+                if coreState != .running(reusedInfo) {
+                    let curSeq = await coreManager.currentStateSequence()
+                    guard await coreManager.currentState() == .running(reusedInfo) else {
+                        coreOps.completeActiveBatch(with: CoreOperationCoordinator.abortedSyncError)
+                        return
+                    }
+                    handleSequencedCoreStateChange(sequence: curSeq, newState: .running(reusedInfo))
+                }
+                var bindingError: String?
+                if settingsChanged {
+                    if reusedInfo.tunEnabled { await networkManager.reapplyActiveTunRoutesIfNeeded() }
+                    do { try await syncNetworkBindings(for: reusedInfo, settings: activeSettings) } catch {
+                        bindingError = await settleCoreFailure(error)
+                    }
+                }
+                if bindingError == nil {
+                    coreOps.lastSyncedSettings = activeSettings
+                    coreUpgrader.handleRunningInstallation(installation.id)
+                }
+                coreOps.completeActiveBatch(with: bindingError)
+                if advanceToNextPending() { continue }
+                return
             }
 
             var stepError: String?
-            await runCoreBusy(clearError: !currentSilent, showErrorToast: false) {
+            await runCoreBusy(clearError: !current.silent, showErrorToast: false) {
                 do {
-                    if self.settings.tunEnabled {
-                        let helperReady = await self.ensureHelperReady(
-                            featureZh: "TUN", featureEn: "TUN", interactive: false)
-                        if !helperReady {
-                            throw AppError.helper(
-                                self.lastError
-                                    ?? self.tr(
-                                        "特权助手不可用，无法启动 TUN。", "The privileged helper is unavailable for TUN."))
-                        }
-                    }
-                    guard !self.isShuttingDown, !self.coreOps.stopRequested, !Task.isCancelled else {
-                        throw AppError.cancelled
-                    }
-
-                    let candidate: LoadedSyncCandidate
-                    if let preloaded, preloaded.loadedSettings == self.settings {
-                        candidate = preloaded
-                    } else {
-                        candidate = try await self.prepareCandidateSyncInputs(
-                            subscription: subscription, installation: installation,
-                            cached: cached, compileForReuse: false)
-                    }
-                    guard !self.isShuttingDown, !self.coreOps.stopRequested, !Task.isCancelled else {
-                        throw AppError.cancelled
-                    }
-
                     let net = self.networkManager
                     let binaryPath = installation.binaryPath
-                    let previous = currentAllowHotReload ? self.coreState.runningInfo?.subscriptionID : nil
+                    let previous = current.allowHotReload ? self.coreState.runningInfo?.subscriptionID : nil
                     if let previous { self.proxySession.markReplaying(subscriptionID: previous) }
                     defer { if let previous { self.proxySession.clearReplayingIfMatching(previous) } }
                     let outcome = try await self.coreManager.start(
@@ -363,12 +422,11 @@ extension AppState {
                         subscription: subscription,
                         subscriptionYAML: candidate.subYAML,
                         overrideYAMLs: candidate.overrideYAMLs,
-                        settings: self.settings,
+                        settings: activeSettings,
                         ipv6Available: candidate.probedIPv6,
-                        prevalidatedCompiled: candidate.loadedSettings == self.settings
-                            ? candidate.prevalidated : nil,
-                        skipIfUnchanged: currentSkip,
-                        preferHotReload: currentAllowHotReload,
+                        prevalidatedCompiled: candidate.prevalidated,
+                        skipIfUnchanged: current.skipIfUnchanged,
+                        preferHotReload: current.allowHotReload,
                         releaseOldTun: {
                             await net.unregisterTunCoreProcess()
                             await net.closeTun()
@@ -389,7 +447,6 @@ extension AppState {
                     }
                     let info = outcome.info
                     if !info.tunEnabled { await net.unregisterTunCoreProcess() }
-                    self.coreOps.lastSyncedSettings = self.settings
                     await net.reachability.updateTunIPv6(info, probed: candidate.probedIPv6)
                     guard !self.isShuttingDown, !self.coreOps.stopRequested,
                         await self.coreManager.currentState() == .running(info),
@@ -402,19 +459,22 @@ extension AppState {
 
                     if outcome.reusedRunning {
                         if info.tunEnabled { await net.reapplyActiveTunRoutesIfNeeded() }
-                        try await self.syncNetworkBindings(for: info)
+                        try await self.syncNetworkBindings(for: info, settings: activeSettings)
+                        self.coreOps.lastSyncedSettings = activeSettings
+                        self.coreUpgrader.handleRunningInstallation(installation.id)
                         return
                     }
 
                     defer { self.proxySession.clearReplayingIfMatching(subscription.id) }
-                    try await self.syncNetworkBindings(for: info)
+                    try await self.syncNetworkBindings(for: info, settings: activeSettings)
+                    self.coreOps.lastSyncedSettings = activeSettings
                     self.appendLog(
                         .info,
                         outcome.hotReloaded
                             ? "Core configuration hot-reloaded (\(info.engineID) \(info.version), PID \(info.pid))."
                             : "Core started (\(info.engineID) \(info.version), PID \(info.pid)).")
                     await self.proxySession.loadAndReplay(for: subscription.id)
-                    if outcome.hotReloaded && currentCloseOnHotReload,
+                    if outcome.hotReloaded && current.closeConnectionsOnHotReload,
                         let session = await self.coreManager.session()
                     {
                         try? await session.closeAllConnections()
@@ -422,13 +482,14 @@ extension AppState {
                     if let reason = await self.coreManager.currentState().failureMessage {
                         throw AppError.coreProcessFailed(reason)
                     }
+                    self.coreUpgrader.handleRunningInstallation(installation.id)
                 } catch {
                     stepError = await self.settleCoreFailure(error)
                 }
             }
 
             coreOps.completeActiveBatch(with: stepError)
-            if stepError != nil || !advanceToNextPending() { return }
+            if !advanceToNextPending() { return }
         }
     }
 
@@ -517,25 +578,24 @@ extension AppState {
             else { return false }
             return current.pid == pid && current.endpoint == endpoint
         }
-        await coreOps.settingsGate.withLockUncancellable {
+        let failedSequence = await coreOps.settingsGate.withLockUncancellable { () -> UInt64? in
             guard isCurrent(), await networkManager.handleHelperSessionInterrupted(epoch: epoch),
                 isCurrent(), let info = coreState.runningInfo
-            else { return }
+            else { return nil }
             appendLog(.warning, "Privileged Helper XPC connection interrupted.", source: "helper")
-            if info.tunEnabled {
-                let message = tr(
-                    "TUN 所需的特权助手连接已断开。",
-                    "The privileged Helper session required by TUN was lost.")
-                await failCoreIfCurrent(
-                    AppError.helper(message), expectedSequence: coreOps.lastStateSequence,
-                    matchingTunProcess: (pid, endpoint))
-            } else {
-                let sequence = coreOps.lastStateSequence
-                await networkManager.reapplyActiveBindings(for: info, settings: settings) { [weak self] in
-                    isCurrent() && self?.coreOps.lastStateSequence == sequence
-                }
+            if info.tunEnabled { return coreOps.lastStateSequence }
+            let sequence = coreOps.lastStateSequence
+            await networkManager.reapplyActiveBindings(for: info, settings: coreOps.lastSyncedSettings) {
+                [weak self] in
+                isCurrent() && self?.coreOps.lastStateSequence == sequence
             }
+            return nil
         }
+        guard let failedSequence, isCurrent() else { return }
+        let message = tr(
+            "TUN 所需的特权助手连接已断开。", "The privileged Helper session required by TUN was lost.")
+        await failCoreIfCurrent(
+            AppError.helper(message), expectedSequence: failedSequence, matchingTunProcess: (pid, endpoint))
     }
 
     @discardableResult
@@ -595,7 +655,9 @@ extension AppState {
         telemetry.stopAllStreams()
         telemetry.resetLiveMetrics()
         MemoryReclamation.shared.notify(.coreStopped)
-        let cleanupError = await networkManager.cleanupAll()
+        let cleanupError = await networkManager.cleanupAll().map {
+            "\(tr("网络恢复待确认", "Network restoration is unconfirmed"))\n\($0)"
+        }
         let fullError = [message, cleanupError].compactMap { $0 }.joined(separator: "\n")
         guard !isShuttingDown, !coreOps.stopRequested, coreOps.lastStateSequence == sequence else {
             return CoreOperationCoordinator.abortedSyncError
@@ -626,14 +688,14 @@ extension AppState {
 
     func setMode(_ mode: CoreMode) async {
         let stopGeneration = coreOps.stopGeneration
-        await coreOps.settingsGate.withLockUncancellable {
+        let failure = await coreOps.settingsGate.withLockUncancellable { () -> (Error, UInt64)? in
             guard !isShuttingDown, !coreOps.stopRequested, !Task.isCancelled,
                 coreOps.stopGeneration == stopGeneration
-            else { return }
+            else { return nil }
             let previous = settings
             let running = coreState.runningInfo
             let effectiveMode = running?.observedConfig.mode ?? previous.mode
-            guard effectiveMode != mode || previous.mode != mode else { return }
+            guard effectiveMode != mode || previous.mode != mode else { return nil }
             coreOps.modePatchGeneration &+= 1
             let generation = coreOps.modePatchGeneration
             @MainActor func checkGeneration() throws {
@@ -665,14 +727,18 @@ extension AppState {
                 if saved { saveData() }
                 guard !(error is CancellationError), (error as? AppError) != .cancelled,
                     stopGeneration == coreOps.stopGeneration, !isShuttingDown
-                else { return }
+                else { return nil }
                 if running != nil, effectiveMode != mode {
-                    await failCoreIfCurrent(error, expectedSequence: patchedSequence ?? expectedSequence)
+                    return (error, patchedSequence ?? expectedSequence)
                 } else {
                     let message = reportError(error, showToast: false)
                     presentNativeError(message)
                 }
             }
+            return nil
+        }
+        if let (error, sequence) = failure, stopGeneration == coreOps.stopGeneration {
+            await failCoreIfCurrent(error, expectedSequence: sequence)
         }
     }
 
@@ -683,19 +749,6 @@ extension AppState {
         coreOps.lastStateSequence = updated.sequence
         coreState = .running(updated.info)
         return updated.sequence
-    }
-
-    @discardableResult
-    func updateLogLevel(_ level: LogLevel) async -> String? {
-        guard coreState.isRunning else { return nil }
-        let sequence = coreOps.lastStateSequence
-        do {
-            try await applyHotPatch(.logLevel(level), expectedSequence: sequence)
-            syncLogStream(forceRestart: true)
-            return nil
-        } catch {
-            return await failCoreIfCurrent(error, expectedSequence: sequence)
-        }
     }
 
     private func withRunningCoreSession(

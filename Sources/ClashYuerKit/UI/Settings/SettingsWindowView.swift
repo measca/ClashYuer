@@ -279,9 +279,7 @@ struct SettingsWindowView: View {
     }
 
     private func presentLocalError(_ message: String) {
-        guard !message.isEmpty, message != CoreOperationCoordinator.abortedSyncError,
-            !state.isPresentedCoreFailure(message)
-        else { return }
+        guard !message.isEmpty, message != CoreOperationCoordinator.abortedSyncError else { return }
         NativeErrorContext.$window.withValue(errorWindow) { state.presentNativeError(message) }
     }
 
@@ -446,9 +444,7 @@ struct SettingsWindowView: View {
                     Text(saveButtonTitle).contentTransition(.opacity)
                 }
                 .buttonStyle(SettingsHeaderSaveStyle(isSavedFeedback: savedFeedback.isActive && !isSaving))
-                .disabled(
-                    isSaving || modifiedTabs.isEmpty || !issues.isEmpty || state.isCoreLifecycleBusy
-                )
+                .disabled(isSaving || modifiedTabs.isEmpty || !issues.isEmpty)
                 .keyboardShortcut("s", modifiers: .command)
             }
         }
@@ -540,21 +536,7 @@ struct SettingsWindowView: View {
         }
 
         var stagedOverrides: OverridesDraftModel.StagedCommit?
-        if overridesChanged {
-            do {
-                stagedOverrides = try await overridesDraft.stage(
-                    into: state,
-                    candidateSettings: settingsChanged ? candidate : nil)
-            } catch {
-                let errors = await rollbackChanges()
-                let message = [error.localizedDescription, errors.loginItem].compactMap { $0 }.joined(
-                    separator: "\n")
-                presentLocalError(state.reportError(AppError.storage(message), showToast: false))
-                return
-            }
-        }
-
-        let syncErr = await state.saveSettingsAndSyncCore(
+        let saveError = await state.saveSettings(
             applying: { current in
                 candidate.systemProxy.enabled = current.systemProxy.enabled
                 candidate.tunEnabled = current.tunEnabled
@@ -564,14 +546,18 @@ struct SettingsWindowView: View {
                 }
                 current = candidate
             },
-            forceCoreSync: stagedOverrides?.activeOverridesChanged ?? false,
             showErrorToast: false,
             showSavedToast: false, fromSettingsWindow: true,
+            stageOverrides: {
+                guard overridesChanged else { return false }
+                stagedOverrides = try await overridesDraft.stage(
+                    into: state, candidateSettings: settingsChanged ? candidate : nil)
+                return stagedOverrides?.activeOverridesChanged ?? false
+            },
             rollbackStagedChanges: { await rollbackChanges(stagedOverrides) })
-        state.coreOps.pendingValidatedCompile = nil
 
-        if let err = syncErr {
-            presentLocalError(err)
+        if let saveError {
+            presentLocalError(saveError)
         } else {
             if let stagedOverrides { overridesDraft.markSaved(stagedOverrides.editedYAML, from: state) }
             if !hasPendingEdits { savedFeedback.trigger() }

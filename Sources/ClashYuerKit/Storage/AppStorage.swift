@@ -18,7 +18,6 @@ final class AppStorage: @unchecked Sendable {
         var workItem: DispatchWorkItem?
         var isWriting = false
         var generation: UInt64 = 0
-        var revision: UInt64 = 0
     }
 
     private struct LogBufferState: Sendable {
@@ -30,7 +29,6 @@ final class AppStorage: @unchecked Sendable {
     private let dirInitMutex = Mutex(false)
     private let pendingSaveMutex = Mutex(PendingSaveState())
     var confirmedSaveGenerationForTesting: UInt64 { pendingSaveMutex.withLock { $0.generation } }
-    var stateSaveRevision: UInt64 { pendingSaveMutex.withLock { $0.revision } }
     private let suppressStateWrites = Mutex(false)
     private let saveQueue: DispatchQueue
     private enum InlineFileState: Equatable {
@@ -289,7 +287,6 @@ final class AppStorage: @unchecked Sendable {
         pendingSaveMutex.withLock { s in
             // A drain already writing an older snapshot must leave later edits behind this commit.
             s.generation &+= 1
-            s.revision &+= 1
             s.workItem?.cancel()
             s.workItem = nil
             s.state = nil
@@ -302,7 +299,6 @@ final class AppStorage: @unchecked Sendable {
     /// Coalesces rapid state mutations (e.g. proxy selection / usage metadata) over a 150ms window.
     func saveStateAsync(_ state: PersistedData, onError: (@Sendable (Error) -> Void)? = nil) {
         pendingSaveMutex.withLock { s in
-            s.revision &+= 1
             s.state = state
             if let onError { s.errorHandlers.append(onError) }
             guard s.workItem == nil else { return }
@@ -684,6 +680,7 @@ final class AppStorage: @unchecked Sendable {
 
     func writeSubscriptionWithBackupAsync(yaml: String, id: UUID) async throws -> SubscriptionBackup {
         try await Task.detached(priority: .userInitiated) { [self] in
+            if (try? readSubscriptionBody(id: id)) == yaml { return .unchanged }
             let backup = try cloneSubscriptionBackup(id: id)
             do {
                 try writeSubscriptionBody(yaml, id: id)
@@ -708,6 +705,33 @@ final class AppStorage: @unchecked Sendable {
                 }
             }
         }.value
+    }
+
+    func restoreSubscriptionAfterRejectedSave(
+        _ backup: SubscriptionBackup, id: UUID, previousInlineYAML: String?
+    ) async throws {
+        var failures: [String] = []
+        do { try await restoreSubscriptionBackupAsync(backup, id: id) } catch {
+            failures.append(error.localizedDescription)
+        }
+        if let yaml = previousInlineYAML {
+            do {
+                try await Task.detached(priority: .userInitiated) { [self] in
+                    let url = inlineOverrideFileURL(subscriptionID: id)
+                    if yaml.isEmpty {
+                        try removeFileIfPresent(url)
+                        _ = inlineFileStates.withLock { $0.removeValue(forKey: id) }
+                    } else {
+                        if (try? readTextFile(url, maxBytes: YAMLCodec.maxBytes)) != yaml {
+                            try Self.writePrivateStringAtomically(yaml, to: url, durable: true)
+                        }
+                        let digest = Self.sha256Hex(yaml)
+                        inlineFileStates.withLock { $0[id] = .loaded(digest) }
+                    }
+                }.value
+            } catch { failures.append(error.localizedDescription) }
+        }
+        if !failures.isEmpty { throw AppError.storage(failures.joined(separator: "\n")) }
     }
 
     func removeSubscriptionBackup(_ backup: SubscriptionBackup) {

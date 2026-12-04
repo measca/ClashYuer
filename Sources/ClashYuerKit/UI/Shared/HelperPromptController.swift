@@ -4,71 +4,29 @@ import SwiftUI
 // MARK: - Window-Scoped Host Accessor & Non-Blocking Helper Prompt
 
 enum HelperPrompt: Equatable, Sendable {
-    case needsApproval(featureName: String)
     case unsignedBuild(featureName: String)
     case error(title: String, message: String)
 
-    static func notReadyFailure(
+    static func authorizationFailure(
         status: HelperAuthorizationStatus,
         featureName: String,
         language: AppLanguage
-    ) -> (errorMessage: String, prompt: HelperPrompt)? {
+    ) -> HelperPrompt? {
         func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
         switch status {
-        case .enabled:
+        case .enabled, .needsApproval:
             return nil
         case .notInstalled:
-            return (
-                tr("后台特权服务尚未安装。", "Privileged Helper is not installed."),
-                .error(
-                    title: tr("特权服务未完成授权", "Authorization Incomplete"),
-                    message: tr(
-                        "未能完成后台特权服务安装，无法启用\(featureName)。",
-                        "Could not install the Privileged Helper to enable \(featureName)."))
-            )
-        case .needsApproval:
-            return (
-                tr(
-                    "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer 后再启用\(featureName)。",
-                    "Allow ClashYuer in System Settings → Login Items & Extensions to enable \(featureName)."),
-                .needsApproval(featureName: featureName)
-            )
+            return .error(
+                title: tr("特权服务未完成授权", "Authorization Incomplete"),
+                message: tr(
+                    "未能完成后台特权服务安装，无法启用\(featureName)。",
+                    "Could not install the Privileged Helper to enable \(featureName)."))
         case .notConfigured:
-            return (
-                tr("当前运行环境缺少内置特权助手组件。", "Privileged Helper binary is unavailable in this build."),
-                .unsignedBuild(featureName: featureName)
-            )
+            return .unsignedBuild(featureName: featureName)
         case .error(let detail):
-            return (
-                detail,
-                .error(title: tr("特权服务授权失败", "Helper Authorization Failed"), message: detail)
-            )
+            return .error(title: tr("特权服务授权失败", "Helper Authorization Failed"), message: detail)
         }
-    }
-
-}
-
-struct HelperInstallState: Equatable, Sendable {
-    var status: HelperAuthorizationStatus = .notConfigured
-    var hasLegacyLocal = false
-    var hasInstalledLocal = false
-    var isBusy = false
-    var isRecoveryBusy = false
-    var lastPrompt: HelperPrompt?
-    var testingReadyOverride: Bool?
-
-    mutating func applySnapshot(
-        _ snap: (status: HelperAuthorizationStatus, hasLegacyLocal: Bool, hasInstalledLocal: Bool)
-    ) {
-        status = snap.status
-        hasLegacyLocal = snap.hasLegacyLocal
-        hasInstalledLocal = snap.hasInstalledLocal
-    }
-
-    mutating func applyUpdatedStatus(_ updated: HelperAuthorizationStatus) {
-        status = updated
-        hasLegacyLocal = SystemServices.hasLegacyLocalHelperDaemonForSignedBuild()
-        hasInstalledLocal = SystemServices.hasInstalledLocalHelperFiles()
     }
 }
 
@@ -81,7 +39,6 @@ struct HelperPromptPresentation: Identifiable {
     let primaryTitle: String
     let secondaryTitle: String?
     weak var anchorWindow: NSWindow?
-    let onPrimary: @MainActor () -> Void
     var copyMessage = false
 
     static func make(
@@ -91,18 +48,6 @@ struct HelperPromptPresentation: Identifiable {
     ) -> HelperPromptPresentation {
         func tr(_ zh: String, _ en: String) -> String { L10n.tr(language, zh, en) }
         switch prompt {
-        case .needsApproval(let featureName):
-            return HelperPromptPresentation(
-                alertStyle: .informational,
-                title: tr("需要允许后台特权服务", "Background Service Approval Required"),
-                message: tr(
-                    "请在「系统设置 → 通用 → 登录项与扩展」中允许 ClashYuer，完成后即可启用\(featureName)。",
-                    "Allow ClashYuer in System Settings → General → Login Items & Extensions to enable \(featureName)."
-                ),
-                primaryTitle: tr("打开系统设置", "Open System Settings"),
-                secondaryTitle: tr("取消", "Cancel"),
-                anchorWindow: anchorWindow,
-                onPrimary: { SystemServices.openLoginItemsSettings() })
         case .unsignedBuild(let featureName):
             return HelperPromptPresentation(
                 alertStyle: .informational,
@@ -113,8 +58,7 @@ struct HelperPromptPresentation: Identifiable {
                 ),
                 primaryTitle: tr("好", "OK"),
                 secondaryTitle: nil,
-                anchorWindow: anchorWindow,
-                onPrimary: {})
+                anchorWindow: anchorWindow)
         case .error(let errTitle, let errMessage):
             return HelperPromptPresentation(
                 alertStyle: .warning,
@@ -123,7 +67,6 @@ struct HelperPromptPresentation: Identifiable {
                 primaryTitle: tr("确认", "OK"),
                 secondaryTitle: tr("复制错误", "Copy Error"),
                 anchorWindow: anchorWindow,
-                onPrimary: {},
                 copyMessage: true)
         }
     }
@@ -335,9 +278,7 @@ final class HelperPromptController: NSObject, NSWindowDelegate {
     private func dismiss(promptID: UUID, response: NSApplication.ModalResponse) {
         guard active, let prompt = presentation, prompt.id == promptID else { return }
         closeSilently()
-        if response == .alertFirstButtonReturn {
-            prompt.onPrimary()
-        } else if response == .alertSecondButtonReturn, prompt.copyMessage {
+        if response == .alertSecondButtonReturn, prompt.copyMessage {
             pasteboard.clearContents()
             pasteboard.setString(prompt.message, forType: .string)
         }

@@ -2,6 +2,16 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+enum ToastStyle: Equatable, Sendable {
+    case success, info, warning, error
+}
+
+struct StatusToast: Equatable, Sendable {
+    var id = UUID()
+    var message: String
+    var style: ToastStyle = .success
+}
+
 enum FloatingToastMetrics {
     static let topMarginBelowMenuBar: CGFloat = 12
     static let screenHorizontalMargin: CGFloat = 16

@@ -320,15 +320,13 @@ struct CoreMaintenancePage: View {
             Button {
                 Task {
                     await NativeErrorContext.$window.withValue(hostWindow) {
-                        let error: String?
                         if stopUnconfirmed {
-                            error = await state.stopCore(showErrorToast: false)
+                            if let error = await state.stopCore(showErrorToast: false) { onError?(error) }
                         } else if isRunning {
-                            error = await state.restartCore(showErrorToast: false)
+                            await state.restartCore()
                         } else {
-                            error = await state.startCore(showErrorToast: false)
+                            await state.startCore()
                         }
-                        if let error { onError?(error) }
                     }
                 }
             } label: {
