@@ -22,6 +22,7 @@ final class ClashYuerHelperTests: XCTestCase {
         var proxyClearCount = 0
         var proxySetCount = 0
         var dnsClearCount = 0
+        var cleanupTunSessionID: UUID?
         var failClearAttemptsRemaining = 0
         var onNextClear: (() -> Void)?
         var failSet = false
@@ -63,6 +64,7 @@ final class ClashYuerHelperTests: XCTestCase {
         func cleanupShutdown(
             corePID: Int32?, tunSessionID: UUID?, clearProxy: Bool, clearDNS: Bool, timeoutSeconds: Double
         ) throws {
+            cleanupTunSessionID = tunSessionID
             if clearProxy { try clearSystemProxy() }
             if clearDNS { try self.clearDNS() }
         }
@@ -316,8 +318,8 @@ final class ClashYuerHelperTests: XCTestCase {
         let clears = sc.proxyClearCount
         try await manager.clearSystemProxyBeforeStoppingCore()
         await client.disconnect()
-        try await manager.restoreAll()
-        try await manager.restoreAll()
+        expectEqual(await manager.cleanupAll(), nil)
+        expectEqual(await manager.cleanupAll(), nil)
         var statusAfterDisconnect = try await client.ping()
         for _ in 0..<100 {
             if !statusAfterDisconnect.hasActiveDNSOverride && !statusAfterDisconnect.hasActiveProxyOverride {
@@ -554,6 +556,23 @@ final class ClashYuerHelperTests: XCTestCase {
         expectEqual(await cleanup.value, nil)
         XCTAssertTrue(
             sc.hasProxyBackup, "The cleanup retry must finish before granting the replacement lease")
+    }
+
+    func testInterruptedTunOnlyLeaseRequestsCleanup() async throws {
+        let sc = MockSCNetwork()
+        let routes = MockIPv4RoutingSystem()
+        let service = AnonymousHelper(makeHelperState(sc: sc, network: routes))
+        defer { withExtendedLifetime(service) {} }
+        let client = service.client
+        let manager = SystemNetworkManager(helper: client, proxyPreferences: sc)
+        let tun = try await manager.openTun(plan: validPlan())
+        defer { try? tun.fileHandle.close() }
+        try await manager.activateTun(sessionID: tun.sessionID)
+        let epoch = await client.activeConnectionEpoch()
+        expectEqual(await manager.handleHelperSessionInterrupted(epoch: epoch), true)
+        expectEqual(await manager.cleanupAll(), nil)
+        XCTAssertEqual(sc.cleanupTunSessionID, tun.sessionID)
+        XCTAssertEqual(sc.proxyClearCount + sc.dnsClearCount, 0)
     }
 
     func testHelperShutdownTerminatesRegisteredCoreOnRestoreError() async throws {

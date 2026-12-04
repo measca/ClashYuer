@@ -44,7 +44,6 @@ actor SystemNetworkManager {
     private var mayHaveProxyOverride = false
     private var mayHaveDNSOverride = false
     private var lastLeaseEpoch: UInt64 = 0
-    private var cleanupUnconfirmed = false
     private var lastBindingRefresh: (request: BindingRefresh, completedAt: ContinuousClock.Instant)?
 
     init(
@@ -217,8 +216,7 @@ actor SystemNetworkManager {
         }
     }
 
-    /// An XPC interruption invalidates its live TUN handles. Only a successful clear confirms
-    /// that the persistent proxy and DNS settings no longer need restoration.
+    /// An XPC interruption is not an acknowledgement that network or TUN cleanup succeeded.
     @discardableResult
     func handleHelperSessionInterrupted(epoch: UInt64? = nil) async -> Bool {
         await gate.withLockUncancellable {
@@ -227,10 +225,6 @@ actor SystemNetworkManager {
             }
             self.lastLeaseEpoch = 0
             self.lastBindingRefresh = nil
-            if !self.cleanupUnconfirmed {
-                self.activeTunSessionID = nil
-                self.registeredCorePID = nil
-            }
             return true
         }
     }
@@ -275,7 +269,6 @@ actor SystemNetworkManager {
         }
         if let failure {
             onHelperLog?(.warning, "Failed to restore Helper network settings: \(failure)")
-            cleanupUnconfirmed = true
             if !finalShutdown { return failure }
         }
         await finishNetworkCleanup()
@@ -289,7 +282,6 @@ actor SystemNetworkManager {
         registeredCorePID = nil
         mayHaveProxyOverride = false
         mayHaveDNSOverride = false
-        cleanupUnconfirmed = false
         lastLeaseEpoch = 0
     }
 
