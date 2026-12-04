@@ -399,16 +399,37 @@ private struct ControlPillButton: View {
 
 @MainActor
 private struct NodesGroupsListView: View {
+    private struct GroupPresentation: Equatable {
+        let subscriptionID: UUID
+        let mode: CoreMode
+        let groups: [ProxyGroup]
+    }
+
     let state: AppState
     let sidePanel: ProxyGroupSidePanelController
     let maxListHeight: CGFloat
     let showLifecycleBusyDimming: Bool
+    @State private var lastShownGroups: GroupPresentation?
     private let groupHeight: CGFloat = 26
     private let rowSpacing: CGFloat = 1
 
-    private var visibleGroups: [ProxyGroup] {
-        let allGroups = state.proxySession.groups
-        switch state.activeMode {
+    private func presentation(for groups: [ProxyGroup], mode: CoreMode) -> GroupPresentation? {
+        guard state.isCoreVisuallyActive, !state.coreOps.stopRequested,
+            let subscriptionID = state.selectedSubscriptionID,
+            (state.coreState.runningInfo?.subscriptionID ?? subscriptionID) == subscriptionID
+        else { return nil }
+        if !groups.isEmpty {
+            return GroupPresentation(subscriptionID: subscriptionID, mode: mode, groups: groups)
+        }
+        // The running session clears its catalog before the refreshed one is ready to publish.
+        guard state.refreshingSubscriptionIDs.contains(subscriptionID), let lastShownGroups,
+            lastShownGroups.subscriptionID == subscriptionID, lastShownGroups.mode == mode
+        else { return nil }
+        return lastShownGroups
+    }
+
+    private func visibleGroups(_ allGroups: [ProxyGroup], mode: CoreMode) -> [ProxyGroup] {
+        switch mode {
         case .direct:
             return []
         case .global:
@@ -422,7 +443,13 @@ private struct NodesGroupsListView: View {
 
     var body: some View {
         let session = state.proxySession
-        let groups = visibleGroups
+        let mode = state.activeMode
+        let presentation = presentation(for: session.groups, mode: mode)
+        let allGroups = presentation?.groups ?? session.groups
+        let groups = visibleGroups(allGroups, mode: mode)
+        let groupsByName = Dictionary(
+            allGroups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let canUseSession = state.coreState.isRunning && !state.isCoreLifecycleBusy && !session.groups.isEmpty
         let activeGroupName = sidePanel.activeGroupName
 
         Group {
@@ -430,15 +457,15 @@ private struct NodesGroupsListView: View {
                 ProxyGroupSidePanelContent(
                     state: state,
                     groupName: activeGroupName,
+                    groupsByName: groupsByName,
+                    canUseSession: canUseSession,
                     maxListHeight: maxListHeight,
                     showLifecycleBusyDimming: showLifecycleBusyDimming,
                     onDismiss: { sidePanel.close() }
                 )
             } else {
-                let groupsByName = Dictionary(
-                    session.groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
                 VStack(alignment: .leading, spacing: 3) {
-                    sectionHeader(count: groups.count)
+                    sectionHeader(count: groups.count, canUseSession: canUseSession)
 
                     if groups.isEmpty {
                         if session.isRefreshing && state.coreState.isRunning {
@@ -487,10 +514,7 @@ private struct NodesGroupsListView: View {
                                         latencyStatus: ProxyLatencyStatus.resolve(
                                             for: group, groupsByName: groupsByName),
                                         isTesting: isTesting,
-                                        canTestLatency: hasTestableNodes
-                                            && state.coreState.isRunning
-                                            && !state.isCoreLifecycleBusy
-                                            && !isTesting,
+                                        canTestLatency: hasTestableNodes && canUseSession && !isTesting,
                                         dimTestButton: !hasTestableNodes
                                             || !state.isCoreVisuallyActive
                                             || showLifecycleBusyDimming
@@ -518,14 +542,19 @@ private struct NodesGroupsListView: View {
                 }
             }
         }
+        .transaction(value: allGroups) { $0.animation = nil }
+        .onChange(of: presentation, initial: true) { _, presentation in
+            lastShownGroups = presentation
+        }
         .onChange(of: groups.map(\.name)) { _, names in
             if let active = sidePanel.activeGroupName, !names.contains(active) {
                 sidePanel.close()
             }
         }
+        .onDisappear { lastShownGroups = nil }
     }
 
-    private func sectionHeader(count: Int) -> some View {
+    private func sectionHeader(count: Int, canUseSession: Bool) -> some View {
         let session = state.proxySession
         let testAllLabel = state.tr("全部测速", "Test All Latency")
         return HStack(spacing: 5) {
@@ -556,10 +585,7 @@ private struct NodesGroupsListView: View {
                 }
                 .buttonStyle(.undimmedPlain)
                 .focusEffectDisabled()
-                .disabled(
-                    !state.coreState.isRunning || count == 0 || state.isCoreLifecycleBusy
-                        || !session.testingProxies.isEmpty
-                )
+                .disabled(!canUseSession || count == 0 || !session.testingProxies.isEmpty)
                 .opacity(
                     (!state.isCoreVisuallyActive || count == 0 || showLifecycleBusyDimming
                         || !session.testingProxies.isEmpty) ? 0.35 : 1

@@ -167,6 +167,8 @@ final class ProxyGroupSidePanelController {
 struct ProxyGroupSidePanelContent: View {
     let state: AppState
     let groupName: String
+    let groupsByName: [String: ProxyGroup]
+    let canUseSession: Bool
     var maxListHeight: CGFloat = 520
     var showLifecycleBusyDimming = false
     let onDismiss: @MainActor () -> Void
@@ -180,16 +182,10 @@ struct ProxyGroupSidePanelContent: View {
 
     private var en: Bool { state.language == .english }
 
-    private var group: ProxyGroup? {
-        state.proxySession.groups.first { $0.name == groupName }
-    }
-
     var body: some View {
         let session = state.proxySession
-        let groupsByName = Dictionary(
-            session.groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         VStack(alignment: .leading, spacing: 3) {
-            if let group {
+            if let group = groupsByName[groupName] {
                 header(group)
 
                 if group.nodes.isEmpty {
@@ -232,10 +228,8 @@ struct ProxyGroupSidePanelContent: View {
                                 ProxySidePanelNodeRow(
                                     node: node,
                                     selected: groupSelected == nodeName,
-                                    selectable: groupSelectable && !state.isCoreLifecycleBusy
-                                        && state.coreState.isRunning,
-                                    canTestLatency: state.coreState.isRunning
-                                        && !state.isCoreLifecycleBusy
+                                    selectable: groupSelectable && canUseSession,
+                                    canTestLatency: canUseSession
                                         && !session.isTestingAllGroups
                                         && !nodeTesting
                                         && !isBuiltIn,
@@ -280,8 +274,7 @@ struct ProxyGroupSidePanelContent: View {
         let hasTestableNodes = group.nodes.contains { !$0.isBuiltInPolicy }
         let testing = session.isTestingAllGroups || session.testingProxies.contains(groupName)
         let accent = AppTheme.accent(for: colorScheme)
-        let canTestGroup =
-            hasTestableNodes && !state.isCoreLifecycleBusy && state.coreState.isRunning && !testing
+        let canTestGroup = hasTestableNodes && canUseSession && !testing
         let dimGroupTest =
             !hasTestableNodes || !state.isCoreVisuallyActive || showLifecycleBusyDimming || testing
         return HStack(spacing: 5) {

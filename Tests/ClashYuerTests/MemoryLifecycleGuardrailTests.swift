@@ -286,22 +286,19 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     // MARK: - 2. Real StatusBarController NodesPanelView Unmount & MemoryReclamation Integration
 
     @MainActor
-    func testRealStatusBarPopoverReleasesMountedAnchorAndTriggersMemoryReclamation() async throws {
+    func testRealStatusBarPopoverKeepsGroupsThroughRefreshAndReleasesContentOnClose() async throws {
         _ = NSApplication.shared
         let state = AppState(storage: makeTempStorage())
-        try await state.addLocalSubscription(name: "Sub", yaml: "mode: rule\nrules:\n  - MATCH,DIRECT\n")
-        state.proxySession.groups = [
-            ProxyGroup(
-                name: "Proxy",
-                type: "Selector",
-                selected: "HK-01",
-                icon: "https://example.invalid/icon.png",
-                nodes: (1...40).map { ProxyNode(name: "Node-\($0)", type: "Vless", delayMs: $0 * 5) }
-            )
-        ]
-
-        let wm = WindowManager(state: state)
-        let statusBar = StatusBarController(state: state, windows: wm, onQuit: {})
+        let sub = Subscription(name: "Sub", kind: .remote)
+        let installation = CoreInstallation(version: "test", binaryPath: "", sha256: "")
+        state.subscriptions = [sub]
+        state.selectedSubscriptionID = sub.id
+        state.installations = [installation]
+        state.selectedInstallationID = installation.id
+        state.coreState = .starting
+        let groups = (1...6).map { ProxyGroup(name: "Proxy \($0)", type: "Selector", nodes: []) }
+        state.proxySession.groups = groups
+        let statusBar = StatusBarController(state: state, windows: WindowManager(state: state), onQuit: {})
         statusBar.install()
         defer { statusBar.shutdown() }
 
@@ -318,39 +315,33 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         defer { MemoryReclamation.shared.unregister(id: "TestProbe") }
 
         weak var weakHostedPopoverView: NSView?
-        withMainAutoreleasePool {
-            statusBar.togglePopover()
-        }
+        withMainAutoreleasePool { statusBar.togglePopover() }
         try await waitUntil(statusBar.isPopoverShown, attempts: 20, intervalMS: 20)
         drainMainRunLoop()
-        withMainAutoreleasePool {
-            weakHostedPopoverView = statusBar.activePopoverHostedViewForTesting
-        }
-        XCTAssertTrue(statusBar.isPopoverShown)
+        withMainAutoreleasePool { weakHostedPopoverView = statusBar.activePopoverHostedViewForTesting }
         XCTAssertNotNil(weakHostedPopoverView)
-        XCTAssertTrue(
-            statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting,
-            "Opening StatusBarController popover must mount SubscriptionCardAnchor NSView inside NodesPanelView"
-        )
+        XCTAssertTrue(statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting)
 
-        withMainAutoreleasePool {
-            statusBar.closePopover()
-        }
+        let height = try XCTUnwrap(statusBar.activePopoverWindowFrame?.height)
+        state.refreshingSubscriptionIDs.insert(sub.id)
+        state.handleCoreStateChange(.starting)
+        drainMainRunLoop()
+        XCTAssertTrue(state.proxySession.groups.isEmpty)
+        XCTAssertEqual(statusBar.activePopoverWindowFrame?.height, height)
+        state.proxySession.groups = Array(groups.dropLast())
+        state.refreshingSubscriptionIDs.remove(sub.id)
+        try await waitUntil(
+            (statusBar.activePopoverWindowFrame?.height ?? height) < height, attempts: 20, intervalMS: 20)
+
+        withMainAutoreleasePool { statusBar.closePopover() }
         await Task.yield()
         drainMainRunLoop(iterations: 12)
 
         XCTAssertFalse(statusBar.isPopoverShown)
         XCTAssertTrue(state.proxySession.groups.isEmpty)
-        XCTAssertTrue(
-            observedPopoverCloseHook, "Closing popover must notify MemoryReclamation(.popoverClosed)")
-        XCTAssertNil(
-            weakHostedPopoverView,
-            "Closing popover must completely deallocate NSHostingView<NodesPanelView>"
-        )
-        XCTAssertFalse(
-            statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting,
-            "Closing popover must truly unmount NodesPanelView and deallocate its child PassthroughAnchorView"
-        )
+        XCTAssertTrue(observedPopoverCloseHook)
+        XCTAssertNil(weakHostedPopoverView)
+        XCTAssertFalse(statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting)
 
         // Coalesced zone relief fires asynchronously after ~250ms idle delay.
         try await assertEventually(
