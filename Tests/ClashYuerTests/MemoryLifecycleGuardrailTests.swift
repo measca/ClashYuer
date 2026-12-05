@@ -390,42 +390,32 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
 
         // Verify all 6 FeatureWindowKinds deallocate controller + window + host view on closeAll().
         let wm = WindowManager(state: state)
-        var weakControllers: [FeatureWindowKind: () -> FeatureWindowController?] = [:]
-        var weakWindows: [FeatureWindowKind: () -> NSWindow?] = [:]
-
+        var liveObjectCounts: [FeatureWindowKind: () -> Int] = [:]
         withMainAutoreleasePool {
             for kind in FeatureWindowKind.allCases {
                 wm.show(kind)
-                weak let ctrl = wm.activeController(for: kind)
-                weak let win = ctrl?.window
-                weakControllers[kind] = { ctrl }
-                weakWindows[kind] = { win }
+                let controller = wm.activeController(for: kind)
+                let window = controller?.window
+                let host = window?.contentView
+                liveObjectCounts[kind] = { [weak controller, weak window, weak host] in
+                    [controller as AnyObject?, window, host].compactMap { $0 }.count
+                }
             }
         }
         drainMainRunLoop()
-        XCTAssertEqual(FeatureWindowKind.allCases.compactMap { weakControllers[$0]?() }.count, 6)
+        for kind in FeatureWindowKind.allCases {
+            XCTAssertEqual(liveObjectCounts[kind]?(), 3, "\(kind.rawValue) did not mount")
+        }
 
         var sawAllWindowsClosedEvent = false
-        MemoryReclamation.shared.register(id: "WindowCloseProbe") { trigger in
-            if trigger == .windowClosed(allWindowsClosed: true) {
-                sawAllWindowsClosedEvent = true
-            }
+        MemoryReclamation.shared.register(id: "WindowCloseProbe") {
+            if $0 == .windowClosed(allWindowsClosed: true) { sawAllWindowsClosedEvent = true }
         }
         defer { MemoryReclamation.shared.unregister(id: "WindowCloseProbe") }
 
         withMainAutoreleasePool { wm.closeAll() }
-        // Let AppKit and MainActor process queued close callbacks before checking ARC.
-        try await waitUntil(
-            FeatureWindowKind.allCases.allSatisfy {
-                weakControllers[$0]?() == nil && weakWindows[$0]?() == nil
-            },
-            attempts: 50, intervalMS: 10)
-
+        try await waitUntil(liveObjectCounts.values.allSatisfy { $0() == 0 }, attempts: 50, intervalMS: 10)
         XCTAssertTrue(sawAllWindowsClosedEvent)
-        for kind in FeatureWindowKind.allCases {
-            XCTAssertNil(weakControllers[kind]?(), "\(kind.rawValue) controller survived close")
-            XCTAssertNil(weakWindows[kind]?(), "\(kind.rawValue) window survived close")
-        }
     }
 
     // MARK: - 4. Bounded Physical Footprint Across Repeated UI Open/Close Cycles

@@ -59,6 +59,53 @@ struct AddressListSection: View {
 // MARK: - 1. General Settings Page
 
 @MainActor
+private struct GroupedSettingsScroll<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 30) {
+                ForEach(sections: content) { section in
+                    VStack(alignment: .leading, spacing: 9) {
+                        if !section.header.isEmpty {
+                            section.header
+                                .font(.system(size: 13, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                        let firstRow = section.content.first?.id
+                        let shape = RoundedRectangle(cornerRadius: 6)
+                        VStack(spacing: 0) {
+                            ForEach(section.content) { row in
+                                row.frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .overlay(alignment: .top) {
+                                        if row.id != firstRow { Divider().padding(.horizontal, 10) }
+                                    }
+                            }
+                        }
+                        .background(Color.primary.opacity(0.032), in: shape)
+                        .overlay {
+                            shape.strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5).allowsHitTesting(
+                                false)
+                        }
+                        if !section.footer.isEmpty {
+                            section.footer.font(.caption).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 22)
+        }
+        .font(.system(size: 13))
+    }
+}
+
+@MainActor
 struct GeneralSettingsPage: View {
     let state: AppState
     @Binding var draft: AppSettings
@@ -69,32 +116,30 @@ struct GeneralSettingsPage: View {
     var body: some View {
         let lang = state.language
         let en = lang == .english
-        Form {
+        GroupedSettingsScroll {
             Section(state.tr("启动", "Startup")) {
-                Toggle(state.tr("登录时自动启动", "Launch at Login"), isOn: $draft.general.launchAtLogin)
-                    .frame(height: SettingsFormMetrics.rowContentHeight)
+                HelpToggleRow(
+                    title: state.tr("登录时自动启动", "Launch at Login"), isOn: $draft.general.launchAtLogin
+                )
             }
 
             Section(state.tr("外观", "Appearance")) {
-                Picker(state.tr("主题外观", "Appearance"), selection: $draft.general.appearance) {
+                settingPicker(state.tr("主题外观", "Appearance"), selection: $draft.general.appearance) {
                     Text(state.tr("跟随系统", "Follow System")).tag(AppearanceMode.system)
                     Text(state.tr("浅色", "Light")).tag(AppearanceMode.light)
                     Text(state.tr("深色", "Dark")).tag(AppearanceMode.dark)
                 }
-                .frame(height: SettingsFormMetrics.rowContentHeight)
 
-                Picker(state.tr("显示语言", "Language"), selection: $draft.general.language) {
+                settingPicker(state.tr("显示语言", "Language"), selection: $draft.general.language) {
                     Text("简体中文").tag(AppLanguage.simplifiedChinese)
                     Text("English").tag(AppLanguage.english)
                 }
-                .frame(height: SettingsFormMetrics.rowContentHeight)
 
-                Picker(state.tr("菜单栏显示", "Menu Bar Display"), selection: $draft.general.menuDisplay) {
+                settingPicker(state.tr("菜单栏显示", "Menu Bar Display"), selection: $draft.general.menuDisplay) {
                     Text(state.tr("图标与网速", "Icon & Speed")).tag(MenuDisplayMode.iconAndSpeed)
                     Text(state.tr("仅图标", "Icon Only")).tag(MenuDisplayMode.iconOnly)
                     Text(state.tr("仅网速", "Speed Only")).tag(MenuDisplayMode.speedOnly)
                 }
-                .frame(height: SettingsFormMetrics.rowContentHeight)
             }
 
             Section {
@@ -127,21 +172,19 @@ struct GeneralSettingsPage: View {
 
             Section(state.tr("内核网络", "Core Network")) {
                 let hasAnyListener = draft.proxy.listeners.hasProxyListener
-                Toggle(state.tr("允许局域网连接", "Allow LAN"), isOn: $draft.proxy.allowLAN)
-                    .frame(height: SettingsFormMetrics.rowContentHeight)
-                    .disabled(!hasAnyListener && !draft.proxy.allowLAN)
-                    .help(
-                        hasAnyListener
-                            ? ""
-                            : state.tr("请先启用至少一个入站端口", "Enable at least one inbound listener port first"))
-                Toggle("IPv6", isOn: $draft.proxy.ipv6)
-                    .frame(height: SettingsFormMetrics.rowContentHeight)
-                Toggle(state.tr("TCP 并发连接", "TCP Concurrent"), isOn: $draft.proxy.tcpConcurrent)
-                    .frame(height: SettingsFormMetrics.rowContentHeight)
-                Picker(state.tr("内核日志级别", "Core Log Level"), selection: $draft.proxy.logLevel) {
+                HelpToggleRow(
+                    title: state.tr("允许局域网连接", "Allow LAN"), isOn: $draft.proxy.allowLAN,
+                    disabled: !hasAnyListener && !draft.proxy.allowLAN
+                )
+                .help(
+                    hasAnyListener
+                        ? ""
+                        : state.tr("请先启用至少一个入站端口", "Enable at least one inbound listener port first"))
+                HelpToggleRow(title: "IPv6", isOn: $draft.proxy.ipv6)
+                HelpToggleRow(title: state.tr("TCP 并发连接", "TCP Concurrent"), isOn: $draft.proxy.tcpConcurrent)
+                settingPicker(state.tr("内核日志级别", "Core Log Level"), selection: $draft.proxy.logLevel) {
                     ForEach(LogLevel.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
                 }
-                .frame(height: SettingsFormMetrics.rowContentHeight)
             }
 
             Section {
@@ -256,8 +299,19 @@ struct GeneralSettingsPage: View {
                     en: en)
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+    }
+
+    private func settingPicker<Value: Hashable, Options: View>(
+        _ title: String, selection: Binding<Value>, @ViewBuilder options: () -> Options
+    ) -> some View {
+        HStack {
+            Text(title).accessibilityHidden(true)
+            Spacer(minLength: 8)
+            Picker("", selection: selection, content: options)
+                .labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).fixedSize()
+                .accessibilityLabel(title)
+        }
+        .frame(height: SettingsFormMetrics.rowContentHeight)
     }
 
     private func syncLatencyURLError() {
@@ -301,7 +355,8 @@ struct HelpToggleRow: View {
                 }
             }
             Spacer(minLength: 8)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).fixedSize().disabled(disabled)
+            Toggle(title, isOn: $isOn)
+                .labelsHidden().toggleStyle(.switch).controlSize(.mini).fixedSize().disabled(disabled)
         }
         .frame(height: SettingsFormMetrics.rowContentHeight)
     }

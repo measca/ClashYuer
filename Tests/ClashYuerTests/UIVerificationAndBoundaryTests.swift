@@ -950,13 +950,14 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             !toastCtrl.hasRetainedPanelHierarchyForTesting, attempts: 30, intervalMS: 25)
         XCTAssertNil(toastContent)
 
-        wm.show(.core)
-        try await Task.sleep(for: .milliseconds(40))
-        weak let closedCoreController = wm.activeController(for: .core)
-        XCTAssertNotNil(closedCoreController)
-        closedCoreController?.close()
-        try await Task.sleep(for: .milliseconds(40))
-        XCTAssertNil(closedCoreController)
+        for kind in [FeatureWindowKind.core, .settings] {
+            wm.show(kind)
+            try await Task.sleep(for: .milliseconds(40))
+            weak let controller: FeatureWindowController? = try XCTUnwrap(wm.activeController(for: kind))
+            weak let host: NSView? = try XCTUnwrap(controller?.window?.contentView)
+            autoreleasepool { controller?.close() }
+            try await assertEventually(controller == nil && host == nil, attempts: 30, intervalMS: 25)
+        }
 
         await state.shutdown()
     }

@@ -369,11 +369,7 @@ struct SettingsWindowView: View {
         }
         .frame(maxHeight: .infinity)
         .background {
-            if #available(macOS 26.0, *) {
-                sidebarCardBackground(ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true))
-            } else {
-                sidebarCardBackground(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+            sidebarCardBackground(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(.leading, 8)
         .padding(.vertical, 8)
