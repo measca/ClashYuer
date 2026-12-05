@@ -95,35 +95,35 @@ struct NetworkDashboardHeroCard: View {
         let running = state.isCoreVisuallyActive
         let failure = coreFailureMessage
 
-        ZStack(alignment: .bottom) {
+        VStack(alignment: .leading, spacing: 16) {
+            Group {
+                if subscriptions.isEmpty {
+                    emptySubscriptionHeader(coreFailure: failure)
+                } else if let selected = state.selectedSubscription {
+                    selectedSubscriptionHeader(
+                        selected, isActive: isActive, running: running, coreFailure: failure)
+                } else {
+                    unselectedSubscriptionHeader(
+                        count: subscriptions.count, isActive: isActive, running: running,
+                        coreFailure: failure)
+                }
+            }
+
+            HeroTelemetryMetricsStrip(
+                state: state, running: running, emeraldColor: emeraldColor)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 11)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
             HeroSpectrumOverlay(
                 state: state, isRunning: running, emerald: emeraldColor,
                 accent: AppTheme.accent(for: colorScheme)
             )
             .allowsHitTesting(false)
-
-            VStack(alignment: .leading, spacing: 16) {
-                Group {
-                    if subscriptions.isEmpty {
-                        emptySubscriptionHeader(coreFailure: failure)
-                    } else if let selected = state.selectedSubscription {
-                        selectedSubscriptionHeader(
-                            selected, isActive: isActive, running: running, coreFailure: failure)
-                    } else {
-                        unselectedSubscriptionHeader(
-                            count: subscriptions.count, isActive: isActive, running: running,
-                            coreFailure: failure)
-                    }
-                }
-
-                HeroTelemetryMetricsStrip(
-                    state: state, running: running, emeraldColor: emeraldColor)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 11)
-            .padding(.bottom, 14)
+            .accessibilityHidden(true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .onDisappear { refreshedSubIDs.cancelAll() }
     }
 
@@ -407,7 +407,7 @@ private struct HeroSpectrumOverlay: View {
     let accent: Color
 
     var body: some View {
-        AuroraSpectrumCanvas(
+        AuroraSpectrumView(
             history: state.telemetry.trafficHistory, isRunning: isRunning, emerald: emerald, accent: accent)
     }
 }
@@ -506,10 +506,13 @@ private struct SolidPieQuotaBadge: View {
     }
 }
 
-// MARK: - Full-Bleed Aurora Spectrum Waveform Canvas
+// MARK: - Full-Bleed Aurora Spectrum Waveform
 
 @MainActor
-private struct AuroraSpectrumCanvas: View {
+private struct AuroraSpectrumView: View {
+    private static let slotCount = 32
+    private static let topFraction: CGFloat = 0.46
+
     let history: [TrafficSample]
     let isRunning: Bool
     let emerald: Color
@@ -517,99 +520,100 @@ private struct AuroraSpectrumCanvas: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Canvas { context, size in
-            let (w, h) = (size.width, size.height)
-            guard w > 12, h > 24 else { return }
-
-            let topY = h * 0.46
-            let baselineY = h - 2
-            let drawH = max(8, baselineY - topY)
-            let totalSlots = 32
-            let sliceStart = max(0, history.count - totalSlots)
-            let sampleCount = history.count - sliceStart
-            var peak: Int64 = 0
-            for idx in sliceStart..<history.count {
-                peak = max(peak, history[idx].downloadBytesPerSec, history[idx].uploadBytesPerSec)
-            }
-
-            guard isRunning, sampleCount >= 2, peak > 0 else {
-                let horizonY = h - 3
-                let tint = isRunning ? emerald : Color.secondary
-                var horizon = Path()
-                horizon.move(to: CGPoint(x: 0, y: horizonY))
-                horizon.addCurve(
-                    to: CGPoint(x: w, y: horizonY),
-                    control1: CGPoint(x: w * 0.34, y: horizonY - 2.0),
-                    control2: CGPoint(x: w * 0.68, y: horizonY + 1.4))
-                context.stroke(
-                    horizon,
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: tint.opacity(isRunning ? 0.24 : 0.08), location: 0.22),
-                            .init(color: tint.opacity(isRunning ? 0.48 : 0.14), location: 0.78),
-                            .init(color: .clear, location: 1.0),
-                        ]),
-                        startPoint: CGPoint(x: 0, y: horizonY), endPoint: CGPoint(x: w, y: horizonY)),
-                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
-                return
-            }
-
-            let scaleMax = Double(max(peak, 2048)) * 1.18
-            let paddedCount = totalSlots - sampleCount
-            let denom = CGFloat(totalSlots - 1)
-
-            func samplePoint(slot: Int, extract: (TrafficSample) -> Int64) -> CGPoint {
-                let val: Int64 = slot < paddedCount ? 0 : extract(history[sliceStart + (slot - paddedCount)])
-                let norm = min(1.0, max(0.0, Double(max(0, val)) / scaleMax))
-                return CGPoint(x: CGFloat(slot) / denom * w, y: baselineY - CGFloat(sqrt(norm)) * drawH)
-            }
-
-            func drawSeries(
-                extract: (TrafficSample) -> Int64, color: Color, lineWidth: CGFloat,
-                fillTopOpacity: Double
-            ) {
-                let first = samplePoint(slot: 0, extract: extract)
-                var prev = first
-                var line = Path()
-                line.move(to: first)
-                for i in 1..<totalSlots {
-                    let curr = samplePoint(slot: i, extract: extract)
-                    let mid = CGPoint(x: (prev.x + curr.x) * 0.5, y: (prev.y + curr.y) * 0.5)
-                    if i == 1 { line.addLine(to: mid) } else { line.addQuadCurve(to: mid, control: prev) }
-                    if i == totalSlots - 1 { line.addLine(to: curr) }
-                    prev = curr
+        // Shape views avoid initializing the separate Canvas rendering path for these short curves.
+        GeometryReader { geometry in
+            let size = geometry.size
+            if size.width > 12, size.height > 24 {
+                let samples = history.suffix(Self.slotCount)
+                let peak = samples.reduce(Int64(0)) { max($0, $1.downloadBytesPerSec, $1.uploadBytesPerSec) }
+                if isRunning, samples.count >= 2, peak > 0 {
+                    let scale = Double(max(peak, 2048)) * 1.18
+                    ZStack {
+                        series(
+                            in: size, samples: samples, scale: scale, rate: \.uploadBytesPerSec,
+                            color: accent, lineWidth: 1.15, fillOpacity: colorScheme == .dark ? 0.11 : 0.08)
+                        series(
+                            in: size, samples: samples, scale: scale, rate: \.downloadBytesPerSec,
+                            color: emerald, lineWidth: 1.5, fillOpacity: colorScheme == .dark ? 0.18 : 0.14)
+                    }
+                } else {
+                    horizon(in: size)
                 }
-                let last = prev
-                var area = line
-                area.addLine(to: CGPoint(x: last.x, y: h))
-                area.addLine(to: CGPoint(x: first.x, y: h))
-                area.closeSubpath()
-
-                context.fill(
-                    area,
-                    with: .linearGradient(
-                        Gradient(colors: [color.opacity(fillTopOpacity), .clear]),
-                        startPoint: CGPoint(x: 0, y: topY), endPoint: CGPoint(x: 0, y: h)))
-                context.stroke(
-                    line,
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: color.opacity(0.08), location: 0.0),
-                            .init(color: color.opacity(0.55), location: 0.55),
-                            .init(color: color.opacity(0.84), location: 0.94),
-                            .init(color: color.opacity(0.45), location: 1.0),
-                        ]),
-                        startPoint: .zero, endPoint: CGPoint(x: w, y: 0)),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
             }
+        }
+    }
 
-            drawSeries(
-                extract: { $0.uploadBytesPerSec }, color: accent, lineWidth: 1.15,
-                fillTopOpacity: colorScheme == .dark ? 0.11 : 0.08)
-            drawSeries(
-                extract: { $0.downloadBytesPerSec }, color: emerald, lineWidth: 1.5,
-                fillTopOpacity: colorScheme == .dark ? 0.18 : 0.14)
+    private func horizon(in size: CGSize) -> some View {
+        let y = size.height - 3
+        let tint = isRunning ? emerald : Color.secondary
+        let path = Path { path in
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addCurve(
+                to: CGPoint(x: size.width, y: y),
+                control1: CGPoint(x: size.width * 0.34, y: y - 2),
+                control2: CGPoint(x: size.width * 0.68, y: y + 1.4))
+        }
+        return path.stroke(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: tint.opacity(isRunning ? 0.24 : 0.08), location: 0.22),
+                    .init(color: tint.opacity(isRunning ? 0.48 : 0.14), location: 0.78),
+                    .init(color: .clear, location: 1),
+                ], startPoint: .leading, endPoint: .trailing),
+            style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+    }
+
+    private func series(
+        in size: CGSize, samples: ArraySlice<TrafficSample>, scale: Double,
+        rate: KeyPath<TrafficSample, Int64>, color: Color, lineWidth: CGFloat, fillOpacity: Double
+    ) -> some View {
+        let baseline = size.height - 2
+        let drawHeight = max(8, baseline - size.height * Self.topFraction)
+        let slotWidth = size.width / CGFloat(Self.slotCount - 1)
+        let firstIndex = samples.endIndex - Self.slotCount
+
+        func point(at slot: Int) -> CGPoint {
+            let index = firstIndex + slot
+            let value = index < samples.startIndex ? 0 : samples[index][keyPath: rate]
+            let normalized = min(1.0, Double(max(0, value)) / scale)
+            return CGPoint(x: CGFloat(slot) * slotWidth, y: baseline - CGFloat(sqrt(normalized)) * drawHeight)
+        }
+
+        let line = Path { path in
+            var previous = point(at: 0)
+            path.move(to: previous)
+            for slot in 1..<Self.slotCount {
+                let next = point(at: slot)
+                let middle = CGPoint(x: (previous.x + next.x) * 0.5, y: (previous.y + next.y) * 0.5)
+                if slot == 1 {
+                    path.addLine(to: middle)
+                } else {
+                    path.addQuadCurve(to: middle, control: previous)
+                }
+                previous = next
+            }
+            path.addLine(to: previous)
+        }
+        var area = line
+        area.addLine(to: CGPoint(x: size.width, y: size.height))
+        area.addLine(to: CGPoint(x: 0, y: size.height))
+        area.closeSubpath()
+
+        return ZStack {
+            area.fill(
+                LinearGradient(
+                    colors: [color.opacity(fillOpacity), .clear],
+                    startPoint: UnitPoint(x: 0, y: Self.topFraction), endPoint: .bottomLeading))
+            line.stroke(
+                LinearGradient(
+                    stops: [
+                        .init(color: color.opacity(0.08), location: 0),
+                        .init(color: color.opacity(0.55), location: 0.55),
+                        .init(color: color.opacity(0.84), location: 0.94),
+                        .init(color: color.opacity(0.45), location: 1),
+                    ], startPoint: .leading, endPoint: .trailing),
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
         }
     }
 }

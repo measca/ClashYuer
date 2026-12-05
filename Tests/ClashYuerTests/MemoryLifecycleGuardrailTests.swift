@@ -323,6 +323,17 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         XCTAssertTrue(statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting)
 
         let height = try XCTUnwrap(statusBar.activePopoverWindowFrame?.height)
+        let waveformSamples: [TrafficSample] = [
+            .zero,
+            TrafficSample(uploadBytesPerSec: 4096, downloadBytesPerSec: 65_536),
+            TrafficSample(uploadBytesPerSec: 32_768, downloadBytesPerSec: 8192),
+        ]
+        for sample in waveformSamples {
+            state.telemetry.ingestTrafficSample(sample)
+            drainMainRunLoop(iterations: 2)
+        }
+        XCTAssertEqual(state.telemetry.trafficHistory.suffix(waveformSamples.count), waveformSamples[...])
+
         state.refreshingSubscriptionIDs.insert(sub.id)
         state.handleCoreStateChange(.starting)
         drainMainRunLoop()
