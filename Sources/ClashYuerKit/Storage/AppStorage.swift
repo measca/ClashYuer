@@ -208,7 +208,9 @@ final class AppStorage: @unchecked Sendable {
                     data: normalized, recoveryNotice: notices.isEmpty ? nil : notices.joined(separator: "\n"))
             }
 
-            func recoverFromBackup(_ problem: String? = nil, protectPrimary: Bool = false) -> LoadedState {
+            func recoverFromBackup(
+                _ problem: String? = nil, protectPrimary: Bool = false, initializeIfMissing: Bool = false
+            ) -> LoadedState {
                 if let problem { notices.append(problem) }
                 var recovered = PersistedData()
                 var protect = protectPrimary
@@ -221,7 +223,14 @@ final class AppStorage: @unchecked Sendable {
                         notices.append("Could not decode state.json.bak. Loaded default settings.")
                     }
                 } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                    if problem != nil { notices.append("No backup found. Loaded default settings.") }
+                    if initializeIfMissing {
+                        recovered.settings.proxy.listeners.mixed.number = 37890
+                        recovered.settings.proxy.listeners.http.number = 37891
+                        recovered.settings.proxy.listeners.socks.number = 37892
+                        recovered.settings.controller.port = 37893
+                    } else if problem != nil {
+                        notices.append("No backup found. Loaded default settings.")
+                    }
                 } catch {
                     protect = true
                     notices.append(
@@ -238,7 +247,7 @@ final class AppStorage: @unchecked Sendable {
             let primaryData: Data
             do { primaryData = try Data(contentsOf: stateFileURL) } catch let error as CocoaError
                 where error.code == .fileReadNoSuchFile
-            { return recoverFromBackup() } catch {
+            { return recoverFromBackup(initializeIfMissing: true) } catch {
                 return recoverFromBackup(
                     "Could not read state.json: \(error.localizedDescription)", protectPrimary: true)
             }

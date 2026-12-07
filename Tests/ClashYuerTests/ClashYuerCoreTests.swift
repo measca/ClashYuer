@@ -11,15 +11,16 @@ import XCTest
 final class ClashYuerCoreTests: XCTestCase {
     func testStorageSavePermissionsCorruptRecoveryAndInlineCleanup() throws {
         let storage = makeTempStorage()
-        var state = storage.loadStateWithNotice().data
+        _ = storage.loadStateWithNotice()
+        var state = try JSONDecoder().decode(PersistedData.self, from: Data(contentsOf: storage.stateFileURL))
         XCTAssertFalse(state.settings.controller.secret.isEmpty)
+        let ports = state.settings.proxy.listeners
+        XCTAssertEqual([ports.mixed.number, ports.http.number, ports.socks.number], [37890, 37891, 37892])
+        XCTAssertEqual(state.settings.controller.port, 37893)
 
         state.settings.proxy.listeners.mixed.number = 7899
-        let sub = Subscription(
-            name: "Test Sub", kind: .local, inlineOverrideYAML: "mode: direct\n",
-            selectedNodes: ["Proxy": "HK-01"])
+        let sub = Subscription(name: "Test Sub", kind: .local, inlineOverrideYAML: "mode: direct\n")
         state.subscriptions = [sub]
-        state.selectedSubscriptionID = sub.id
         try storage.saveState(state)
 
         state.settings.proxy.allowLAN = true
@@ -35,7 +36,6 @@ final class ClashYuerCoreTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(attributes[.posixPermissions] as? NSNumber).intValue & 0o777, 0o600)
         }
 
-        // Corrupt primary state.json -> preserves state.corrupt-*.json, recovers from .bak, and keeps .bak intact
         try Data("{corrupt-json-snapshot".utf8).write(to: storage.stateFileURL)
         let recovered = storage.loadStateWithNotice()
         XCTAssertNotNil(recovered.recoveryNotice)
