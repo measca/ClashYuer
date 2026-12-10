@@ -86,33 +86,20 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         try await assertEventually(state.coreState == .stopped)
 
         state.settings.general.language = .english
-        let menuEN = controller.buildContextMenu()
         XCTAssertEqual(
-            menuEN.items.filter { !$0.isSeparatorItem }.map(\.title),
+            controller.buildContextMenu().items.filter { !$0.isSeparatorItem }.map(\.title),
             [
                 "Routing", "Connections", "Logs", "Subscriptions", "Settings", "Copy Terminal Proxy Command",
                 "Clear Cache", "Core", "Start Core", "Quit",
             ])
         state.settings.general.language = .simplifiedChinese
 
-        func running(tun: Bool) -> CoreRunState {
-            .running(
-                RunningCoreInfo(
-                    pid: 9999, engineID: "mihomo", installationID: UUID(), subscriptionID: UUID(),
-                    compiledSHA256: "abc", hotPatchBaseSHA256: "abc", version: "v1.19.34",
-                    endpoint: .init(host: "127.0.0.1", port: 9090, secret: "s"),
-                    listeners: ListenerSettings(), tunEnabled: tun, tunDeviceName: tun ? "utun1989" : nil,
-                    autoDNSAllowed: tun, tunDNSServers: tun ? ["198.18.0.2"] : [],
-                    observedConfig: .init(
-                        mode: .rule, tunEnabled: tun, allowLAN: false, ipv6: true,
-                        logLevel: .info, mixedPort: 7890, httpPort: 0, socksPort: 0)))
-        }
         let iconCases: [(CoreRunState, Bool, String)] = [
             (.stopped, false, "ClashYuerStopped"),
-            (running(tun: false), false, "ClashYuerIdle"),
-            (running(tun: false), true, "ClashYuerRunning"),
-            (running(tun: true), false, "ClashYuerTun"),
-            (running(tun: true), true, "ClashYuerTunProxy"),
+            (.running(.testFixture()), false, "ClashYuerIdle"),
+            (.running(.testFixture()), true, "ClashYuerRunning"),
+            (.running(.testFixture(tunEnabled: true)), false, "ClashYuerTun"),
+            (.running(.testFixture(tunEnabled: true)), true, "ClashYuerTunProxy"),
         ]
         for (core, proxy, name) in iconCases {
             XCTAssertEqual(
@@ -147,9 +134,8 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertIdentical(requestedWindow(), settingsWin)
         let sheet = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
         let actions = settingsController.headerActions
-        let host = NSHostingView(
-            rootView: SourceCreationSheet(state: state, mode: .yaml).environment(
-                \.featureWindowActions, actions))
+        let creationSheet = SourceCreationSheet(state: state, mode: .yaml)
+        let host = NSHostingView(rootView: creationSheet.environment(\.featureWindowActions, actions))
         sheet.contentView = host
         settingsWin.beginSheet(sheet, completionHandler: nil)
         host.layoutSubtreeIfNeeded()
@@ -208,9 +194,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             XCTAssertEqual(closedController?.window?.isVisible, true)
             closedController?.window?.close()
         }
-        for _ in 0..<15 {
-            autoreleasepool { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
-        }
+        drainMainRunLoop(iterations: 15, sliceSeconds: 0.02)
         XCTAssertNil(closedController, "Closing FeatureWindow must deallocate FeatureWindowController")
         XCTAssertEqual(wm.effectiveActivationPolicy, .accessory)
 
@@ -625,9 +609,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             hostWin.close()
         }
         for _ in 0..<24 where weakEditor != nil || weakStorage != nil || weakUndo != nil {
-            autoreleasepool {
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
-            }
+            drainMainRunLoop(iterations: 1, sliceSeconds: 0.03)
         }
         XCTAssertNil(weakUndo)
         XCTAssertNil(weakStorage)

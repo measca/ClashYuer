@@ -13,12 +13,7 @@ private final class PresentationDriver {
     var isPresented = false
 }
 
-/// Framework-level memory & UI hosting lifecycle guardrails.
-///
-/// These tests enforce real ARC object deallocation (`weak == nil`), bounded `phys_footprint` across
-/// repeated UI open/close cycles, and static source-code invariants so future changes cannot silently
-/// reintroduce offscreen SwiftUI `AttributeGraph` retention, `ContextMenuResponder` retain cycles,
-/// `NSGlassView` surface leaks, or 1 MB default `DispatchIO` buffers.
+/// Checks deterministic ARC teardown, bounded `phys_footprint` across UI cycles, and source guardrails.
 final class MemoryLifecycleGuardrailTests: XCTestCase {
     private final class LifetimeCanary {}
 
@@ -143,15 +138,6 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     @MainActor
     private func withMainAutoreleasePool(_ body: @MainActor () -> Void) {
         autoreleasepool { MainActor.assumeIsolated { body() } }
-    }
-
-    @MainActor
-    private func drainMainRunLoop(iterations: Int = 6, sliceSeconds: TimeInterval = 0.015) {
-        for _ in 0..<iterations {
-            autoreleasepool {
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: sliceSeconds))
-            }
-        }
     }
 
     // MARK: - 1. ReusablePopoverHostShell True ARC Deallocation While Preserving NSPopover Shell

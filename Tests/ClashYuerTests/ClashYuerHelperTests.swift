@@ -504,15 +504,7 @@ final class ClashYuerHelperTests: XCTestCase {
     func testNetworkBindingRefreshCoalescesOnlyMatchingRequests() async throws {
         let sc = MockSCNetwork()
         let manager = SystemNetworkManager(proxyPreferences: sc)
-        let info = RunningCoreInfo(
-            pid: 9999, engineID: "mihomo", installationID: UUID(), subscriptionID: UUID(),
-            compiledSHA256: "abc", hotPatchBaseSHA256: "abc", version: "1",
-            endpoint: .init(host: "127.0.0.1", port: 9090, secret: ""),
-            listeners: .init(), tunEnabled: false, tunDeviceName: nil,
-            autoDNSAllowed: false, tunDNSServers: [],
-            observedConfig: .init(
-                mode: .rule, tunEnabled: false, allowLAN: false, ipv6: false,
-                logLevel: .info, mixedPort: 7890, httpPort: 0, socksPort: 0))
+        let info = RunningCoreInfo.testFixture()
         var settings = AppSettings()
         settings.systemProxy.enabled = true
         for _ in 0..<2 { await manager.reapplyActiveBindings(for: info, settings: settings) }

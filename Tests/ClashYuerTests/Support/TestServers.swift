@@ -6,6 +6,20 @@ import XCTest
 
 @testable import ClashYuerKit
 
+extension RunningCoreInfo {
+    static func testFixture(tunEnabled: Bool = false) -> Self {
+        .init(
+            pid: 9999, engineID: "mihomo", installationID: UUID(), subscriptionID: UUID(),
+            compiledSHA256: "abc", hotPatchBaseSHA256: "abc", version: "v1.19.34",
+            endpoint: .init(host: "127.0.0.1", port: 9090, secret: ""),
+            listeners: .init(), tunEnabled: tunEnabled, tunDeviceName: tunEnabled ? "utun1989" : nil,
+            autoDNSAllowed: tunEnabled, tunDNSServers: tunEnabled ? ["198.18.0.2"] : [],
+            observedConfig: .init(
+                mode: .rule, tunEnabled: tunEnabled, allowLAN: false, ipv6: false,
+                logLevel: .info, mixedPort: 7890, httpPort: 0, socksPort: 0))
+    }
+}
+
 extension XCTestCase {
     // Unlike XCTest's autoclosure, an evaluated argument can contain an async call.
     func expectEqual<T: Equatable>(
@@ -44,6 +58,13 @@ extension XCTestCase {
             .appendingPathComponent("clashyuer-\(type(of: self))-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return ClashYuerKit.AppStorage(rootURL: dir, saveQueueTarget: writes)
+    }
+}
+
+@MainActor
+func drainMainRunLoop(iterations: Int = 6, sliceSeconds: TimeInterval = 0.015) {
+    for _ in 0..<iterations {
+        autoreleasepool { RunLoop.main.run(until: Date(timeIntervalSinceNow: sliceSeconds)) }
     }
 }
 
