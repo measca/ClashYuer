@@ -358,8 +358,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         let tracker = DismantleTracker()
 
         withMainAutoreleasePool {
-            let view = tracker.makeContent(state: state)
-            let host = NSHostingView(rootView: AnyView(view))
+            let host = NSHostingView(rootView: AnyView(tracker.makeContent(state: state)))
             retainedWindow.contentView = host
             host.layoutSubtreeIfNeeded()
             retainedWindow.displayIfNeeded()
@@ -367,9 +366,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         drainMainRunLoop()
         tracker.assertMounted()
 
-        withMainAutoreleasePool {
-            SwiftUIHostLifecycle.tearDownWindowContent(of: retainedWindow)
-        }
+        withMainAutoreleasePool { SwiftUIHostLifecycle.tearDownWindowContent(of: retainedWindow) }
         drainMainRunLoop(iterations: 10)
 
         tracker.assertReleased()
@@ -379,7 +376,10 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         var liveObjectCounts: [FeatureWindowKind: () -> Int] = [:]
         withMainAutoreleasePool {
             for kind in FeatureWindowKind.allCases {
-                wm.show(kind)
+                switch kind {
+                case .settings: wm.showSettings(tab: .resources)
+                default: wm.show(kind)
+                }
                 let controller = wm.activeController(for: kind)
                 let window = controller?.window
                 let host = window?.contentView

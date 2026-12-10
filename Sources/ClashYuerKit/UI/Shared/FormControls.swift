@@ -101,11 +101,14 @@ enum NativeSheetGeometry {
 
 @MainActor
 struct SettingsActionRowStyle: ButtonStyle {
+    static let formInset: CGFloat = 10
     var first = false
     var last = false
+    var compensatesFormInsets = true
 
     func makeBody(configuration: Configuration) -> some View {
         Face(configuration: configuration, first: first, last: last)
+            .padding(compensatesFormInsets ? -Self.formInset : 0)
     }
 
     private struct Face: View {
@@ -126,7 +129,7 @@ struct SettingsActionRowStyle: ButtonStyle {
             let hot = enabled && (hovered || pressed)
             configuration.label
                 .foregroundStyle(enabled ? .primary : .secondary)
-                .padding(10)
+                .padding(SettingsActionRowStyle.formInset)
                 .background(
                     hot ? AppTheme.hoverRowFill(for: colorScheme, pressed: pressed) : .clear, in: shape
                 )
@@ -134,7 +137,6 @@ struct SettingsActionRowStyle: ButtonStyle {
                 .opacity(enabled ? 1 : 0.48)
                 .onHover { hovered = $0 }
                 .focusEffectDisabled()
-                .padding(-10)
         }
     }
 }
@@ -357,7 +359,11 @@ struct GEOAddressRow: View {
                 }
                 .frame(height: SettingsFormMetrics.rowContentHeight)
             }
-            .buttonStyle(SettingsActionRowStyle(first: first, last: last && !expanded))
+            .buttonStyle(
+                SettingsActionRowStyle(first: first, last: last && !expanded, compensatesFormInsets: false)
+            )
+            // Apply the Form inset outside the button so its full highlight stays clickable.
+            .padding(-SettingsActionRowStyle.formInset)
 
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
