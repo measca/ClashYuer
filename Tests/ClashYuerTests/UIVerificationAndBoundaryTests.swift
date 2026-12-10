@@ -55,7 +55,9 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(atPath: storage.subscriptionsDir.path).count, 1)
         state.selectedSubscriptionID = savedSub.id
         state.data.subscriptions.append(
-            Subscription(name: "机场订阅 B", kind: .remote, url: URL(string: "https://example.com/sub.yaml")))
+            Subscription(
+                name: "机场订阅 B", kind: .remote, url: URL(string: "https://example.com/sub.yaml"),
+                usage: .init(neverExpires: true)))
         state.saveData()
 
         let wm = WindowManager(state: state)
@@ -111,8 +113,9 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(startingBoth.alpha, 1.0)
 
         let subMenu = SubscriptionMenuController().buildMenu(state: state)
-        XCTAssertEqual(subMenu.items.count, 2)
-        XCTAssertNotNil(subMenu.items.first?.view as? SubscriptionMenuItemView)
+        XCTAssertEqual(
+            subMenu.items.compactMap { $0.view?.accessibilityLabel() },
+            ["本地订阅 A, 本地配置", "机场订阅 B, 长期有效, 已用 0 B"])
 
         app.setActivationPolicy(.accessory)
         let requestedWindow = { app.isActive ? app.keyWindow : wm.takeRequestedFocusWindow() }

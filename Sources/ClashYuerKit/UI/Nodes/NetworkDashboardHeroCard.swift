@@ -157,7 +157,7 @@ struct NetworkDashboardHeroCard: View {
     }
 
     private func subscriptionSwitcherButton<Leading: View>(
-        title: String, isActive: Bool, leadingOffset: CGFloat,
+        title: String, expiryTag: SubscriptionExpiryTag? = nil, isActive: Bool, leadingOffset: CGFloat,
         @ViewBuilder leading: () -> Leading
     ) -> some View {
         let accent = AppTheme.accent(for: colorScheme)
@@ -170,10 +170,26 @@ struct NetworkDashboardHeroCard: View {
                 leading()
                 Text(title)
                     .font(.system(size: 13.5, weight: .bold)).foregroundStyle(.primary)
-                    .lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                    .lineLimit(1).truncationMode(.middle)
+                if let expiryTag {
+                    Text(expiryTag.text)
+                        .font(Font(SubscriptionExpiryTag.font))
+                        .foregroundStyle(Color(nsColor: expiryTag.color))
+                        .padding(.horizontal, SubscriptionExpiryTag.horizontalPadding)
+                        .frame(height: SubscriptionExpiryTag.height)
+                        .background(
+                            Color(
+                                nsColor: expiryTag.color.withAlphaComponent(SubscriptionExpiryTag.fillOpacity)
+                            ),
+                            in: Capsule()
+                        )
+                        .fixedSize().layoutPriority(1)
+                        .accessibilityLabel(expiryTag.accessibilityLabel)
+                }
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(highlighted ? accent : .secondary.opacity(0.65))
+                    .fixedSize().layoutPriority(1)
             }
             .padding(.horizontal, 8.5).padding(.vertical, 3.5)
             .background(
@@ -227,10 +243,15 @@ struct NetworkDashboardHeroCard: View {
         let remainingFrac: Double? =
             (sub.kind == .remote && !hasError)
             ? sub.usage.flatMap(SubscriptionDisplay.remainingFraction(for:)) : nil
+        let expiryTag =
+            sub.kind == .remote
+            ? SubscriptionDisplay.expiryTag(for: sub.usage, language: state.language) : nil
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                subscriptionSwitcherButton(title: sub.name, isActive: isActive, leadingOffset: -6) {
+                subscriptionSwitcherButton(
+                    title: sub.name, expiryTag: expiryTag, isActive: isActive, leadingOffset: -6
+                ) {
                     if let remainingFrac, let usage = sub.usage {
                         SolidPieQuotaBadge(
                             remainingFraction: remainingFrac, isRunning: running, emerald: emeraldColor
@@ -255,17 +276,12 @@ struct NetworkDashboardHeroCard: View {
                 if let error = displayError {
                     errorSubline(error)
                 } else if sub.kind == .remote, let usage = sub.usage {
-                    let expiry = SubscriptionDisplay.expiryInfo(for: usage.expireAt, english: en)
                     HStack(spacing: 4.5) {
                         Text(SubscriptionDisplay.usageText(for: usage, english: en))
                             .font(.system(size: 10, weight: .medium)).monospacedDigit()
                             .foregroundStyle(.secondary).lineLimit(1)
                         Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
                         AdaptiveRelativeUpdatedText(date: sub.updatedAt, english: en)
-                        Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
-                        Text(expiry.text)
-                            .font(.system(size: 10, weight: .medium)).monospacedDigit()
-                            .foregroundStyle(expiry.color).lineLimit(1)
                     }
                     .help(updatedTooltip(for: sub.updatedAt))
                 } else {

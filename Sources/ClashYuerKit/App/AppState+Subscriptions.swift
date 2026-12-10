@@ -440,7 +440,12 @@ extension AppState {
             ) { current, _ in
                 current.updatedAt = Date()
                 current.lastError = nil
-                if let usage = fetched.usage { current.usage = usage }
+                if let usage = fetched.usage {
+                    current.usage = usage
+                } else {
+                    current.usage?.expireAt = nil
+                    current.usage?.neverExpires = false
+                }
                 if let website = fetched.websiteURL { current.websiteURL = website }
                 if let interval = fetched.recommendedIntervalMinutes {
                     current.recommendedIntervalMinutes = interval

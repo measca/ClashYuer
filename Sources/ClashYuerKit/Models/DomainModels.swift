@@ -17,11 +17,12 @@ struct SubscriptionUsage: Equatable, Sendable {
     var downloadBytes: Int64 = 0
     var totalBytes: Int64 = 0
     var expireAt: Date? = nil
+    var neverExpires: Bool = false
 }
 
 extension SubscriptionUsage: Codable {
     private enum CodingKeys: String, CodingKey {
-        case uploadBytes, downloadBytes, totalBytes, expireAt
+        case uploadBytes, downloadBytes, totalBytes, expireAt, neverExpires
     }
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -29,7 +30,8 @@ extension SubscriptionUsage: Codable {
             uploadBytes: c.decodeOrDefault(.uploadBytes, default: 0),
             downloadBytes: c.decodeOrDefault(.downloadBytes, default: 0),
             totalBytes: c.decodeOrDefault(.totalBytes, default: 0),
-            expireAt: c.decodeOrDefault(.expireAt, default: nil))
+            expireAt: c.decodeOrDefault(.expireAt, default: nil),
+            neverExpires: c.decodeOrDefault(.neverExpires, default: false))
     }
 }
 

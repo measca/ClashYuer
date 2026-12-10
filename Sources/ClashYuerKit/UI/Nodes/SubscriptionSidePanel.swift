@@ -3,6 +3,23 @@ import SwiftUI
 
 // MARK: - Subscription Display Helpers
 
+struct SubscriptionExpiryTag {
+    static let height: CGFloat = 14
+    static let horizontalPadding: CGFloat = 5
+    static let spacing: CGFloat = 6
+    static let fillOpacity: CGFloat = 0.12
+    static var font: NSFont { .monospacedDigitSystemFont(ofSize: 9.5, weight: .medium) }
+
+    let text: String
+    let color: NSColor
+    var spokenText: String? = nil
+
+    var accessibilityLabel: String { spokenText ?? text }
+    var width: CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: Self.font]).width) + 2 * Self.horizontalPadding
+    }
+}
+
 enum SubscriptionDisplay {
     static func clampedUsedBytes(for usage: SubscriptionUsage) -> Int64 {
         let upload = max(0, usage.uploadBytes)
@@ -41,23 +58,29 @@ enum SubscriptionDisplay {
         return min(99, max(1, Int((rem * 100).rounded())))
     }
 
-    static func expiryInfo(for expireAt: Date?, english en: Bool, now: Date = Date()) -> (
-        text: String, color: Color
-    ) {
-        guard let expireAt else {
-            return (en ? "No Expiry" : "长期有效", .secondary)
+    static func expiryTag(
+        for usage: SubscriptionUsage?, language: AppLanguage, now: Date = Date()
+    ) -> SubscriptionExpiryTag? {
+        guard let usage else { return nil }
+        guard let expireAt = usage.expireAt else {
+            guard usage.neverExpires else { return nil }
+            return SubscriptionExpiryTag(
+                text: "∞", color: .secondaryLabelColor,
+                spokenText: L10n.tr(language, "长期有效", "No Expiry"))
         }
         let seconds = expireAt.timeIntervalSince(now)
+        guard seconds.isFinite else { return nil }
         if seconds <= 0 {
-            return (en ? "Expired" : "已过期", .red)
+            return SubscriptionExpiryTag(text: L10n.tr(language, "已过期", "Expired"), color: .systemRed)
         }
-        let days = Int(ceil(seconds / 86_400))
-        if days <= 7 {
-            let text = en ? "\(days)d left" : "剩 \(days) 天"
-            return (text, .orange)
-        }
-        let formatted = expireAt.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits))
-        return ((en ? "Exp " : "到期 ") + formatted, .secondary)
+        let day: TimeInterval = 86_400
+        guard let days = Int(exactly: (seconds / day).rounded(.down)) else { return nil }
+        let text =
+            days == 0
+            ? L10n.tr(language, "<1 天", "<1d left")
+            : L10n.tr(language, "剩 \(days) 天", "\(days)d left")
+        return SubscriptionExpiryTag(
+            text: text, color: seconds <= 7 * day ? .systemOrange : .secondaryLabelColor)
     }
 
     /// Integer-only relative elapsed time across 6 units (sec / min / hour / day / month / year).
@@ -144,7 +167,8 @@ final class SubscriptionMenuController {
 
     /// Builds a spacious native `NSMenu` with custom-padded `SubscriptionMenuItemView` rows.
     func buildMenu(state: AppState) -> NSMenu {
-        let en = state.language == .english
+        let language = state.language
+        let now = Date()
         let target = SubscriptionMenuTarget()
         nativeMenuTarget = target
 
@@ -156,28 +180,30 @@ final class SubscriptionMenuController {
         menu.appearance = appearance
 
         let selectedID = state.selectedSubscriptionID
-        let rowSpecs: [(sub: Subscription, subtitle: String, hasError: Bool, isSelected: Bool)] =
-            state.subscriptions.map { sub in
-                let trimmedErr = sub.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return (
-                    sub: sub,
-                    subtitle: Self.subtitle(for: sub, english: en),
-                    hasError: !trimmedErr.isEmpty,
-                    isSelected: sub.id == selectedID
-                )
-            }
+        let rowSpecs = state.subscriptions.map { sub in
+            let isRemote = sub.kind == .remote
+            let trimmedErr = sub.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (
+                id: sub.id, title: sub.name,
+                subtitle: Self.subtitle(for: sub, english: language == .english),
+                expiryTag: isRemote
+                    ? SubscriptionDisplay.expiryTag(for: sub.usage, language: language, now: now) : nil,
+                hasError: !trimmedErr.isEmpty,
+                isSelected: sub.id == selectedID
+            )
+        }
 
         let unifiedWidth = SubscriptionMenuItemView.preferredMenuWidth(
             items: rowSpecs.map {
-                (title: $0.sub.name, subtitle: $0.subtitle, isSelected: $0.isSelected)
+                (title: $0.title, subtitle: $0.subtitle, expiryTag: $0.expiryTag, isSelected: $0.isSelected)
             }
         )
         menu.minimumWidth = unifiedWidth
 
         for spec in rowSpecs {
-            let sub = spec.sub
+            let subID = spec.id
             let item = NSMenuItem(
-                title: sub.name,
+                title: spec.title,
                 action: #selector(SubscriptionMenuTarget.handle(_:)),
                 keyEquivalent: "")
             item.target = target
@@ -187,13 +213,14 @@ final class SubscriptionMenuController {
             target.handlers[ObjectIdentifier(item)] = { [weak target] in
                 guard target?.didTriggerSelection == false else { return }
                 target?.didTriggerSelection = true
-                if sub.id != selectedID {
-                    Task { await state.selectSubscription(sub.id) }
+                if subID != selectedID {
+                    Task { await state.selectSubscription(subID) }
                 }
             }
             let rowView = SubscriptionMenuItemView(
-                title: sub.name,
+                title: spec.title,
                 subtitle: spec.subtitle,
+                expiryTag: spec.expiryTag,
                 hasError: spec.hasError,
                 isSelected: spec.isSelected,
                 isEnabled: item.isEnabled,
@@ -288,7 +315,6 @@ final class SubscriptionMenuController {
                 if let remPct = SubscriptionDisplay.remainingPercent(for: usage) {
                     parts.append(en ? "\(remPct)% left" : "剩 \(remPct)%")
                 }
-                parts.append(SubscriptionDisplay.expiryInfo(for: usage.expireAt, english: en).text)
                 return parts.joined(separator: " · ")
             }
             let ago = SubscriptionDisplay.compactUpdatedAgoText(for: sub.updatedAt, english: en)
@@ -328,6 +354,7 @@ enum SubscriptionMenuMetrics {
 final class SubscriptionMenuItemView: NSView {
     let itemTitle: String
     let itemSubtitle: String
+    let expiryTag: SubscriptionExpiryTag?
     let hasError: Bool
     let isSelected: Bool
     let isItemEnabled: Bool
@@ -339,6 +366,7 @@ final class SubscriptionMenuItemView: NSView {
     init(
         title: String,
         subtitle: String,
+        expiryTag: SubscriptionExpiryTag?,
         hasError: Bool,
         isSelected: Bool,
         isEnabled: Bool,
@@ -346,6 +374,7 @@ final class SubscriptionMenuItemView: NSView {
     ) {
         self.itemTitle = title
         self.itemSubtitle = subtitle
+        self.expiryTag = expiryTag
         self.hasError = hasError
         self.isSelected = isSelected
         self.isItemEnabled = isEnabled
@@ -353,7 +382,8 @@ final class SubscriptionMenuItemView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
         setAccessibilityElement(true)
         setAccessibilityRole(.menuItem)
-        setAccessibilityLabel("\(title), \(subtitle)")
+        setAccessibilityLabel(
+            [title, expiryTag?.accessibilityLabel, subtitle].compactMap { $0 }.joined(separator: ", "))
     }
 
     @available(*, unavailable)
@@ -391,7 +421,7 @@ final class SubscriptionMenuItemView: NSView {
     }
 
     static func preferredMenuWidth(
-        items: [(title: String, subtitle: String, isSelected: Bool)]
+        items: [(title: String, subtitle: String, expiryTag: SubscriptionExpiryTag?, isSelected: Bool)]
     ) -> CGFloat {
         let subFont = subtitleFont()
         let chromeWidth =
@@ -409,7 +439,8 @@ final class SubscriptionMenuItemView: NSView {
             let sWidth = (item.subtitle as NSString).size(
                 withAttributes: [.font: subFont]
             ).width
-            widestText = max(widestText, tWidth, sWidth)
+            let tagWidth = item.expiryTag.map { $0.width + SubscriptionExpiryTag.spacing } ?? 0
+            widestText = max(widestText, tWidth + tagWidth, sWidth)
         }
         let proposed = ceil(chromeWidth + widestText)
         return min(
@@ -552,10 +583,24 @@ final class SubscriptionMenuItemView: NSView {
             .foregroundColor: titleColor,
             .paragraphStyle: paragraph,
         ]
+        let tagWidth = expiryTag?.width ?? 0
+        let titleWidth =
+            expiryTag == nil
+            ? textMaxWidth
+            : min(
+                ceil((itemTitle as NSString).size(withAttributes: titleAttrs).width),
+                max(0, textMaxWidth - tagWidth - SubscriptionExpiryTag.spacing))
         (itemTitle as NSString).draw(
-            in: NSRect(x: textX, y: textTopY, width: textMaxWidth, height: titleH),
+            in: NSRect(x: textX, y: textTopY, width: titleWidth, height: titleH),
             withAttributes: titleAttrs
         )
+        if let expiryTag {
+            let tagRect = NSRect(
+                x: textX + titleWidth + SubscriptionExpiryTag.spacing,
+                y: round(textTopY + (titleH - SubscriptionExpiryTag.height) / 2),
+                width: tagWidth, height: SubscriptionExpiryTag.height)
+            drawExpiryTag(expiryTag, in: tagRect, opacity: contentAlpha)
+        }
 
         let subtitleColor: NSColor
         if hasError {
@@ -583,5 +628,19 @@ final class SubscriptionMenuItemView: NSView {
             ),
             withAttributes: subAttrs
         )
+    }
+
+    private func drawExpiryTag(_ tag: SubscriptionExpiryTag, in rect: NSRect, opacity: CGFloat) {
+        let radius = rect.height / 2
+        tag.color.withAlphaComponent(SubscriptionExpiryTag.fillOpacity * opacity).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+
+        let font = SubscriptionExpiryTag.font
+        let textOrigin = NSPoint(
+            x: rect.minX + SubscriptionExpiryTag.horizontalPadding,
+            y: rect.minY + (rect.height - Self.lineHeight(for: font)) / 2)
+        let textColor = isItemEnabled ? tag.color : tag.color.withAlphaComponent(opacity)
+        (tag.text as NSString).draw(
+            at: textOrigin, withAttributes: [.font: font, .foregroundColor: textColor])
     }
 }

@@ -258,6 +258,8 @@ enum SourceFetcher {
             } else if let dbl = Double(raw), dbl.isFinite,
                 dbl >= 0, dbl < 9_223_372_036_854_775_808.0
             {
+                // A fractional timestamp must not truncate to the unlimited sentinel.
+                if key == "expire", dbl > 0, dbl < 1 { continue }
                 values[key] = Int64(dbl)
             }
         }
@@ -267,7 +269,8 @@ enum SourceFetcher {
             uploadBytes: max(0, values["upload"] ?? 0),
             downloadBytes: max(0, values["download"] ?? 0),
             totalBytes: max(0, values["total"] ?? 0),
-            expireAt: expire)
+            expireAt: expire,
+            neverExpires: values["expire"] == 0)
     }
 
     /// Splits RFC 6266 `Content-Disposition` parameters respecting quoted `;` and RFC 5987 `charset'lang'value` syntax.

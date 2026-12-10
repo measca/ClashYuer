@@ -27,6 +27,7 @@
       "name": "Old Sub",
       "kind": "remote",
       "url": "https://example.com/sub.yaml",
+      "usage": { "totalBytes": 10000 },
       "fixedIntervalEnabled": true,
       "autoUpdateIntervalMinutes": 120
     },

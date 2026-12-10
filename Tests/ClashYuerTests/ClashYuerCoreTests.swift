@@ -397,6 +397,7 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertEqual(loaded.data.settings.proxy.listeners.mixed.number, 7897)
         XCTAssertEqual(loaded.data.subscriptions.map(\.name), ["Old Sub"])
         XCTAssertEqual(loaded.data.subscriptions.first?.effectiveAutoUpdateIntervalMinutes, 120)
+        XCTAssertEqual(loaded.data.subscriptions.first?.usage, SubscriptionUsage(totalBytes: 10_000))
 
         let fields = HelperProxyFields(
             http: .init(enabled: true, host: "127.0.0.1", port: 7890), bypass: ["localhost"])
@@ -465,37 +466,40 @@ final class ClashYuerCoreTests: XCTestCase {
     }
 
     func testSourceFetcherHeadersUserAgentAndSSRFGuards() {
-        let usage = SourceFetcher.parseUsageHeader(
-            "upload=1024; download=2048; total=1048576; expire=1893456000")
-        XCTAssertEqual(usage?.uploadBytes, 1024)
-        XCTAssertEqual(usage?.downloadBytes, 2048)
+        let day = 86_400
+        let now = Date(timeIntervalSince1970: 1)
+        for (suffix, label) in [
+            ("", nil), ("; expire=invalid", nil), ("; expire=0.5", nil), ("; expire=0", "∞"),
+            ("; expire=1", "已过期"), ("; expire=\(day)", "<1 天"), ("; expire=\(day + 1)", "剩 1 天"),
+            ("; expire=\(147 * day)", "剩 146 天"),
+        ] {
+            let usage = SourceFetcher.parseUsageHeader("upload=1024; download=2048; total=1048576" + suffix)
+            XCTAssertEqual([usage?.uploadBytes, usage?.downloadBytes], [1024, 2048])
+            let tag = SubscriptionDisplay.expiryTag(for: usage, language: .simplifiedChinese, now: now)
+            XCTAssertEqual(tag?.text, label, suffix)
+        }
         XCTAssertNil(
             SourceFetcher.parseUsageHeader("upload=1e30; download=NaN; total=99999999999999999999999"))
 
         XCTAssertEqual(SourceFetcher.parseUpdateIntervalHeader("12"), 720)
         XCTAssertEqual(SourceFetcher.parseUpdateIntervalHeader("999999999999999999"), 43200)
         XCTAssertNil(SourceFetcher.parseWebsiteHeader("javascript:alert(1)"))
-        XCTAssertEqual(
-            SourceFetcher.parseSuggestedName(
-                "attachment; filename=\"fallback.yaml\"; filename*=UTF-8''%E4%B8%AD%E6%96%87.YAML"),
-            "中文")
-        XCTAssertEqual(
-            SourceFetcher.parseSuggestedName("attachment; filename=\"ClashPro.yaml\"; filename*=UTF-8''"),
-            "ClashPro")
+        let localizedFilename =
+            #"attachment; filename="fallback.yaml"; filename*=UTF-8''%E4%B8%AD%E6%96%87.YAML"#
+        XCTAssertEqual(SourceFetcher.parseSuggestedName(localizedFilename), "中文")
+        let fallbackFilename = #"attachment; filename="ClashPro.yaml"; filename*=UTF-8''"#
+        XCTAssertEqual(SourceFetcher.parseSuggestedName(fallbackFilename), "ClashPro")
 
         XCTAssertEqual(SourceFetcher.defaultUserAgent(coreVersion: nil), "clash.meta/v1.19 (ClashYuer)")
         XCTAssertEqual(
             SourceFetcher.defaultUserAgent(coreVersion: "v1.19.34"), "clash.meta/v1.19.34 (ClashYuer)")
-        XCTAssertEqual(
-            SourceFetcher.extractHTTPErrorDetail(from: Data(#"{"detail":"token expired"}"#.utf8)),
-            "token expired")
+        let errorBody = Data(#"{"detail":"token expired"}"#.utf8)
+        XCTAssertEqual(SourceFetcher.extractHTTPErrorDetail(from: errorBody), "token expired")
         XCTAssertNil(
             SourceFetcher.extractHTTPErrorDetail(from: Data("<!DOCTYPE html><html></html>".utf8)))
 
         let socksOnly = ListenerSettings(
-            mixed: .init(number: 7890, enabled: false),
-            http: .init(number: 7891, enabled: false),
-            socks: .init(number: 7892, enabled: true))
+            mixed: .init(enabled: false), socks: .init(number: 7892, enabled: true))
         let dict = SourceFetcher.resolvedProxyDictionary(
             proxyRoute: .currentCore, runningListeners: socksOnly)
         XCTAssertEqual(dict[kCFNetworkProxiesSOCKSPort as String] as? Int, 7892)
@@ -513,9 +517,8 @@ final class ClashYuerCoreTests: XCTestCase {
     @MainActor
     func testDisplayFormattingLocalizationSemVerAndCoreHelpers() async throws {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
-        let now = cal.date(
-            from: DateComponents(year: 2026, month: 11, day: 26, hour: 12, minute: 0, second: 0))!
+        cal.timeZone = .gmt
+        let now = Date(timeIntervalSinceReferenceDate: 0)
         XCTAssertEqual(
             SubscriptionDisplay.compactUpdatedAgoText(
                 for: now.addingTimeInterval(-119), english: false, now: now, calendar: cal), "1分钟前")
@@ -811,11 +814,7 @@ final class ClashYuerCoreTests: XCTestCase {
         let server = try await TestLoopbackHTTPServer.start()
         defer { server.stop() }
         let yamlV1 = MockMihomoBinary.subscription(nodes: ["HK-01", "JP-02"])
-        func serveCurrent(subscriptionUsage: String) {
-            server.setRoute(
-                "/sub.yaml", body: Data(yamlV1.utf8), headers: ["Subscription-Userinfo": subscriptionUsage])
-        }
-        serveCurrent(subscriptionUsage: "upload=100; download=200; total=10000")
+        server.setRoute("/sub.yaml", body: Data(yamlV1.utf8))
 
         let state = AppState(storage: storage)
         defer { Task { @MainActor in await state.shutdown() } }
@@ -830,7 +829,8 @@ final class ClashYuerCoreTests: XCTestCase {
         await state.proxySession.selectProxy(group: "Proxy", proxy: "JP-02")
 
         try? FileManager.default.removeItem(at: validateLogURL)
-        serveCurrent(subscriptionUsage: "upload=512; download=1024; total=10000")
+        let headers = ["Subscription-Userinfo": "upload=512; download=1024; total=10000; expire=0"]
+        server.setRoute("/sub.yaml", body: Data(yamlV1.utf8), headers: headers)
 
         let busyChanged = Mutex(false)
         withObservationTracking {
@@ -843,6 +843,7 @@ final class ClashYuerCoreTests: XCTestCase {
         XCTAssertFalse(busyChanged.withLock { $0 })
         XCTAssertEqual(state.coreState.runningInfo?.pid, initialPID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: validateLogURL.path))
+        XCTAssertEqual(storage.loadStateWithNotice().data.subscriptions.first?.usage?.neverExpires, true)
 
         state.telemetry.memory = MemorySample(inUseBytes: 70_000_000, limitBytes: nil)
         state.telemetry.ingestTrafficSample(TrafficSample(uploadBytesPerSec: 1024, downloadBytesPerSec: 4096))
@@ -875,6 +876,9 @@ final class ClashYuerCoreTests: XCTestCase {
         probe.active = false
         XCTAssertEqual(probe.invalidSamples, [])
         XCTAssertEqual(state.proxySession.groups.first { $0.name == "Proxy" }?.selected, "JP-02")
+        XCTAssertEqual(
+            state.selectedSubscription?.usage,
+            .init(uploadBytes: 512, downloadBytes: 1024, totalBytes: 10_000))
 
         state.settings.systemProxy.enabled = true
         state.subscriptions[0].autoUpdateEnabled = true

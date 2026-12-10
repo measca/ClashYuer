@@ -275,7 +275,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     func testRealStatusBarPopoverKeepsGroupsThroughRefreshAndReleasesContentOnClose() async throws {
         _ = NSApplication.shared
         let state = AppState(storage: makeTempStorage())
-        let sub = Subscription(name: "Sub", kind: .remote)
+        let sub = Subscription(name: "Sub", kind: .remote, usage: .init(neverExpires: true))
         let installation = CoreInstallation(version: "test", binaryPath: "", sha256: "")
         state.subscriptions = [sub]
         state.selectedSubscriptionID = sub.id
