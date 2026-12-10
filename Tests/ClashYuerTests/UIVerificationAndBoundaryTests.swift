@@ -54,11 +54,11 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(
             try FileManager.default.contentsOfDirectory(atPath: storage.subscriptionsDir.path).count, 1)
         state.selectedSubscriptionID = savedSub.id
-        state.data.subscriptions.append(
-            Subscription(
-                name: "机场订阅 B", kind: .remote, url: URL(string: "https://example.com/sub.yaml"),
-                usage: .init(neverExpires: true)))
-        state.saveData()
+        let server = try await TestLoopbackHTTPServer.start()
+        defer { server.stop() }
+        server.setRoute("/sub", body: Data(yaml.utf8), headers: ["Subscription-Userinfo": "expire=0"])
+        try await state.addRemoteSubscription(
+            name: "机场订阅 B", url: server.url(for: "/sub"), proxyRoute: .direct)
 
         let wm = WindowManager(state: state)
         let controller = StatusBarController(state: state, windows: wm, onQuit: {})
@@ -112,10 +112,21 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         XCTAssertEqual(startingBoth.name, "ClashYuerTunProxy")
         XCTAssertEqual(startingBoth.alpha, 1.0)
 
-        let subMenu = SubscriptionMenuController().buildMenu(state: state)
-        XCTAssertEqual(
-            subMenu.items.compactMap { $0.view?.accessibilityLabel() },
-            ["本地订阅 A, 本地配置", "机场订阅 B, 长期有效, 已用 0 B"])
+        server.setRoute("/sub", body: Data(yaml.utf8), headers: ["Subscription-Userinfo": "upload=512"])
+        weak var refreshIndicator: NSProgressIndicator?
+        try autoreleasepool {
+            let menuController = SubscriptionMenuController()
+            let items = menuController.buildMenu(state: state).items
+            XCTAssertEqual(
+                items.compactMap { $0.view?.accessibilityLabel() },
+                ["本地订阅 A, 本地配置", "机场订阅 B, 长期有效, 已用 0 B"])
+            XCTAssertEqual(items.compactMap { $0.view?.subviews.count }, [0, 1])
+            let row = try XCTUnwrap(items.last?.view)
+            try XCTUnwrap(firstView(NSButton.self, in: row)).performClick(nil)
+            refreshIndicator = try XCTUnwrap(firstView(NSProgressIndicator.self, in: row))
+        }
+        try await assertEventually(state.subscriptions.last?.usage?.uploadBytes == 512)
+        XCTAssertEqual(state.selectedSubscriptionID, savedSub.id)
 
         app.setActivationPolicy(.accessory)
         let requestedWindow = { app.isActive ? app.keyWindow : wm.takeRequestedFocusWindow() }
@@ -198,6 +209,7 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
             closedController?.window?.close()
         }
         drainMainRunLoop(iterations: 15, sliceSeconds: 0.02)
+        XCTAssertNil(refreshIndicator)
         XCTAssertNil(closedController, "Closing FeatureWindow must deallocate FeatureWindowController")
         XCTAssertEqual(wm.effectiveActivationPolicy, .accessory)
 

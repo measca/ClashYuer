@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 // MARK: - Subscription Display Helpers
@@ -160,7 +161,12 @@ final class SubscriptionMenuController {
     }
 
     func cancelTracking() {
-        activeMenu?.cancelTracking()
+        if let activeMenu {
+            activeMenu.cancelTracking()
+        } else {
+            isTracking = false
+        }
+        isOpen = false
         activeMenu = nil
         nativeMenuTarget = nil
     }
@@ -189,14 +195,17 @@ final class SubscriptionMenuController {
                 expiryTag: isRemote
                     ? SubscriptionDisplay.expiryTag(for: sub.usage, language: language, now: now) : nil,
                 hasError: !trimmedErr.isEmpty,
-                isSelected: sub.id == selectedID
+                isSelected: sub.id == selectedID,
+                canRefresh: isRemote && sub.url != nil
             )
         }
 
+        let reservesRefreshColumn = rowSpecs.contains { $0.canRefresh }
         let unifiedWidth = SubscriptionMenuItemView.preferredMenuWidth(
             items: rowSpecs.map {
                 (title: $0.title, subtitle: $0.subtitle, expiryTag: $0.expiryTag, isSelected: $0.isSelected)
-            }
+            },
+            reservesRefreshColumn: reservesRefreshColumn
         )
         menu.minimumWidth = unifiedWidth
 
@@ -210,13 +219,16 @@ final class SubscriptionMenuController {
             item.isEnabled = !state.isCoreLifecycleBusy
             item.state = spec.isSelected ? .on : .off
             item.subtitle = spec.subtitle
-            target.handlers[ObjectIdentifier(item)] = { [weak target] in
-                guard target?.didTriggerSelection == false else { return }
-                target?.didTriggerSelection = true
-                if subID != selectedID {
-                    Task { await state.selectSubscription(subID) }
-                }
+            item.representedObject = subID
+            target.handlers[ObjectIdentifier(item)] = { [weak state] in
+                guard subID != selectedID, let state else { return }
+                Task { await state.selectSubscription(subID) }
             }
+            let refreshButton =
+                spec.canRefresh
+                ? Self.makeRefreshButton(
+                    label: state.tr("刷新 \(spec.title)", "Refresh \(spec.title)"),
+                    target: target) : nil
             let rowView = SubscriptionMenuItemView(
                 title: spec.title,
                 subtitle: spec.subtitle,
@@ -224,13 +236,45 @@ final class SubscriptionMenuController {
                 hasError: spec.hasError,
                 isSelected: spec.isSelected,
                 isEnabled: item.isEnabled,
+                refreshButton: refreshButton,
+                reservesRefreshColumn: reservesRefreshColumn,
                 width: unifiedWidth
             )
+            if let refreshButton {
+                let loadingLabel = state.tr("正在刷新 \(spec.title)", "Refreshing \(spec.title)")
+                rowView.updateRefreshing(state.refreshingSubscriptionIDs.contains(subID), label: loadingLabel)
+                target.handlers[ObjectIdentifier(refreshButton)] = { [weak state, weak rowView] in
+                    guard let state, !state.isShuttingDown, !state.refreshingSubscriptionIDs.contains(subID)
+                    else {
+                        return
+                    }
+                    rowView?.updateRefreshing(true, label: loadingLabel)
+                    Task {
+                        await NativeErrorContext.$window.withValue(WeakWindowBox()) {
+                            _ = await state.refreshSubscription(subID)
+                        }
+                    }
+                }
+            }
             rowView.appearance = appearance
             item.view = rowView
             menu.addItem(item)
         }
         return menu
+    }
+
+    private static func makeRefreshButton(label: String, target: SubscriptionMenuTarget) -> NSButton? {
+        guard
+            let image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+        else { return nil }
+        let button = SubscriptionRefreshButton(
+            image: image, target: target, action: #selector(SubscriptionMenuTarget.handle(_:)))
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        return button
     }
 
     func present(
@@ -249,59 +293,96 @@ final class SubscriptionMenuController {
         isTracking = true
         isOpen = true
 
-        DispatchQueue.main.async { [weak self, weak anchorView, weak parentWindow] in
-            guard let self else { return }
-            guard let anchorView, let parentWindow, parentWindow.isVisible else {
-                self.isTracking = false
-                self.isOpen = false
-                return
-            }
-
-            if !NSApp.isActive {
-                WindowManager.activateCurrentApplication()
-            }
-            if !parentWindow.isKeyWindow {
-                parentWindow.makeKey()
-            }
-            anchorView.layoutSubtreeIfNeeded()
-
-            let menu = self.buildMenu(state: state)
-            menu.appearance = state.resolvedAppearance ?? parentWindow.effectiveAppearance
-            self.activeMenu = menu
-
-            let preMenuEventTime = NSApp.currentEvent?.timestamp ?? 0
-            var selectedAny = false
-            defer {
-                self.activeMenu = nil
-                self.nativeMenuTarget = nil
-                self.isOpen = false
-                let dismissedOutside: Bool = {
-                    if selectedAny { return false }
-                    if !NSApp.isActive { return true }
-                    if let ev = NSApp.currentEvent,
-                        ev.timestamp > preMenuEventTime,
-                        [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(ev.type)
-                    {
-                        return !parentWindow.frame.contains(NSEvent.mouseLocation)
-                    }
-                    return false
-                }()
-                if dismissedOutside {
-                    self.isTracking = false
-                    onDismissOutsidePopover?()
-                } else {
-                    if parentWindow.isVisible {
-                        parentWindow.makeKey()
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        self?.isTracking = false
-                    }
+        // Starting the synchronous popup off the dispatch queue lets refreshes run during menu tracking.
+        RunLoop.main.perform(inModes: [.default]) { [weak self, weak state] in
+            MainActor.assumeIsolated {
+                guard let self, self.isOpen else { return }
+                guard let state else {
+                    self.cancelTracking()
+                    return
+                }
+                autoreleasepool {
+                    self.trackMenu(state: state, onDismissOutsidePopover: onDismissOutsidePopover)
                 }
             }
+        }
+    }
 
-            let origin = NSPoint(x: 0, y: anchorView.isFlipped ? anchorView.bounds.maxY + 5 : -5)
-            let poppedSelection = menu.popUp(positioning: nil, at: origin, in: anchorView)
-            selectedAny = poppedSelection || (self.nativeMenuTarget?.didTriggerSelection == true)
+    private func trackMenu(state: AppState, onDismissOutsidePopover: (@MainActor () -> Void)?) {
+        guard let anchorView, let parentWindow = anchorView.window, parentWindow.isVisible else {
+            cancelTracking()
+            return
+        }
+        if !NSApp.isActive {
+            WindowManager.activateCurrentApplication()
+        }
+        if !parentWindow.isKeyWindow {
+            parentWindow.makeKey()
+        }
+        anchorView.layoutSubtreeIfNeeded()
+
+        let menu = buildMenu(state: state)
+        menu.appearance = state.resolvedAppearance ?? parentWindow.effectiveAppearance
+        activeMenu = menu
+        observeRefreshState(state: state)
+
+        let preMenuEventTime = NSApp.currentEvent?.timestamp ?? 0
+        let origin = NSPoint(x: 0, y: anchorView.isFlipped ? anchorView.bounds.maxY + 5 : -5)
+        let poppedSelection = menu.popUp(positioning: nil, at: origin, in: anchorView)
+        let selectedAny = poppedSelection || (nativeMenuTarget?.didTriggerSelection == true)
+        activeMenu = nil
+        nativeMenuTarget = nil
+        isOpen = false
+        for item in menu.items { item.view = nil }
+
+        let dismissedOutside: Bool = {
+            if selectedAny { return false }
+            if !NSApp.isActive { return true }
+            if let ev = NSApp.currentEvent,
+                ev.timestamp > preMenuEventTime,
+                [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(ev.type)
+            {
+                return !parentWindow.frame.contains(NSEvent.mouseLocation)
+            }
+            return false
+        }()
+        if dismissedOutside {
+            isTracking = false
+            onDismissOutsidePopover?()
+        } else {
+            if parentWindow.isVisible { parentWindow.makeKey() }
+            DispatchQueue.main.async { [weak self] in self?.isTracking = false }
+        }
+    }
+
+    private func observeRefreshState(state: AppState) {
+        guard let menu = activeMenu, let target = nativeMenuTarget else { return }
+        let refreshingIDs = withObservationTracking {
+            _ = isOpen  // Closing the menu also clears the registration on AppState.
+            return state.refreshingSubscriptionIDs
+        } onChange: { [weak self, weak state, weak target] in
+            Task { @MainActor in
+                guard let self, let state, let target, self.nativeMenuTarget === target else { return }
+                self.observeRefreshState(state: state)
+            }
+        }
+        let subscriptions = Dictionary(
+            state.subscriptions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let language = state.language
+        let now = Date()
+        for item in menu.items {
+            guard let row = item.view as? SubscriptionMenuItemView,
+                let id = item.representedObject as? UUID, let sub = subscriptions[id]
+            else { continue }
+            let error = sub.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            row.updateContent(
+                subtitle: Self.subtitle(for: sub, english: language == .english),
+                expiryTag: sub.kind == .remote
+                    ? SubscriptionDisplay.expiryTag(for: sub.usage, language: language, now: now) : nil,
+                hasError: !error.isEmpty)
+            row.updateRefreshing(
+                refreshingIDs.contains(id),
+                label: state.tr("正在刷新 \(row.itemTitle)", "Refreshing \(row.itemTitle)"))
         }
     }
 
@@ -327,10 +408,12 @@ final class SubscriptionMenuController {
 @MainActor
 private final class SubscriptionMenuTarget: NSObject {
     var handlers: [ObjectIdentifier: @MainActor () -> Void] = [:]
-    var didTriggerSelection = false
+    private(set) var didTriggerSelection = false
 
-    @objc func handle(_ sender: NSMenuItem) {
-        handlers[ObjectIdentifier(sender)]?()
+    @objc func handle(_ sender: NSObject) {
+        guard !didTriggerSelection, let handler = handlers[ObjectIdentifier(sender)] else { return }
+        if sender is NSMenuItem { didTriggerSelection = true }
+        handler()
     }
 }
 
@@ -348,17 +431,22 @@ enum SubscriptionMenuMetrics {
     static let checkmarkSlotWidth: CGFloat = 14
     static let checkmarkToTextSpacing: CGFloat = 10
     static let titleToSubtitleSpacing: CGFloat = 3.5
+    static let refreshButtonSize: CGFloat = 24
+    static let refreshColumnWidth: CGFloat = refreshButtonSize + 20
 }
 
 @MainActor
 final class SubscriptionMenuItemView: NSView {
     let itemTitle: String
-    let itemSubtitle: String
-    let expiryTag: SubscriptionExpiryTag?
-    let hasError: Bool
+    private var itemSubtitle: String
+    private var expiryTag: SubscriptionExpiryTag?
+    private var hasError: Bool
     let isSelected: Bool
     let isItemEnabled: Bool
 
+    private let refreshButton: NSButton?
+    private let reservesRefreshColumn: Bool
+    private var refreshIndicator: NSProgressIndicator?
     private var highlightObservation: NSKeyValueObservation?
     private var trackingAreaRef: NSTrackingArea?
     private var isPointerInside = false
@@ -370,6 +458,8 @@ final class SubscriptionMenuItemView: NSView {
         hasError: Bool,
         isSelected: Bool,
         isEnabled: Bool,
+        refreshButton: NSButton?,
+        reservesRefreshColumn: Bool,
         width: CGFloat
     ) {
         self.itemTitle = title
@@ -378,12 +468,24 @@ final class SubscriptionMenuItemView: NSView {
         self.hasError = hasError
         self.isSelected = isSelected
         self.isItemEnabled = isEnabled
+        self.refreshButton = refreshButton
+        self.reservesRefreshColumn = reservesRefreshColumn
         let height = Self.measuredRowHeight(isSelected: isSelected)
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
         setAccessibilityElement(true)
         setAccessibilityRole(.menuItem)
-        setAccessibilityLabel(
-            [title, expiryTag?.accessibilityLabel, subtitle].compactMap { $0 }.joined(separator: ", "))
+        updateContent(subtitle: subtitle, expiryTag: expiryTag, hasError: hasError)
+        if let refreshButton {
+            let size = SubscriptionMenuMetrics.refreshButtonSize
+            refreshButton.frame = NSRect(
+                x: width - SubscriptionMenuMetrics.outerHorizontalInset
+                    - SubscriptionMenuMetrics.cardTrailingPadding - size,
+                y: (height - size) / 2, width: size, height: size)
+            refreshButton.autoresizingMask = [.minXMargin, .minYMargin, .maxYMargin]
+            refreshButton.isEnabled = isEnabled
+            addSubview(refreshButton)
+            setAccessibilityChildren([refreshButton])
+        }
     }
 
     @available(*, unavailable)
@@ -392,6 +494,48 @@ final class SubscriptionMenuItemView: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    func updateContent(subtitle: String, expiryTag: SubscriptionExpiryTag?, hasError: Bool) {
+        itemSubtitle = subtitle
+        self.expiryTag = expiryTag
+        self.hasError = hasError
+        setAccessibilityLabel(
+            [itemTitle, expiryTag?.accessibilityLabel, subtitle].compactMap { $0 }.joined(separator: ", "))
+        needsDisplay = true
+    }
+
+    func updateRefreshing(_ refreshing: Bool, label: String) {
+        guard let refreshButton, refreshing != (refreshIndicator != nil) else { return }
+        refreshButton.isEnabled = isItemEnabled && !refreshing
+        refreshButton.isHidden = refreshing
+        if refreshing {
+            let indicator = NSProgressIndicator(frame: refreshButton.frame.insetBy(dx: 4, dy: 4))
+            indicator.style = .spinning
+            indicator.isIndeterminate = true
+            indicator.controlSize = .small
+            indicator.isDisplayedWhenStopped = false
+            indicator.autoresizingMask = refreshButton.autoresizingMask
+            indicator.setAccessibilityLabel(label)
+            addSubview(indicator)
+            refreshIndicator = indicator
+            setAccessibilityChildren([indicator])
+            if window != nil { indicator.startAnimation(nil) }
+        } else {
+            refreshIndicator?.stopAnimation(nil)
+            refreshIndicator?.removeFromSuperview()
+            refreshIndicator = nil
+            setAccessibilityChildren([refreshButton])
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            refreshIndicator?.stopAnimation(nil)
+        } else {
+            refreshIndicator?.startAnimation(nil)
+        }
+    }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: bounds.width, height: bounds.height)
@@ -421,7 +565,8 @@ final class SubscriptionMenuItemView: NSView {
     }
 
     static func preferredMenuWidth(
-        items: [(title: String, subtitle: String, expiryTag: SubscriptionExpiryTag?, isSelected: Bool)]
+        items: [(title: String, subtitle: String, expiryTag: SubscriptionExpiryTag?, isSelected: Bool)],
+        reservesRefreshColumn: Bool
     ) -> CGFloat {
         let subFont = subtitleFont()
         let chromeWidth =
@@ -442,7 +587,8 @@ final class SubscriptionMenuItemView: NSView {
             let tagWidth = item.expiryTag.map { $0.width + SubscriptionExpiryTag.spacing } ?? 0
             widestText = max(widestText, tWidth + tagWidth, sWidth)
         }
-        let proposed = ceil(chromeWidth + widestText)
+        let refreshWidth = reservesRefreshColumn ? SubscriptionMenuMetrics.refreshColumnWidth : 0
+        let proposed = ceil(chromeWidth + widestText + refreshWidth)
         return min(
             SubscriptionMenuMetrics.maxMenuWidth,
             max(SubscriptionMenuMetrics.minMenuWidth, proposed)
@@ -491,6 +637,10 @@ final class SubscriptionMenuItemView: NSView {
         else { return }
         let loc = convert(event.locationInWindow, from: nil)
         guard bounds.contains(loc) else { return }
+        if let refreshButton, refreshButton.frame.contains(loc) {
+            if refreshButton.isEnabled { refreshButton.performClick(nil) }
+            return
+        }
         _ = menuItem.target?.perform(menuItem.action, with: menuItem)
         menu.cancelTracking()
     }
@@ -562,6 +712,7 @@ final class SubscriptionMenuItemView: NSView {
         let textMaxWidth = max(
             40,
             cardRect.maxX - SubscriptionMenuMetrics.cardTrailingPadding - textX
+                - (reservesRefreshColumn ? SubscriptionMenuMetrics.refreshColumnWidth : 0)
         )
 
         let tFont = Self.titleFont(isSelected: isSelected)
@@ -642,5 +793,52 @@ final class SubscriptionMenuItemView: NSView {
         let textColor = isItemEnabled ? tag.color : tag.color.withAlphaComponent(opacity)
         (tag.text as NSString).draw(
             at: textOrigin, withAttributes: [.font: font, .foregroundColor: textColor])
+    }
+}
+
+@MainActor
+private final class SubscriptionRefreshButton: NSButton {
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect], owner: self,
+            userInfo: nil)
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        needsDisplay = true
+        displayIfNeeded()
+        defer {
+            isPressed = false
+            needsDisplay = true
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled, isHovered || isPressed {
+            NSColor.labelColor.withAlphaComponent(isPressed ? 0.18 : 0.09).setFill()
+            NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
+        }
+        super.draw(dirtyRect)
     }
 }
