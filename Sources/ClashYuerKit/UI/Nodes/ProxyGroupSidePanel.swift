@@ -194,6 +194,7 @@ struct ProxyGroupSidePanelContent: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(12)
+                        .padding(.bottom, NodesPanelView.listBottomPadding)
                 } else {
                     let totalHeight =
                         rowHeight * CGFloat(group.nodes.count)
@@ -258,10 +259,12 @@ struct ProxyGroupSidePanelContent: View {
                                 .frame(height: rowHeight)
                             }
                         }
+                        .padding(.bottom, NodesPanelView.listBottomPadding)
                     }
-                    .id(groupName)
                     .scrollIndicators(.hidden)
-                    .frame(height: listHeight)
+                    .frame(height: listHeight + NodesPanelView.listBottomPadding)
+                    .modifier(ProxyNodeScrollTopFade())
+                    .id(groupName)
                 }
             }
         }
@@ -354,6 +357,27 @@ struct ProxyGroupSidePanelContent: View {
     }
 }
 
+private struct ProxyNodeScrollTopFade: ViewModifier {
+    @State private var fadeHeight: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                guard geometry.contentSize.height > geometry.containerSize.height else { return 0 }
+                return min(12, max(0, geometry.contentOffset.y + geometry.contentInsets.top))
+            } action: { _, height in
+                fadeHeight = height
+            }
+            .mask(alignment: .top) {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: fadeHeight)
+                    Rectangle()
+                }
+            }
+    }
+}
+
 @MainActor
 private struct ProxySidePanelNodeRow: View {
     let node: ProxyNode
@@ -387,12 +411,10 @@ private struct ProxySidePanelNodeRow: View {
     }
 
     private var rowBackgroundFill: Color {
-        let hovered = (selectable && isMainHovered) || (canTestLatency && isTestHovered)
         if selected {
-            return Color.primary.opacity(
-                colorScheme == .dark ? (hovered ? 0.12 : 0.08) : (hovered ? 0.08 : 0.055)
-            )
+            return AppTheme.accentFill(for: colorScheme).opacity(colorScheme == .dark ? 0.30 : 0.20)
         }
+        let hovered = (selectable && isMainHovered) || (canTestLatency && isTestHovered)
         return hovered ? Color.primary.opacity(0.06) : .clear
     }
 

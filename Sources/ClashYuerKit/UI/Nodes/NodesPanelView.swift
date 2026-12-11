@@ -3,6 +3,7 @@ import SwiftUI
 
 struct NodesPanelView: View {
     static let busyDimmingDelay: Duration = .milliseconds(300)
+    static let listBottomPadding: CGFloat = 8
 
     let state: AppState
     let sidePanel: ProxyGroupSidePanelController
@@ -63,14 +64,17 @@ struct NodesPanelView: View {
             .frame(height: 0.5)
             .padding(.horizontal, 12)
 
-            VStack(spacing: 7) {
+            Group {
                 if state.selectedInstallation == nil {
                     NoCoreEmptyPrompt(
                         isDownloading: state.coreUpgrader.isDownloading,
                         language: state.language,
-                        onOpenCore: { openWindow(.core) })
+                        onOpenCore: { openWindow(.core) }
+                    )
+                    .padding(.bottom, Self.listBottomPadding)
                 } else if state.activeMode == .direct {
                     directModeNotice
+                        .padding(.bottom, Self.listBottomPadding)
                 } else {
                     NodesGroupsListView(
                         state: state,
@@ -81,7 +85,6 @@ struct NodesPanelView: View {
             }
             .padding(.horizontal, 8)
             .padding(.top, 7)
-            .padding(.bottom, 8)
         }
         .frame(width: 356)
         .fixedSize(horizontal: true, vertical: true)
@@ -535,11 +538,13 @@ private struct NodesGroupsListView: View {
                                     .frame(height: groupHeight)
                                 }
                             }
+                            .padding(.bottom, NodesPanelView.listBottomPadding)
                         }
                         .scrollIndicators(.hidden)
-                        .frame(height: min(maxListHeight, totalHeight))
+                        .frame(height: min(maxListHeight, totalHeight) + NodesPanelView.listBottomPadding)
                     }
                 }
+                .padding(.bottom, groups.isEmpty ? NodesPanelView.listBottomPadding : 0)
             }
         }
         .transaction(value: allGroups) { $0.animation = nil }

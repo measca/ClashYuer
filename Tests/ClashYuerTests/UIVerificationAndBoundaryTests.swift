@@ -63,24 +63,24 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         let wm = WindowManager(state: state)
         let controller = StatusBarController(state: state, windows: wm, onQuit: {})
         defer { controller.shutdown() }
-
         let menuNoCoreZh = controller.buildContextMenu()
         XCTAssertEqual(
             menuNoCoreZh.items.filter { !$0.isSeparatorItem }.map(\.title),
             ["分流", "连接", "日志", "订阅", "设置", "复制终端代理命令", "清理缓存", "内核", "未安装内核", "退出"])
         XCTAssertEqual(menuNoCoreZh.items.first { $0.title == "未安装内核" }?.isEnabled, false)
 
-        let mockCoreID = UUID()
-        state.data.installations = [
-            CoreInstallation(
-                id: mockCoreID, engineID: ProductInfo.defaultEngineID, version: "v1.19.34",
-                binaryPath: "/usr/bin/true", sha256: "00")
-        ]
-        state.data.selectedInstallationID = mockCoreID
-
+        let mockCore = CoreInstallation(version: "v1.19.34", binaryPath: "/usr/bin/true", sha256: "00")
+        state.data.installations = [mockCore]
+        state.data.selectedInstallationID = mockCore.id
         let menuStopped = controller.buildContextMenu()
         XCTAssertEqual(menuStopped.items.first { $0.title == "启动内核" }?.isEnabled, true)
         XCTAssertEqual(menuStopped.items.first { $0.title == "清理缓存" }?.isEnabled, false)
+        let display = NSRect(x: -1920, y: 89, width: 1920, height: 1050)
+        let menuPoints = [-1910.0, -490, -30].map { x in
+            StatusBarController.contextMenuLocation(
+                below: NSPoint(x: x, y: display.maxY), within: display, menuWidth: 204)
+        }
+        XCTAssertEqual(menuPoints, [-1914.0, -592, -210].map { NSPoint(x: $0, y: 1131) })
         state.coreState = .stopUnconfirmed("The core process still owns its PID.")
         let retry = try XCTUnwrap(controller.buildContextMenu().items.first { $0.title == "重试停止内核" })
         XCTAssertTrue(retry.isEnabled)
@@ -116,12 +116,13 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         weak var refreshIndicator: NSProgressIndicator?
         try autoreleasepool {
             let menuController = SubscriptionMenuController()
-            let items = menuController.buildMenu(state: state).items
+            let menu = menuController.buildMenu(state: state, popoverWidth: 356, leadingInset: 6)
+            XCTAssertEqual([menu.size.width] + menu.items.map { $0.view?.frame.width ?? 0 }, [344, 344, 344])
             XCTAssertEqual(
-                items.compactMap { $0.view?.accessibilityLabel() },
+                menu.items.compactMap { $0.view?.accessibilityLabel() },
                 ["本地订阅 A, 本地配置", "机场订阅 B, 长期有效, 已用 0 B"])
-            XCTAssertEqual(items.compactMap { $0.view?.subviews.count }, [0, 1])
-            let row = try XCTUnwrap(items.last?.view)
+            XCTAssertEqual(menu.items.compactMap { $0.view?.subviews.count }, [0, 1])
+            let row = try XCTUnwrap(menu.items.last?.view)
             try XCTUnwrap(firstView(NSButton.self, in: row)).performClick(nil)
             refreshIndicator = try XCTUnwrap(firstView(NSProgressIndicator.self, in: row))
         }
@@ -180,14 +181,14 @@ final class UIVerificationAndBoundaryTests: XCTestCase {
         controller.install()
         XCTAssertEqual(controller.statusButtonAccessibilityLabelForTesting?.contains("ClashYuer"), true)
         for idx in 1...8 { try await state.addLocalSubscription(name: "Sub-\(idx)", yaml: yaml) }
-        try await waitUntil(
-            (controller.statusButtonWindowFrame?.minY ?? 0) > 100, attempts: 20, intervalMS: 40)
-        controller.togglePopover()
-        XCTAssertTrue(controller.isPopoverShown)
-        controller.presentWindowAfterMenuDismiss { $0.show(.subscriptions) }
-        XCTAssertFalse(controller.isPopoverShown)
-        XCTAssertFalse(controller.isPopoverContentMountedForTesting)
-        try await Task.sleep(for: .milliseconds(40))
+        try await assertEventually((controller.statusButtonWindowFrame?.minY ?? 0) > 100)
+        weak var popoverView: NSView?
+        try autoreleasepool {
+            controller.togglePopover()
+            popoverView = try XCTUnwrap(controller.activePopoverHostedViewForTesting)
+            controller.presentWindowAfterMenuDismiss { $0.show(.subscriptions) }
+        }
+        try await assertEventually(popoverView == nil && wm.activeController(for: .subscriptions) != nil)
         let subsWin = try XCTUnwrap(wm.activeController(for: .subscriptions)?.window)
         let subsContent = try XCTUnwrap(subsWin.contentView)
         subsContent.layoutSubtreeIfNeeded()

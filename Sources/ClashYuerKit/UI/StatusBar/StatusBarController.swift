@@ -319,9 +319,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             event.type == .rightMouseDown || event.type == .rightMouseUp
                 || event.modifierFlags.contains(.control)
         {
+            guard let window = sender.window, let screen = window.screen else { return }
+            let visibleFrame = screen.visibleFrame
+            let center = NSPoint(x: contentView.menuCenterX(in: sender), y: sender.bounds.midY)
+            let screenCenter = window.convertPoint(toScreen: sender.convert(center, to: nil))
+            let anchor = NSPoint(x: screenCenter.x, y: min(window.frame.minY, visibleFrame.maxY))
             // Finish tracking the status button before the menu starts its own event loop.
             RunLoop.main.perform(inModes: [.default]) { [weak self] in
-                MainActor.assumeIsolated { self?.showContextMenu() }
+                MainActor.assumeIsolated { self?.showContextMenu(below: anchor, within: visibleFrame) }
             }
         } else {
             togglePopover()
@@ -380,8 +385,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             self.closePopover()
         }
 
-        // Present synchronously inside NSStatusBarButton's click turn BEFORE app activation so
-        // AppKit keeps NSStatusBarWindow pinned to the clicked display's menu bar replica.
+        // Present within the native click, while the status button is on the clicked display.
         popoverShell.present(
             content: rootView,
             width: 356,
@@ -393,7 +397,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             of: button,
             preferredEdge: button.isFlipped ? .maxY : .minY)
         if !AppState.isRunningUnderXCTest {
-            WindowManager.activateCurrentApplication()
+            // Reactivating a regular app can move the status button and its popover across displays.
+            if NSApp.activationPolicy() == .accessory {
+                WindowManager.activateCurrentApplication()
+            }
             popoverShell.activePopoverWindow?.makeKey()
         }
         button.highlight(true)
@@ -534,7 +541,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         return menu
     }
 
-    private func showContextMenu() {
+    static func contextMenuLocation(below anchor: NSPoint, within visibleFrame: NSRect, menuWidth: CGFloat)
+        -> NSPoint
+    {
+        let edgeInset: CGFloat = 6
+        let minX = visibleFrame.minX + edgeInset
+        let maxX = max(minX, visibleFrame.maxX - menuWidth - edgeInset)
+        let centeredX = anchor.x - menuWidth / 2
+        let gapBelowMenuBar: CGFloat = 3
+        // AppKit aligns the content, about 5 points below the top of the displayed menu.
+        let contentTopInset: CGFloat = 5
+        return NSPoint(x: min(max(centeredX, minX), maxX), y: anchor.y - gapBelowMenuBar - contentTopInset)
+    }
+
+    private func showContextMenu(below anchor: NSPoint, within visibleFrame: NSRect) {
         guard !isTrackingContextMenu else { return }
         closePopover()
         guard let button = statusItem?.button else { return }
@@ -543,11 +563,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         isTrackingContextMenu = true
         let menu = buildContextMenu()
         button.highlight(true)
-        let anchor = NSPoint(
-            x: button.bounds.minX, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY)
+        let location = Self.contextMenuLocation(
+            below: anchor, within: visibleFrame, menuWidth: menu.size.width)
         // NSMenu consumes an outside click, so NSApp.currentEvent can still be the preceding mouse move.
         let leftClicks = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
-        let selected = menu.popUp(positioning: nil, at: anchor, in: button)
+        let selected = menu.popUp(positioning: nil, at: location, in: nil)
         button.highlight(false)
         isTrackingContextMenu = false
 

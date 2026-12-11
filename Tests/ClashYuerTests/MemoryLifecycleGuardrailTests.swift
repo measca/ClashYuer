@@ -282,21 +282,22 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         state.installations = [installation]
         state.selectedInstallationID = installation.id
         state.coreState = .starting
-        let groups = (1...6).map { ProxyGroup(name: "Proxy \($0)", type: "Selector", nodes: []) }
+        let nodes = (1...64).map { ProxyNode(name: "Node \($0)", type: "Vless") }
+        let groups = (1...6).map { ProxyGroup(name: "Proxy \($0)", type: "Selector", nodes: nodes) }
         state.proxySession.groups = groups
-        let statusBar = StatusBarController(state: state, windows: WindowManager(state: state), onQuit: {})
+        let windows = WindowManager(state: state)
+        let statusBar = StatusBarController(state: state, windows: windows, onQuit: {})
         statusBar.install()
         defer { statusBar.shutdown() }
+        windows.show(.settings)
+        defer { windows.closeAll(updateActivationPolicy: false) }
 
-        try await waitUntil(
-            (statusBar.statusButtonWindowFrame?.minY ?? 0) > 100, attempts: 20, intervalMS: 40)
+        try await assertEventually((statusBar.statusButtonWindowFrame?.minY ?? 0) > 100)
 
         let reliefBefore = MemoryReclamation.shared.reliefInvocationCountForTesting
         var observedPopoverCloseHook = false
         MemoryReclamation.shared.register(id: "TestProbe") { trigger in
-            if trigger == .popoverClosed {
-                observedPopoverCloseHook = true
-            }
+            observedPopoverCloseHook = observedPopoverCloseHook || trigger == .popoverClosed
         }
         defer { MemoryReclamation.shared.unregister(id: "TestProbe") }
 
@@ -310,9 +311,8 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
 
         let height = try XCTUnwrap(statusBar.activePopoverWindowFrame?.height)
         let waveformSamples: [TrafficSample] = [
-            .zero,
-            TrafficSample(uploadBytesPerSec: 4096, downloadBytesPerSec: 65_536),
-            TrafficSample(uploadBytesPerSec: 32_768, downloadBytesPerSec: 8192),
+            .zero, .init(uploadBytesPerSec: 4096, downloadBytesPerSec: 65_536),
+            .init(uploadBytesPerSec: 32_768, downloadBytesPerSec: 8192),
         ]
         for sample in waveformSamples {
             state.telemetry.ingestTrafficSample(sample)
@@ -327,8 +327,9 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         XCTAssertEqual(statusBar.activePopoverWindowFrame?.height, height)
         state.proxySession.groups = Array(groups.dropLast())
         state.refreshingSubscriptionIDs.remove(sub.id)
-        try await waitUntil(
-            (statusBar.activePopoverWindowFrame?.height ?? height) < height, attempts: 20, intervalMS: 20)
+        try await assertEventually((statusBar.activePopoverWindowFrame?.height ?? height) < height)
+        statusBar.sidePanelController.toggleGroup(groups[0].name)
+        try await assertEventually((statusBar.activePopoverWindowFrame?.height ?? 0) > height)
 
         withMainAutoreleasePool { statusBar.closePopover() }
         await Task.yield()
@@ -341,9 +342,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         XCTAssertFalse(statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting)
 
         // Coalesced zone relief fires asynchronously after ~250ms idle delay.
-        try await assertEventually(
-            MemoryReclamation.shared.reliefInvocationCountForTesting > reliefBefore, attempts: 20,
-            intervalMS: 30)
+        try await assertEventually(MemoryReclamation.shared.reliefInvocationCountForTesting > reliefBefore)
     }
 
     // MARK: - 3. FeatureWindow Deterministic Content Teardown & Full Window Lifecycle

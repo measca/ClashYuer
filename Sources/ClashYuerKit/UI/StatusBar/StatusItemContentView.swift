@@ -16,6 +16,8 @@ final class StatusItemContentView {
     private weak var hostStatusButton: NSStatusBarButton?
 
     private static let templateCanvasHeight: CGFloat = 18.0
+    private static let templateHorizontalPadding: CGFloat = 0.5
+    private static let iconSlotWidth: CGFloat = 16
     private static let maxTemplateCacheEntries = 32
     private static var iconCache: [String: NSImage] = [:]
     private static var templateImageCache: [String: NSImage] = [:]
@@ -82,6 +84,13 @@ final class StatusItemContentView {
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         syncHostButtonImage()
+    }
+
+    func menuCenterX(in button: NSStatusBarButton) -> CGFloat {
+        guard style == .iconAndSpeed,
+            let imageFrame = button.cell?.imageRect(forBounds: button.bounds), !imageFrame.isEmpty
+        else { return button.bounds.midX }
+        return imageFrame.minX + Self.templateHorizontalPadding + Self.iconSlotWidth / 2
     }
 
     func detachFromStatusBarButton() {
@@ -223,7 +232,7 @@ final class StatusItemContentView {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: baseCtx, flipped: true)
         drawStatusCanvas(
             in: NSRect(origin: .zero, size: canvas),
-            horizontalPad: 0.5, style: style, spec: spec, upText: upText, downText: downText)
+            style: style, spec: spec, upText: upText, downText: downText)
         NSGraphicsContext.restoreGraphicsState()
         baseCtx.restoreGState()
         return rep
@@ -231,13 +240,12 @@ final class StatusItemContentView {
 
     private static func drawStatusCanvas(
         in canvasBounds: NSRect,
-        horizontalPad: CGFloat,
         style: MenuDisplayMode,
         spec: (name: String, alpha: CGFloat),
         upText: String,
         downText: String
     ) {
-        let iconSlotWidth: CGFloat = 16.0
+        let horizontalPad = templateHorizontalPadding
         var textMinX = horizontalPad
         NSGraphicsContext.current?.imageInterpolation = .high
 

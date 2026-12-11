@@ -171,8 +171,7 @@ final class SubscriptionMenuController {
         nativeMenuTarget = nil
     }
 
-    /// Builds a spacious native `NSMenu` with custom-padded `SubscriptionMenuItemView` rows.
-    func buildMenu(state: AppState) -> NSMenu {
+    func buildMenu(state: AppState, popoverWidth: CGFloat, leadingInset: CGFloat) -> NSMenu {
         let language = state.language
         let now = Date()
         let target = SubscriptionMenuTarget()
@@ -201,13 +200,8 @@ final class SubscriptionMenuController {
         }
 
         let reservesRefreshColumn = rowSpecs.contains { $0.canRefresh }
-        let unifiedWidth = SubscriptionMenuItemView.preferredMenuWidth(
-            items: rowSpecs.map {
-                (title: $0.title, subtitle: $0.subtitle, expiryTag: $0.expiryTag, isSelected: $0.isSelected)
-            },
-            reservesRefreshColumn: reservesRefreshColumn
-        )
-        menu.minimumWidth = unifiedWidth
+        let menuWidth = popoverWidth - 2 * leadingInset
+        menu.minimumWidth = menuWidth
 
         for spec in rowSpecs {
             let subID = spec.id
@@ -238,7 +232,7 @@ final class SubscriptionMenuController {
                 isEnabled: item.isEnabled,
                 refreshButton: refreshButton,
                 reservesRefreshColumn: reservesRefreshColumn,
-                width: unifiedWidth
+                width: menuWidth
             )
             if let refreshButton {
                 let loadingLabel = state.tr("正在刷新 \(spec.title)", "Refreshing \(spec.title)")
@@ -309,7 +303,9 @@ final class SubscriptionMenuController {
     }
 
     private func trackMenu(state: AppState, onDismissOutsidePopover: (@MainActor () -> Void)?) {
-        guard let anchorView, let parentWindow = anchorView.window, parentWindow.isVisible else {
+        guard let anchorView, let parentWindow = anchorView.window, parentWindow.isVisible,
+            let contentView = parentWindow.contentView
+        else {
             cancelTracking()
             return
         }
@@ -321,13 +317,19 @@ final class SubscriptionMenuController {
         }
         anchorView.layoutSubtreeIfNeeded()
 
-        let menu = buildMenu(state: state)
+        let origin = NSPoint(x: 0, y: anchorView.isFlipped ? anchorView.bounds.maxY + 5 : -5)
+        let leadingInset = max(0, anchorView.convert(origin, to: contentView).x - contentView.bounds.minX)
+        let popoverWidth = contentView.bounds.width
+        guard popoverWidth > 2 * leadingInset else {
+            cancelTracking()
+            return
+        }
+        let menu = buildMenu(state: state, popoverWidth: popoverWidth, leadingInset: leadingInset)
         menu.appearance = state.resolvedAppearance ?? parentWindow.effectiveAppearance
         activeMenu = menu
         observeRefreshState(state: state)
 
         let preMenuEventTime = NSApp.currentEvent?.timestamp ?? 0
-        let origin = NSPoint(x: 0, y: anchorView.isFlipped ? anchorView.bounds.maxY + 5 : -5)
         let poppedSelection = menu.popUp(positioning: nil, at: origin, in: anchorView)
         let selectedAny = poppedSelection || (nativeMenuTarget?.didTriggerSelection == true)
         activeMenu = nil
@@ -420,8 +422,6 @@ private final class SubscriptionMenuTarget: NSObject {
 // MARK: - Custom Spacious Subscription Menu Item View
 
 enum SubscriptionMenuMetrics {
-    static let minMenuWidth: CGFloat = 252
-    static let maxMenuWidth: CGFloat = 332
     static let outerHorizontalInset: CGFloat = 6
     static let outerVerticalInset: CGFloat = 3
     static let cardCornerRadius: CGFloat = 8
@@ -562,37 +562,6 @@ final class SubscriptionMenuItemView: NSView {
             + SubscriptionMenuMetrics.titleToSubtitleSpacing
             + subH
         return ceil(cardH + SubscriptionMenuMetrics.outerVerticalInset * 2)
-    }
-
-    static func preferredMenuWidth(
-        items: [(title: String, subtitle: String, expiryTag: SubscriptionExpiryTag?, isSelected: Bool)],
-        reservesRefreshColumn: Bool
-    ) -> CGFloat {
-        let subFont = subtitleFont()
-        let chromeWidth =
-            SubscriptionMenuMetrics.outerHorizontalInset * 2
-            + SubscriptionMenuMetrics.cardLeadingPadding
-            + SubscriptionMenuMetrics.checkmarkSlotWidth
-            + SubscriptionMenuMetrics.checkmarkToTextSpacing
-            + SubscriptionMenuMetrics.cardTrailingPadding
-            + 4
-        var widestText: CGFloat = 0
-        for item in items {
-            let tWidth = (item.title as NSString).size(
-                withAttributes: [.font: titleFont(isSelected: item.isSelected)]
-            ).width
-            let sWidth = (item.subtitle as NSString).size(
-                withAttributes: [.font: subFont]
-            ).width
-            let tagWidth = item.expiryTag.map { $0.width + SubscriptionExpiryTag.spacing } ?? 0
-            widestText = max(widestText, tWidth + tagWidth, sWidth)
-        }
-        let refreshWidth = reservesRefreshColumn ? SubscriptionMenuMetrics.refreshColumnWidth : 0
-        let proposed = ceil(chromeWidth + widestText + refreshWidth)
-        return min(
-            SubscriptionMenuMetrics.maxMenuWidth,
-            max(SubscriptionMenuMetrics.minMenuWidth, proposed)
-        )
     }
 
     override func viewDidMoveToSuperview() {
