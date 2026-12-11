@@ -275,6 +275,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
     func testRealStatusBarPopoverKeepsGroupsThroughRefreshAndReleasesContentOnClose() async throws {
         _ = NSApplication.shared
         let state = AppState(storage: makeTempStorage())
+        state.settings.general.appearance = .light
         let sub = Subscription(name: "Sub", kind: .remote, usage: .init(neverExpires: true))
         let installation = CoreInstallation(version: "test", binaryPath: "", sha256: "")
         state.subscriptions = [sub]
@@ -291,7 +292,6 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         defer { statusBar.shutdown() }
         windows.show(.settings)
         defer { windows.closeAll(updateActivationPolicy: false) }
-
         try await assertEventually((statusBar.statusButtonWindowFrame?.minY ?? 0) > 100)
 
         let reliefBefore = MemoryReclamation.shared.reliefInvocationCountForTesting
@@ -306,7 +306,7 @@ final class MemoryLifecycleGuardrailTests: XCTestCase {
         try await waitUntil(statusBar.isPopoverShown, attempts: 20, intervalMS: 20)
         drainMainRunLoop()
         withMainAutoreleasePool { weakHostedPopoverView = statusBar.activePopoverHostedViewForTesting }
-        XCTAssertNotNil(weakHostedPopoverView)
+        XCTAssertEqual(weakHostedPopoverView?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), .aqua)
         XCTAssertTrue(statusBar.sidePanelController.hasLiveSubscriptionAnchorForTesting)
 
         let height = try XCTUnwrap(statusBar.activePopoverWindowFrame?.height)

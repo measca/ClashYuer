@@ -298,6 +298,7 @@ private struct ModeSegmentButton: View {
     @State private var isHovered = false
 
     var body: some View {
+        let dark = colorScheme == .dark
         let accent = AppTheme.accent(for: colorScheme)
         Button(action: action) {
             HStack(spacing: 4) {
@@ -314,15 +315,17 @@ private struct ModeSegmentButton: View {
             .background {
                 if selected {
                     Capsule()
-                        .fill(AppTheme.segmentThumbFill(for: colorScheme))
-                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.09), radius: 3, y: 1)
+                        .fill(dark ? AppTheme.segmentThumbFill(for: colorScheme) : accent.opacity(0.16))
+                        .shadow(color: .black.opacity(dark ? 0.22 : 0.09), radius: 3, y: 1)
                 } else if isHovered && !disabled {
-                    Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055))
+                    Capsule().fill(Color.primary.opacity(dark ? 0.08 : 0.055))
                 }
             }
             .overlay {
                 if selected {
-                    Capsule().strokeBorder(AppTheme.segmentThumbBorder(for: colorScheme), lineWidth: 0.5)
+                    Capsule().strokeBorder(
+                        dark ? AppTheme.segmentThumbBorder(for: colorScheme) : accent.opacity(0.30),
+                        lineWidth: 0.5)
                 }
             }
             .contentShape(Capsule())
